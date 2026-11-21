@@ -141,6 +141,7 @@ pub fn app_event_to_ws_frame(event: &AppEvent) -> Option<Value> {
             epoch,
             text,
             session,
+            turn,
         }) => {
             // **本轮输入正文**（2026-10-14）。弹幕 / 语音这类「浏览器没参加发送」
             // 的一轮，前端只能靠这一帧知道用户那一句是什么（自行补用户气泡 +
@@ -151,6 +152,7 @@ pub fn app_event_to_ws_frame(event: &AppEvent) -> Option<Value> {
             // 会话。帧是异步到达的，用户可能已经切走——前端按它把用户句写回
             // 真正发起这一轮的会话。为空（全局桶）时**不写这个键**：帧形状与旧版
             // 逐字相同；旧前端忽略未知键，双向兼容。
+            // `turn_id`（M1R）同款可选字段：本轮轮次序号，前端事件身份的锚。
             frame.set_type("user_line");
             let mut data = serde_json::json!({
                 "epoch": epoch,
@@ -158,6 +160,9 @@ pub fn app_event_to_ws_frame(event: &AppEvent) -> Option<Value> {
             });
             if let Some(session) = session {
                 data["session_id"] = Value::String(session.clone());
+            }
+            if let Some(turn) = turn {
+                data["turn_id"] = Value::from(*turn);
             }
             frame.set_data(data);
         }
@@ -322,6 +327,7 @@ mod tests {
             epoch: 42,
             text: "弹幕消息：吾***：（其实我今天也刷着来着）".to_string(),
             session: None,
+            turn: None,
         });
         let frame = app_event_to_ws_frame(&ev).expect("必须投影成帧");
         assert_eq!(frame["type"], "user_line");
@@ -353,6 +359,7 @@ mod tests {
             epoch: 7,
             text: "操作者说的一句".to_string(),
             session: Some("session-a".to_string()),
+            turn: Some(3),
         });
         let frame = app_event_to_ws_frame(&ev).expect("必须投影成帧");
         assert_eq!(frame["type"], "user_line");
@@ -362,8 +369,14 @@ mod tests {
             frame["data"]["session_id"], "session-a",
             "会话 id 必须原样透传（前端据此路由 append）"
         );
+        // M1R：轮次身份是第 4 个可选键（旧前端忽略未知键）。
+        assert_eq!(frame["data"]["turn_id"], 3, "轮次序号必须原样透传");
         let data = frame["data"].as_object().expect("data 必须是对象");
-        assert_eq!(data.len(), 3, "有会话时 data = epoch + text + session_id");
+        assert_eq!(
+            data.len(),
+            4,
+            "有会话时 data = epoch + text + session_id + turn_id"
+        );
     }
 
     /// action_cue 帧必须是 type + data（前端 parseWsFrame 只读 data）。

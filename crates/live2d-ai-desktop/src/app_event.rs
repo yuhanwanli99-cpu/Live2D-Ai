@@ -293,6 +293,14 @@ pub enum ConversationUiEvent {
         /// 那句话就串进 B 的历史。wire 帧上是可选字段 `session_id`：旧前端忽略
         /// 未知键，旧服务端缺该键，双向兼容。
         session: Option<String>,
+        /// 本轮**轮次序号**（M1R，desk-pet 拆分：前端事件身份）。
+        ///
+        /// 与 supervisor 的 `TurnStarted` mod 话题 payload 同一个数（从 1 起
+        /// 递增）。`UserLine` 是主链事件里**唯一**携带 turn 的地方——前端事件
+        /// 的投影方（`mod_projection`）以它为锚，把同轮的 Sentence / Voice
+        /// 边沿都标上同一身份，消费方据此隔离旧轮事件。wire 帧上是可选字段
+        /// `turn_id`（旧前端忽略）。
+        turn: Option<u64>,
     },
 }
 

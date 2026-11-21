@@ -190,7 +190,15 @@ pub(super) async fn run_forever(
                     }
                     // 本轮输入正文先于任何 text_delta 给前端（执行单 2026-10-14 §3）。
                     // 带上会话 id（#19）：前端按它把用户句写回真正发起这一轮的会话。
-                    handlers::emit_user_line(&emit, epoch, &text, session.as_deref());
+                    // M1R：再带上轮次序号——`UserLine` 是前端事件身份
+                    //（turn/session）的锚点（见 mod_projection）。
+                    handlers::emit_user_line(
+                        &emit,
+                        epoch,
+                        &text,
+                        session.as_deref(),
+                        Some(next_turn_id),
+                    );
 
                     // **L1 会话绑定**：本轮 system_prompt 的**唯一**决议点。
                     //

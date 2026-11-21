@@ -395,3 +395,77 @@ fn apply_settings_defaults_to_rejected() {
         "未注入 host 时必须拒绝"
     );
 }
+
+/// M1R 真实受理：无 HostChannels（无 supervisor / 单测）时 `say_tx.say` 必须
+/// 返回 `false`——旧实现的兜底闭包返回 `true`，Mod 以为「已受理」，主链却
+/// 没人接。
+#[rustfmt::skip]
+#[test]
+fn say_without_host_channels_is_refused_not_faked() {
+    CAPTURED_SERVICES.with(|c| c.borrow_mut().take()); // 清残留。
+    let mut reg = ModRegistry::new(
+            ACTION_FACTORIES,
+            &serde_json::json!({"mods":{"action_test":{"enabled":true}}}),
+        ); // 无 with_host_channels。
+    reg.start_all(); // 触发 factory.create → 捕获 services。
+    let accepted = CAPTURED_SERVICES.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|s| s.say_tx.say("hello"))
+            .unwrap_or(true)
+    });
+    assert!(!accepted, "无宿主回路时 say 必须拒绝，不得假成功");
+}
+
+/// M1R：空 / 纯空白在 make_services 层就被拒绝——即便宿主回路存在，
+/// 空文本也到不了 supervisor（ASR 转写为空 / 输入框误触不是一条轮次）。
+#[rustfmt::skip]
+#[test]
+fn say_rejects_blank_text_before_reaching_the_host() {
+    CAPTURED_SERVICES.with(|c| c.borrow_mut().take());
+    let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_c = recorded.clone();
+    let mut reg = ModRegistry::new(
+            ACTION_FACTORIES,
+            &serde_json::json!({"mods":{"action_test":{"enabled":true}}}),
+        )
+        .with_host_channels(HostChannels {
+            say: Arc::new(move |t| {
+                recorded_c.lock().unwrap().push(t);
+                true
+            }),
+            apply_settings: Arc::new(|_| true),
+            config_path: String::new(),
+            read_settings: Arc::new(|| serde_json::json!({})),
+            session_prompts: live2d_ai_mod_system::ModSessionPrompts::disabled(),
+            cues: Arc::new(|_| false),
+            readiness: live2d_ai_mod_system::HostReadiness::disabled(),
+            frontend_events: live2d_ai_mod_system::FrontendEvents::disabled(),
+            playback: live2d_ai_mod_system::ModPlayback::disabled(),
+            speech: live2d_ai_mod_system::ModSpeechRecognizer::disabled(),
+            model_catalog: live2d_ai_mod_system::ModModelCatalog::disabled(),
+            own_config: crate::mod_registry::OwnConfigWriter::spawn(),
+            app_launcher: live2d_ai_mod_system::ModAppLauncher::disabled(),
+        });
+    reg.start_all();
+    let sent_blank = CAPTURED_SERVICES.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|s| s.say_tx.say("   "))
+            .unwrap_or(true)
+    });
+    assert!(!sent_blank, "空 / 纯空白必须被拒绝");
+    assert!(
+        recorded.lock().unwrap().is_empty(),
+        "宿主 say 闭包不该被空文本触达"
+    );
+    // 非空文本照常到达宿主。
+    let sent = CAPTURED_SERVICES.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|s| s.say_tx.say("真实的一句"))
+            .unwrap_or(false)
+    });
+    assert!(sent);
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+}

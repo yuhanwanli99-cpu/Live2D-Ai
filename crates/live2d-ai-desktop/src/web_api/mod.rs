@@ -128,8 +128,14 @@ pub mod security;
 pub mod settings_routes;
 /// Supervisor 运行时槽位（D-P0C 拆分承载）。
 pub mod supervisor_slot;
+/// `start_server` 实际端口解析（M1R，desk-pet 拆分）。
+#[cfg(test)]
+mod tests_bound_port;
 #[cfg(test)]
 mod tests_dev_mode;
+/// `web_host_channels` 晚绑定回归（M1R，desk-pet 拆分）。
+#[cfg(test)]
+mod tests_host_channels;
 #[cfg(test)]
 mod tests_mod;
 /// D-P0C（2026-08-29）首次配置闭环：动态装配 supervisor + apply_status。
@@ -411,6 +417,12 @@ pub struct ServerContext {
     ///（与 `broadcaster` 同款处理）：supervisor 换代后前端订阅不需要重订。
     /// 无订阅者时 publish 接近 no-op。
     pub frontend_events_hub: std::sync::Arc<live2d_ai_mod_system::FrontendEventHub>,
+    /// M1R：Playback 能力源的晚绑定持有者。
+    ///
+    /// 启动装配与 PATCH 动态装配成功后都往这里 `set` 读数源；
+    /// HostChannels 的 `playback` 能力从它现取——「无配置启动 → PATCH 装配
+    /// supervisor」后 Mod 拿到的是**新** supervisor 的读数，不是启动期的空实现。
+    pub playback_source: crate::web_api::mod_capabilities::PlaybackSource,
     /// 0.4.6：外部注入 FIFO 队列（**仅打包树**——缺省树的三条前置路由是 404
     /// 存根、没有 push 调用方，故字段也只在 `packed-mods` 特性下存在）。
     #[cfg(feature = "packed-mods")]
@@ -444,6 +456,8 @@ impl ServerContext {
             readiness_signal: live2d_ai_mod_system::HostReadinessSignal::disabled(),
             // M1：空 hub（无订阅者 = publish no-op）；cli_entry 装配真实通道。
             frontend_events_hub: std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::new()),
+            // M1R：空持有者；装配路径（启动 / PATCH 动态）成功后 set 读数源。
+            playback_source: crate::web_api::mod_capabilities::PlaybackSource::new(),
             #[cfg(feature = "packed-mods")]
             external_queue: Arc::new(crate::web_api::external_queue::ExternalQueue::new()),
         }
@@ -538,6 +552,9 @@ impl ServerContext {
             // M1：动态装配路径与启动路径共享同一个前端事件 hub 与播放闸门。
             std::sync::Arc::clone(&self.frontend_events_hub),
             std::sync::Arc::clone(&self.playback_gate),
+            // M1R：动态装配成功后 Playback 读数装进晚绑定持有者
+            //（HostChannels 的 playback 能力从它现取）。
+            self.playback_source.clone(),
         )
     }
 
@@ -622,18 +639,22 @@ pub fn start_server(ctx: ServerContext, port: u16) -> std::io::Result<tiny_http:
     let bound = server.server_addr();
     eprintln!("web-api: 已监听 127.0.0.1:{port}");
     // desk-pet 拆分 M1（2026-11-21）：HTTP ready 的**通用**通知——bind 成功、
-    // 「已监听」打印之后发布真实端口。前端 Mod 的 UI 线程等它开窗（bind 失败
-    // 不留窗口）；发布早于 run_request_loop，也早于下方既有的一次性开窗调用。
-    ctx.readiness_signal.publish(port);
+    // 「已监听」打印之后发布端口。M1R：发布**实际绑定**端口（`--http-port 0`
+    // 让内核分配时，请求端口与真实端口不同——发布 0 等于没发布，等它的
+    // UI 线程会把「就绪」理解成 0 号端口）。发布早于 run_request_loop，
+    // 也早于下方既有的一次性开窗调用。
+    let actual_port = actual_bound_port(&bound, port);
+    ctx.readiness_signal.publish(actual_port);
     // 0.4.0 rc.1：Windows 包在监听成功后自开启动器页（只有生产 --web 会 arm）。
     #[cfg(windows)]
-    crate::browser::open_launcher_after_listen(port);
+    crate::browser::open_launcher_after_listen(actual_port);
     // 0.4.3 rc.2：`--desk-pet` 的宠物窗——**bind 成功且已打印「已监听」之后**才开
     // （只有生产 `--desk-pet` 进程会 arm）。非 Windows 是空实现；窗口失败只记
     // `tracing::error!`，HTTP 服务继续、退出码不变。**真实窗口未验**。
     crate::desk_pet::start_if_armed();
     // 「回到网页」要用真实绑定端口拼 /app/ 地址；窗线程拿不到 ctx，故存一份。
-    crate::desk_pet::set_http_port(port);
+    // M1R：同样用**实际**端口（请求 0 时内核分配的真实值）。
+    crate::desk_pet::set_http_port(actual_port);
 
     // **D-P0B**：把监听端口注入 ctx.security；`allow_no_origin` 走环境变量
     // `LIVE2D_AI_ALLOW_NO_ORIGIN`（caller 已在 ctx 里设的 flag 保留）。
@@ -647,6 +668,15 @@ pub fn start_server(ctx: ServerContext, port: u16) -> std::io::Result<tiny_http:
 
     run_request_loop(server, ctx);
     Ok(bound)
+}
+
+/// M1R：从 `ListenAddr` 解析实际绑定端口；解析不出（Unix socket 等）退回
+/// 请求端口——HTTP 始终是 IP 监听，退回只是防御性兜底。
+fn actual_bound_port(bound: &tiny_http::ListenAddr, requested: u16) -> u16 {
+    match bound.clone().to_ip() {
+        Some(ip) => ip.port(),
+        None => requested,
+    }
 }
 
 /// 在已绑定的 `tiny_http::Server` 上跑 accept 循环（阻塞）。

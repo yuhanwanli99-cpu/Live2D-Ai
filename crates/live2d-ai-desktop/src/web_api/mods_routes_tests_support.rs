@@ -32,6 +32,8 @@ pub(super) fn dummy_ctx(sec: SecurityContext) -> ServerContext {
         // M1（2026-11-21）：测试上下文用缺省（disabled 信号 + 空 hub）。
         readiness_signal: live2d_ai_mod_system::HostReadinessSignal::disabled(),
         frontend_events_hub: std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::new()),
+        // M1R：测试上下文用空持有者。
+        playback_source: crate::web_api::mod_capabilities::PlaybackSource::new(),
         // 0.4.6：打包树（feature packed-mods）下 ServerContext 多这一个字段；
         // 缺省树该字段不存在，本行整行不参与编译。
         #[cfg(feature = "packed-mods")]

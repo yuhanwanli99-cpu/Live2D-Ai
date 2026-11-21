@@ -116,11 +116,61 @@ fn app_url_when_ready(readiness: &HostReadiness) -> Option<String> {
 
 /// Playback 宿主实现（server 音频）：cpal 环未排空 = 播放中；电平 = 真实
 /// 输出 RMS 快照（`Some`）。静音不影响电平（口型与音量正交）。
+///
+/// **故障降级（M1R）**：声卡健康闩一旦触发（cpal 错误回调），读数立刻变成
+/// `playback_active=false` + `mouth_level=None`——故障后回调线程停摆，
+/// 环状态与 RMS 都冻结在旧值，继续上报等于把**陈旧数据**当实时快照。
 pub(crate) fn playback_from_mouth_snapshot(snapshot: MouthSnapshot) -> ModPlayback {
-    ModPlayback::new(move || PlaybackReading {
-        playback_active: !snapshot.is_drained(),
-        mouth_level: Some(snapshot.level()),
+    ModPlayback::new(move || {
+        if !snapshot.healthy() {
+            return PlaybackReading {
+                playback_active: false,
+                mouth_level: None,
+            };
+        }
+        PlaybackReading {
+            playback_active: !snapshot.is_drained(),
+            mouth_level: Some(snapshot.level()),
+        }
     })
+}
+
+/// Playback 能力源的**晚绑定持有者**（M1R，动态装配修复的一半）。
+///
+/// 背景：HostChannels 在 ModRegistry 构造时注入，但 Playback 读数随
+/// supervisor 一起产出——「无配置启动 → PATCH 动态装配」路径里，registry
+/// 先于 supervisor 存在。持有者让两段时序解耦：
+///
+/// - 启动路径：supervisor 装配成功 → [`PlaybackSource::set`]；
+/// - 动态路径：`ensure_after_patch` 装配成功 → 同一个 [`PlaybackSource::set`]；
+/// - 未装配（纯控制平面）：`capability()` 读数为静音（`enabled()==true`，
+///   读出来是 idle——「有这个能力、当前没有播放」，与 disabled 语义分开）。
+///
+/// 持有者内部 `RwLock` 短锁，读路径每帧一次、写路径只在装配时发生。
+#[derive(Clone, Default)]
+pub(crate) struct PlaybackSource(std::sync::Arc<std::sync::RwLock<Option<ModPlayback>>>);
+
+impl PlaybackSource {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// 装配 / 替换读数源（装配路径调用；后者覆盖前者）。
+    pub(crate) fn set(&self, playback: ModPlayback) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Some(playback);
+    }
+
+    /// 包成 ModPlayback 能力（读数在每次调用时从当前源现取）。
+    pub(crate) fn capability(&self) -> ModPlayback {
+        let holder = std::sync::Arc::clone(&self.0);
+        ModPlayback::new(move || {
+            let guard = holder.read().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|p| p.read()).unwrap_or(PlaybackReading {
+                playback_active: false,
+                mouth_level: None,
+            })
+        })
+    }
 }
 
 /// Playback 宿主实现（browser 音频单源）：播放态 = 浏览器上报的忙闸门；
@@ -203,6 +253,55 @@ mod tests {
         let r = p.read();
         assert!(!r.playback_active);
         assert_eq!(r.mouth_level, None, "browser 模式服务端无真实输出");
+    }
+
+    /// M1R 播放故障：健康闩触发后读数必须降级为 `false + None`
+    ///（陈旧的「播放中 + 有电平」是假数据）。
+    #[test]
+    fn faulted_device_degrades_to_idle_silence() {
+        use live2d_ai_runtime::AudioSpec;
+        let spec = AudioSpec::new(16_000, 1).expect("合法规格");
+        let (mut handle, _render) =
+            crate::audio::ring::detached_pair(4096, spec, spec).expect("detached pair");
+        // 先让环内确有样本（未排空、有电平）——健康状态下读数应为播放中。
+        let _ = handle.enqueue_pcm_f32(&[0.5_f32; 480]);
+        let healthy = playback_from_mouth_snapshot(handle.mouth_snapshot());
+        assert!(healthy.read().playback_active, "前置：未排空应报播放中");
+        assert!(healthy.read().mouth_level.is_some());
+
+        // 声卡故障（cpal 错误回调置位健康闩）→ 立刻降级，不再报陈旧读数。
+        handle.shared_state().mark_fault();
+        let r = healthy.read();
+        assert!(!r.playback_active, "故障后不得继续报播放中");
+        assert_eq!(r.mouth_level, None, "故障后不得返回陈旧 RMS");
+    }
+
+    /// M1R 晚绑定：源未装配时读静音；装配后立刻读到新源（动态装配语义）。
+    #[test]
+    fn playback_source_binds_late() {
+        let source = PlaybackSource::new();
+        let cap = source.capability();
+        // 未装配：idle 读数，但能力存在（enabled）。
+        assert!(cap.enabled());
+        assert_eq!(
+            cap.read(),
+            PlaybackReading {
+                playback_active: false,
+                mouth_level: None,
+            }
+        );
+        // 动态装配：set 之后同一能力句柄读到新源。
+        source.set(ModPlayback::new(|| PlaybackReading {
+            playback_active: true,
+            mouth_level: Some(0.25),
+        }));
+        assert_eq!(
+            cap.read(),
+            PlaybackReading {
+                playback_active: true,
+                mouth_level: Some(0.25),
+            }
+        );
     }
 
     #[test]

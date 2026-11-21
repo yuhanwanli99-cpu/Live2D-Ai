@@ -139,6 +139,11 @@ impl ModRegistry {
     ///
     /// [`Self::enable_with_config`] 走同一条路径，所以 `POST …/enable` 带 config
     /// 时同样不会抹密钥（同一处修复同时覆盖两个入口）。
+    ///
+    /// **先写盘、成功后才提交内存**（M1R）：旧实现先改 `e.config` 再
+    /// persist——写盘失败时内存已被污染，下一次任何成功写盘都会把这份失败
+    /// 配置夹带进 mods.json。现在磁盘成功 → 内存提交；磁盘失败 → 内存保持
+    /// 旧值（S-003 的上抛语义不变，调用方仍回 409）。
     pub fn reload_config(
         &mut self,
         id: &'static str,
@@ -146,15 +151,19 @@ impl ModRegistry {
     ) -> Result<(), ModError> {
         // 先取 secret 键名（不可变借用在此结束），再取 entries 的可变借用。
         let secret_keys = secret_keys_of(self.settings_specs.get(id));
-        let Some(e) = self.entries.get_mut(id) else {
+        let Some(entry) = self.entries.get(id) else {
             return Err(ModError::Other(format!("Mod {id} 不在注册表")));
         };
         // 合并基准是**当前条目**的配置（= 内存里的既有值），不是 manifest 原文：
-        // 中途 enable/disable 过的键也一样在。
-        e.config = merge_mod_config(&e.config, &config, &secret_keys);
-        // M1：config 也写回 mods.json。S-003：写盘失败上抛（配置已进内存，
-        // 但重启后会回退——调用方据此回 409，界面不写「已保存」）。
-        self.persist_manifest()?;
+        // 中途 enable/disable 过的键也一样在。clone 以便先落盘（&self）再提交
+        //（&mut self）——两段借用不重叠。
+        let old = entry.config.clone();
+        let merged = merge_mod_config(&old, &config, &secret_keys);
+        // M1R：先把合并结果落盘（对这一个 id 用候选值），成功才提交内存。
+        self.persist_manifest_candidate(id, &merged)?;
+        if let Some(e) = self.entries.get_mut(id) {
+            e.config = merged;
+        }
         Ok(())
     }
 

@@ -45,40 +45,108 @@ pub(crate) fn project_conversation_to_mod(ev: &AppEvent) -> Option<(ModEventTopi
 /// - 只投影五类：`UserLine` / `TextDelta`（→ Sentence）/ `VoiceStarted` /
 ///   `VoiceEnded` / `NewEpoch`；
 /// - `ReasoningDelta` / `TextFallback` / `ActionCue` / `RootAudit` /
-///   `ShutdownReady` **不进入**前端通道；
-/// - 返回 `(kind, epoch, session)` 三元组，`turn` 恒 `None`（主链事件尚未
-///   携带 turn id；契约预留，将来在同一投影点填充）。
-pub(crate) fn project_conversation_to_frontend(
-    ev: &AppEvent,
-) -> Option<(FrontendEventKind, u64, Option<String>)> {
+///   `ShutdownReady` **不进入**前端通道。
+///
+/// # 事件身份（M1R）
+///
+/// 每条前端事件都要携带正确的 `session` / `turn` / `epoch`：
+/// - `UserLine` 是主链事件里**唯一**自带完整身份的地方（`turn` 由
+///   `emit_user_line` 从 run 循环的 turn 计数传入）；
+/// - 其余四类事件在 AppEvent 上没有会话 / 轮次字段，身份由
+///   [`FrontendIdentity`] 维护：`UserLine` 到达时刷新，此后同轮事件
+///   （Sentence / Voice 边沿）都带上它；`NewEpoch` **不清除**——它之后
+///   的 `VoiceEnded` 仍属于刚被打断的那一轮，下一轮 `UserLine` 会整体
+///   覆盖。该状态由 emit 包装方（`cli_entry` 的 emit 闭包）持有，与
+///   supervisor 同线程调用，无竞态。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FrontendFact {
+    pub kind: FrontendEventKind,
+    pub epoch: u64,
+    /// 事件**自带**的会话（仅 `UserLine` 有值；其余为 `None`，由身份态填充）。
+    pub session: Option<String>,
+    /// 事件**自带**的轮次（仅 `UserLine` 有值；其余为 `None`，由身份态填充）。
+    pub turn: Option<u64>,
+}
+
+/// 前端事件身份跟踪态（emit 包装方持有；`UserLine` 刷新，见模块头注）。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct FrontendIdentity {
+    pub turn: Option<u64>,
+    pub session: Option<String>,
+}
+
+pub(crate) fn project_conversation_to_frontend(ev: &AppEvent) -> Option<FrontendFact> {
     match ev {
         AppEvent::Conversation(ConversationUiEvent::UserLine {
             epoch,
             text,
             session,
-        }) => Some((
-            FrontendEventKind::UserLine { text: text.clone() },
-            *epoch,
-            session.clone(),
-        )),
+            turn,
+        }) => Some(FrontendFact {
+            kind: FrontendEventKind::UserLine { text: text.clone() },
+            epoch: *epoch,
+            session: session.clone(),
+            turn: *turn,
+        }),
         // TextDelta = 「该句语音已合成完毕、即将交给播放」的整句正文——
         // 对前端来说这就是一句 Sentence（文字与声音同拍）。
-        AppEvent::Conversation(ConversationUiEvent::TextDelta { epoch, text, .. }) => Some((
-            FrontendEventKind::Sentence { text: text.clone() },
-            *epoch,
-            None,
-        )),
-        AppEvent::Conversation(ConversationUiEvent::VoiceStarted { epoch }) => {
-            Some((FrontendEventKind::VoiceStarted, *epoch, None))
+        AppEvent::Conversation(ConversationUiEvent::TextDelta { epoch, text, .. }) => {
+            Some(FrontendFact {
+                kind: FrontendEventKind::Sentence { text: text.clone() },
+                epoch: *epoch,
+                session: None,
+                turn: None,
+            })
         }
-        AppEvent::Conversation(ConversationUiEvent::VoiceEnded { epoch }) => {
-            Some((FrontendEventKind::VoiceEnded, *epoch, None))
-        }
-        AppEvent::Conversation(ConversationUiEvent::NewEpoch { epoch }) => {
-            Some((FrontendEventKind::NewEpoch, *epoch, None))
-        }
+        AppEvent::Conversation(ConversationUiEvent::VoiceStarted { epoch }) => Some(FrontendFact {
+            kind: FrontendEventKind::VoiceStarted,
+            epoch: *epoch,
+            session: None,
+            turn: None,
+        }),
+        AppEvent::Conversation(ConversationUiEvent::VoiceEnded { epoch }) => Some(FrontendFact {
+            kind: FrontendEventKind::VoiceEnded,
+            epoch: *epoch,
+            session: None,
+            turn: None,
+        }),
+        AppEvent::Conversation(ConversationUiEvent::NewEpoch { epoch }) => Some(FrontendFact {
+            kind: FrontendEventKind::NewEpoch,
+            epoch: *epoch,
+            session: None,
+            turn: None,
+        }),
         _ => None,
     }
+}
+
+/// 把一条 `AppEvent` 投影并发布到前端 hub（emit 包装方的唯一入口）。
+///
+/// - `UserLine`：用事件自带身份刷新 `identity`，再发布；
+/// - 其余：用 `identity` 当前值补齐 session / turn 后发布
+///   （AppEvent 上没有这些字段，见 [`FrontendFact`] 头注）。
+///
+/// emit 闭包在 supervisor 线程上被调用，`identity` 是该闭包的私有状态
+///（`Mutex` 只为满足 `Fn + Sync`），无跨线程竞态。
+pub(crate) fn publish_frontend_event(
+    hub: &live2d_ai_mod_system::FrontendEventHub,
+    ev: &AppEvent,
+    identity: &std::sync::Mutex<FrontendIdentity>,
+) {
+    let Some(mut fact) = project_conversation_to_frontend(ev) else {
+        return;
+    };
+    let mut id = identity.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(fact.kind, FrontendEventKind::UserLine { .. }) {
+        *id = FrontendIdentity {
+            turn: fact.turn,
+            session: fact.session.clone(),
+        };
+    } else {
+        fact.session = id.session.clone();
+        fact.turn = id.turn;
+    }
+    hub.publish(fact.kind, fact.epoch, fact.session, fact.turn);
 }
 
 /// `project_conversation_to_mod` 投影语义（AppEvent::Conversation → ModEventTopic）。
@@ -152,11 +220,13 @@ mod tests_mod_projections {
             epoch: 4,
             text: "喂".to_string(),
             session: Some("s-9".to_string()),
+            turn: Some(12),
         });
-        let (kind, epoch, session) = project_conversation_to_frontend(&ev).unwrap();
-        assert_eq!(kind_str(&kind), "user_line");
-        assert_eq!(epoch, 4);
-        assert_eq!(session.as_deref(), Some("s-9"));
+        let fact = project_conversation_to_frontend(&ev).unwrap();
+        assert_eq!(kind_str(&fact.kind), "user_line");
+        assert_eq!(fact.epoch, 4);
+        assert_eq!(fact.session.as_deref(), Some("s-9"));
+        assert_eq!(fact.turn, Some(12));
     }
 
     #[test]
@@ -167,32 +237,36 @@ mod tests_mod_projections {
             sentence_seq: 2,
             text: "第二句".to_string(),
         });
-        let (kind, epoch, session) = project_conversation_to_frontend(&ev).unwrap();
+        let fact = project_conversation_to_frontend(&ev).unwrap();
         assert_eq!(
-            kind,
+            fact.kind,
             FrontendEventKind::Sentence {
                 text: "第二句".to_string()
             }
         );
-        assert_eq!(epoch, 4);
-        assert!(session.is_none());
+        assert_eq!(fact.epoch, 4);
+        assert!(fact.session.is_none());
+        assert!(
+            fact.turn.is_none(),
+            "TextDelta 本体不带身份，由 identity 填"
+        );
     }
 
     #[test]
     fn frontend_projection_covers_voice_edges_and_new_epoch() {
         let started = AppEvent::Conversation(ConversationUiEvent::VoiceStarted { epoch: 8 });
-        let (kind, epoch, _) = project_conversation_to_frontend(&started).unwrap();
-        assert_eq!(kind_str(&kind), "voice_started");
-        assert_eq!(epoch, 8);
+        let fact = project_conversation_to_frontend(&started).unwrap();
+        assert_eq!(kind_str(&fact.kind), "voice_started");
+        assert_eq!(fact.epoch, 8);
 
         let ended = AppEvent::Conversation(ConversationUiEvent::VoiceEnded { epoch: 8 });
-        let (kind, _, _) = project_conversation_to_frontend(&ended).unwrap();
-        assert_eq!(kind_str(&kind), "voice_ended");
+        let fact = project_conversation_to_frontend(&ended).unwrap();
+        assert_eq!(kind_str(&fact.kind), "voice_ended");
 
         let new_epoch = AppEvent::Conversation(ConversationUiEvent::NewEpoch { epoch: 9 });
-        let (kind, epoch, _) = project_conversation_to_frontend(&new_epoch).unwrap();
-        assert_eq!(kind_str(&kind), "new_epoch");
-        assert_eq!(epoch, 9);
+        let fact = project_conversation_to_frontend(&new_epoch).unwrap();
+        assert_eq!(kind_str(&fact.kind), "new_epoch");
+        assert_eq!(fact.epoch, 9);
     }
 
     /// Reasoning / TextFallback / ActionCue 是「思考 / 失败兜底 / 表演 cue」，
@@ -223,33 +297,145 @@ mod tests_mod_projections {
     }
 
     /// 投影直接喂 hub：seq 单调、快照随发布收口（接线语义的最小闭环）。
+    /// M1R：经 `publish_frontend_event` 发布，Sentence/Voice 边沿带上
+    /// UserLine 锚定的 (session, turn) 身份。
     #[test]
-    fn frontend_projection_feeds_the_hub() {
+    fn frontend_projection_feeds_the_hub_with_identity() {
         let hub = std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::new());
         let rx = hub.subscribe(8);
+        let identity = std::sync::Mutex::new(FrontendIdentity::default());
         let events = [
             AppEvent::Conversation(ConversationUiEvent::UserLine {
                 epoch: 1,
                 text: "你好".to_string(),
-                session: None,
+                session: Some("s-1".to_string()),
+                turn: Some(5),
             }),
             AppEvent::Conversation(ConversationUiEvent::VoiceStarted { epoch: 1 }),
             AppEvent::Conversation(ConversationUiEvent::VoiceEnded { epoch: 1 }),
         ];
         for ev in &events {
-            if let Some((kind, epoch, session)) = project_conversation_to_frontend(ev) {
-                hub.publish(kind, epoch, session);
-            }
+            publish_frontend_event(&hub, ev, &identity);
         }
         assert!(!hub.snapshot().voice_active);
-        let item = rx.try_recv().expect("第一条是 UserLine");
-        let live2d_ai_mod_system::FrontendEventItem::Event(ev) = item else {
-            panic!("应为事件")
+        // 快照携带最近一次发布的身份（溢出 resync 不丢上下文）。
+        let snap = hub.snapshot();
+        assert_eq!(snap.session.as_deref(), Some("s-1"));
+        assert_eq!(snap.turn, Some(5));
+
+        // 事件逐一携带身份：UserLine 自带；Voice 边沿由 identity 补齐。
+        let items: Vec<_> = {
+            let mut v = Vec::new();
+            while let Some(item) = rx.try_recv() {
+                v.push(item);
+            }
+            v
         };
-        assert_eq!(ev.kind.as_str(), "user_line");
-        let FrontendEventKind::UserLine { text } = ev.kind else {
-            panic!("kind")
+        assert_eq!(items.len(), 3);
+        let ev0 = match &items[0] {
+            live2d_ai_mod_system::FrontendEventItem::Event(e) => e,
+            _ => panic!("应为事件"),
         };
-        assert_eq!(text, "你好");
+        assert_eq!(ev0.kind.as_str(), "user_line");
+        assert_eq!(ev0.session.as_deref(), Some("s-1"));
+        assert_eq!(ev0.turn, Some(5));
+        let ev1 = match &items[1] {
+            live2d_ai_mod_system::FrontendEventItem::Event(e) => e,
+            _ => panic!("应为事件"),
+        };
+        assert_eq!(ev1.kind.as_str(), "voice_started");
+        assert_eq!(
+            ev1.session.as_deref(),
+            Some("s-1"),
+            "VoiceStarted 必须带上 UserLine 锚定的会话身份"
+        );
+        assert_eq!(ev1.turn, Some(5), "VoiceStarted 必须带上轮次身份");
+    }
+
+    /// 新一轮 UserLine 覆盖身份：旧轮事件不再混进新会话的标签。
+    #[test]
+    fn frontend_identity_is_replaced_by_the_next_user_line() {
+        let hub = std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::new());
+        let identity = std::sync::Mutex::new(FrontendIdentity::default());
+        let seq_events = [
+            (
+                ConversationUiEvent::UserLine {
+                    epoch: 1,
+                    text: "A 轮".to_string(),
+                    session: Some("session-a".to_string()),
+                    turn: Some(1),
+                },
+                "user_line",
+            ),
+            (ConversationUiEvent::NewEpoch { epoch: 2 }, "new_epoch"),
+            (ConversationUiEvent::VoiceEnded { epoch: 2 }, "voice_ended"),
+            (
+                ConversationUiEvent::UserLine {
+                    epoch: 2,
+                    text: "B 轮".to_string(),
+                    session: Some("session-b".to_string()),
+                    turn: Some(2),
+                },
+                "user_line",
+            ),
+            (
+                ConversationUiEvent::VoiceStarted { epoch: 2 },
+                "voice_started",
+            ),
+        ];
+        for (ui, _) in &seq_events {
+            publish_frontend_event(&hub, &AppEvent::Conversation(ui.clone()), &identity);
+        }
+        // NewEpoch 之后的 VoiceEnded 仍属于旧轮（turn 1 / session-a）；
+        // 新一轮 UserLine 之后的 VoiceStarted 带新身份（turn 2 / session-b）。
+        let snap = hub.snapshot();
+        assert_eq!(snap.session.as_deref(), Some("session-b"));
+        assert_eq!(snap.turn, Some(2));
+        assert!(snap.voice_active);
+
+        // 再从事件流逐条核对（新订阅收不到历史，改由 hub 重新发布一轮）。
+        let hub2 = std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::new());
+        let identity2 = std::sync::Mutex::new(FrontendIdentity::default());
+        let rx2 = hub2.subscribe(16);
+        for (ui, _) in &seq_events {
+            publish_frontend_event(&hub2, &AppEvent::Conversation(ui.clone()), &identity2);
+        }
+        let mut saw: Vec<(String, Option<String>, Option<u64>)> = Vec::new();
+        while let Some(item) = rx2.try_recv() {
+            if let live2d_ai_mod_system::FrontendEventItem::Event(e) = item {
+                saw.push((e.kind.as_str().to_string(), e.session.clone(), e.turn));
+            }
+        }
+        assert_eq!(
+            saw,
+            vec![
+                (
+                    "user_line".to_string(),
+                    Some("session-a".to_string()),
+                    Some(1)
+                ),
+                (
+                    "new_epoch".to_string(),
+                    Some("session-a".to_string()),
+                    Some(1)
+                ),
+                (
+                    "voice_ended".to_string(),
+                    Some("session-a".to_string()),
+                    Some(1)
+                ),
+                (
+                    "user_line".to_string(),
+                    Some("session-b".to_string()),
+                    Some(2)
+                ),
+                (
+                    "voice_started".to_string(),
+                    Some("session-b".to_string()),
+                    Some(2)
+                ),
+            ],
+            "每条事件的身份必须与所属轮次一致"
+        );
     }
 }

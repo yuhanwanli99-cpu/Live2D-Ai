@@ -29,7 +29,6 @@
 //!    将来由宿主在同一投影点填充，不需要前端第二套状态机。
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// 前端事件种类（宿主从主链事实投影；语义见模块头注）。
@@ -76,12 +75,20 @@ pub struct FrontendEvent {
 }
 
 /// 权威最新快照（溢出 resync 的依据）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+///
+/// `session` / `turn` 是**最近一次发布**的身份（M1R）：事件被溢出挤掉时，
+/// 消费方仍能从快照恢复「现在处在哪一轮、哪个会话」，不至于把旧轮事件
+/// 混进新窗。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FrontendSnapshot {
     /// 最近一条事件的 seq（0 = 尚无事件）。
     pub last_seq: u64,
     /// 当前 epoch。
     pub epoch: u64,
+    /// 最近一次发布所属会话（`None` = 全局桶 / 尚无发布）。
+    pub session: Option<String>,
+    /// 最近一次发布所属轮次（`None` = 主链未携带）。
+    pub turn: Option<u64>,
     /// 当前是否处于发声态（`VoiceStarted` 置真；`VoiceEnded` / `NewEpoch`
     /// 置假）。**权威**：即便 `VoiceEnded` 事件被溢出挤掉，这里也是收口后的值。
     pub voice_active: bool,
@@ -127,6 +134,10 @@ impl Subscriber {
 }
 
 struct HubInner {
+    /// seq 分配器（M1R：**锁内**自增——与快照更新同一临界区，保证「先拿到
+    /// 小 seq 的一方先更新快照」的全序；锁外 fetch_add 会让两个线程的
+    /// seq 与快照推进顺序交错，快照 last_seq 可能回退）。
+    next_seq: u64,
     snapshot: FrontendSnapshot,
     subscribers: Vec<Arc<Subscriber>>,
 }
@@ -137,7 +148,6 @@ struct HubInner {
 /// 入队与字段写，不做任何回调、IO 或等待——宿主在 supervisor 的 emit
 /// 路径上调用是安全的（无订阅者时接近 no-op）。
 pub struct FrontendEventHub {
-    seq: AtomicU64,
     inner: Mutex<HubInner>,
 }
 
@@ -150,8 +160,8 @@ impl Default for FrontendEventHub {
 impl FrontendEventHub {
     pub fn new() -> Self {
         Self {
-            seq: AtomicU64::new(0),
             inner: Mutex::new(HubInner {
+                next_seq: 0,
                 snapshot: FrontendSnapshot::default(),
                 subscribers: Vec::new(),
             }),
@@ -159,18 +169,31 @@ impl FrontendEventHub {
     }
 
     /// 发布一条前端事件（宿主 emit 路径调用；无订阅者时只更新快照）。
-    pub fn publish(&self, kind: FrontendEventKind, epoch: u64, session: Option<String>) {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+    ///
+    /// `turn` / `session` 是这条事件的**身份**（哪一轮、哪个会话）：
+    /// 消费方据此隔离旧轮事件；溢出后 [`FrontendSnapshot`] 携带最近一次
+    /// 发布的身份，resync 不丢上下文。
+    pub fn publish(
+        &self,
+        kind: FrontendEventKind,
+        epoch: u64,
+        session: Option<String>,
+        turn: Option<u64>,
+    ) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.next_seq += 1;
+        let seq = inner.next_seq;
         let ev = FrontendEvent {
             seq,
             epoch,
             session,
-            turn: None,
+            turn,
             kind,
         };
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.snapshot.last_seq = seq;
         inner.snapshot.epoch = epoch;
+        inner.snapshot.session = ev.session.clone();
+        inner.snapshot.turn = ev.turn;
         match &ev.kind {
             FrontendEventKind::VoiceStarted => inner.snapshot.voice_active = true,
             // VoiceEnded / NewEpoch 都是「不再发声」的收口事实。
@@ -194,6 +217,7 @@ impl FrontendEventHub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .snapshot
+            .clone()
     }
 
     /// 订阅一个有界通道（`capacity` 下限 1）。
@@ -262,18 +286,36 @@ impl FrontendEventReceiver {
         self.hub.snapshot()
     }
 
-    /// 关闭订阅：此后 publish 不再为它排队（「窗没开就不积累队列」的落地）。
+    /// 关闭订阅：此后 publish 不再为它排队（「窗没开就不积累队列」的落地），
+    /// 并把它从 hub 的订阅者表**当场移除**（M1R：不等下次 publish 惰性回收）。
     ///
     /// 关闭后 `try_recv` 恒 `None`；剩余未消费事件被放弃（调用方负责先收口）。
     pub fn close(&self) {
-        let mut st = self
-            .subscriber
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        st.closed = true;
-        st.queue.clear();
-        st.lost = 0;
+        {
+            let mut st = self
+                .subscriber
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.closed = true;
+            st.queue.clear();
+            st.lost = 0;
+        }
+        // 当场出列：hub 持有我们的 Arc（指针同一），按身份移除。
+        let mut inner = self.hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .subscribers
+            .retain(|s| !Arc::ptr_eq(s, &self.subscriber));
+    }
+}
+
+/// M1R：接收端被丢弃 = 订阅自动关闭并出列（不依赖「下一次 publish 惰性回收」）。
+///
+/// UI 控制器换代 / drop 时，hub 的订阅者表立刻少一个死条目；即便此后再无
+/// publish（进程静默），也不会留下「看起来还在收事件」的残留。
+impl Drop for FrontendEventReceiver {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

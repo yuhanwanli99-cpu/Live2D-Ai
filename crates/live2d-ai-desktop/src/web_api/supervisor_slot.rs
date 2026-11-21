@@ -107,6 +107,7 @@ impl SupervisorSlot {
     ///
     /// 调用方必须**先**写盘成功（PATCH 200）**再**调本函数——不要在
     /// IO 错误路径上误触发。
+    #[allow(clippy::too_many_arguments)]
     pub fn ensure_after_patch(
         &self,
         config_path: &str,
@@ -115,6 +116,11 @@ impl SupervisorSlot {
         mod_registry: std::sync::Arc<std::sync::Mutex<crate::mod_registry::ModRegistry>>,
         frontend_events: std::sync::Arc<live2d_ai_mod_system::FrontendEventHub>,
         playback_gate: std::sync::Arc<crate::web_api::playback_gate::PlaybackGate>,
+        // M1R：动态装配成功后把 Playback 读数装进**晚绑定持有者**——
+        // HostChannels 的 playback 能力从它现取，Mod 因此拿到完整能力
+        //（旧实现把这里返回的 ModPlayback 直接丢弃，动态装配后
+        //  Mod 的 playback 永远是启动期的空实现）。
+        playback_source: crate::web_api::mod_capabilities::PlaybackSource,
     ) -> ApplyStatus {
         if let Some(existing) = self.try_get() {
             // S-001（2026-10-16）：从前这里无条件 `reload(); return Applied`——
@@ -153,9 +159,10 @@ impl SupervisorSlot {
             frontend_events,
             playback_gate,
         ) {
-            // M1：动态装配路径没有 HostChannels 可注入（它们只在启动装配时
-            // 绑定），返回的 ModPlayback 丢弃——不接第二条读数源。
-            Ok((handle, _playback)) => {
+            Ok((handle, playback)) => {
+                // M1R：Playback 读数进晚绑定持有者（say / session_prompts 走
+                // 槽位闭包，本就晚绑定）——动态装配后 Mod 能力补齐。
+                playback_source.set(playback);
                 // P1WS-1 同步：注入 epoch 读源到 StatusContext（首次装配
                 // 路径与 `cli_entry` 启动路径同源；保证 `/api/v1/app/status`
                 // 读到的 `current_epoch` 真实而非默认 0）。
@@ -196,6 +203,87 @@ impl SupervisorSlot {
 impl Default for SupervisorSlot {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M1R（desk-pet 拆分）：经槽位**晚绑定**的会话能力门面。
+// ---------------------------------------------------------------------------
+
+/// 把 [`SupervisorSlot`] 包成 [`ModSessionPrompts`]：每次调用现取当前
+/// supervisor 的会话作用域表。
+///
+/// 为什么需要它：HostChannels 在 ModRegistry 构造时注入，而 supervisor
+/// 可能晚于 registry 存在（无配置启动 → PATCH 动态装配）。旧实现把
+/// `session_scopes().as_mod_prompts()` 在启动时**静态捕获**，动态装配后
+/// Mod 拿到的还是那张空表的门面。这里逐方法现取，supervisor 换代后
+/// Mod 自动看到新表；无 supervisor 时如实 `enabled()==false`
+///（与 [`NoSessionPrompts`] 同一条纪律，不假装可用）。
+pub(crate) struct SlotSessionPrompts {
+    slot: SupervisorSlot,
+}
+
+impl SupervisorSlot {
+    /// 包装成注入给 Mod 的会话能力（晚绑定，见 [`SlotSessionPrompts`]）。
+    pub(crate) fn mod_session_prompts(&self) -> live2d_ai_mod_system::ModSessionPrompts {
+        live2d_ai_mod_system::ModSessionPrompts::new(SlotSessionPrompts { slot: self.clone() })
+    }
+}
+
+impl live2d_ai_mod_system::SessionPromptSink for SlotSessionPrompts {
+    fn enabled(&self) -> bool {
+        self.slot.try_get().is_some()
+    }
+    fn get(&self, session: &str) -> Option<String> {
+        self.slot
+            .try_get()
+            .and_then(|h| h.session_scopes().get(session))
+    }
+    fn set(&self, session: &str, prompt: &str) {
+        if let Some(h) = self.slot.try_get() {
+            h.session_scopes().set(session, prompt);
+        }
+    }
+    fn set_owned(&self, owner: &str, session: &str, prompt: &str) {
+        if let Some(h) = self.slot.try_get() {
+            h.session_scopes().set_owned(owner, session, prompt);
+        }
+    }
+    fn clear_owned(&self, owner: &str, session: &str) -> bool {
+        self.slot
+            .try_get()
+            .is_some_and(|h| h.session_scopes().clear_owned(owner, session))
+    }
+    fn clear_owner(&self, owner: &str) {
+        if let Some(h) = self.slot.try_get() {
+            h.session_scopes().clear_owner(owner);
+        }
+    }
+    fn clear(&self, session: &str) -> bool {
+        self.slot
+            .try_get()
+            .is_some_and(|h| h.session_scopes().clear(session))
+    }
+    fn clear_all(&self) {
+        if let Some(h) = self.slot.try_get() {
+            h.session_scopes().clear_all();
+        }
+    }
+    fn sessions(&self) -> Vec<String> {
+        self.slot
+            .try_get()
+            .map(|h| h.session_scopes().sessions())
+            .unwrap_or_default()
+    }
+    fn active(&self) -> Option<String> {
+        self.slot
+            .try_get()
+            .and_then(|h| h.session_scopes().active())
+    }
+    fn set_active(&self, session: Option<&str>) {
+        if let Some(h) = self.slot.try_get() {
+            h.session_scopes().set_active(session);
+        }
     }
 }
 
@@ -294,6 +382,8 @@ mod tests {
             // hub / gate 不会被触碰，给共享的空实例即可）。
             std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::new()),
             std::sync::Arc::new(crate::web_api::playback_gate::PlaybackGate::new()),
+            // M1R：空 PlaybackSource（本用例不触动态装配成功分支）。
+            crate::web_api::mod_capabilities::PlaybackSource::new(),
         );
         assert_eq!(
             status,

@@ -83,6 +83,30 @@ impl ModRegistry {
     ///   warn 日志、函数返回 `()`，于是 HTTP 200 + 界面「已启用 / 已保存」，
     ///   而磁盘上什么都没变（重启后开关回到旧值）。
     pub(super) fn persist_manifest(&self) -> Result<(), ModError> {
+        self.write_manifest_entries(None)
+    }
+
+    /// [`Self::persist_manifest`] 的带候选版本（M1R）：对 `override_id` 这个
+    /// Mod，用 `candidate`（而不是 entries 里的 config）写盘。
+    ///
+    /// [`Self::reload_config`] 用它实现「**先写盘、成功后才提交内存**」——
+    /// 旧实现先改 `e.config` 再 persist，写盘失败时内存已被污染，下一次任何
+    /// 成功写盘都会把这份**失败配置**夹带进 mods.json。
+    pub(super) fn persist_manifest_candidate(
+        &self,
+        override_id: &str,
+        candidate: &serde_json::Value,
+    ) -> Result<(), ModError> {
+        self.write_manifest_entries(Some((override_id, candidate)))
+    }
+
+    /// 写回内核：每个在册 id 的 entry **合并进磁盘既有对象**（M1R：保留
+    /// entry 内的未知字段——用户手写的 `notes` 之类不因我们写回而消失），
+    /// `enabled` / `config` 二键总是覆写为当前值（或候选值）。
+    fn write_manifest_entries(
+        &self,
+        candidate: Option<(&str, &serde_json::Value)>,
+    ) -> Result<(), ModError> {
         if self.manifest_path.is_none() {
             return Ok(());
         }
@@ -92,10 +116,24 @@ impl ModRegistry {
             .and_then(serde_json::Value::as_object_mut)
             .expect("刚刚保证是对象");
         for (id, entry) in &self.entries {
-            mods.insert(
-                (*id).to_string(),
-                serde_json::json!({ "enabled": entry.enabled, "config": entry.config }),
-            );
+            // M1R：合并而不是整条替换——entry 里 enabled/config 之外的键
+            //（用户手写 / 其它工具写入）原样保留。
+            let slot = mods
+                .entry((*id).to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            if !slot.is_object() {
+                *slot = serde_json::json!({});
+            }
+            let obj = slot.as_object_mut().expect("刚刚保证是对象");
+            obj.insert("enabled".to_string(), serde_json::json!(entry.enabled));
+            let config = if let Some((oid, cand)) = candidate
+                && *oid == **id
+            {
+                cand
+            } else {
+                &entry.config
+            };
+            obj.insert("config".to_string(), config.clone());
         }
         self.write_manifest_root(&root)
     }
@@ -170,4 +208,53 @@ fn persist_failed(what: &str) -> ModError {
     ModError::Other(format!(
         "mods.json {what}（本次改动只留在内存里，重启后会回到磁盘上的旧值）"
     ))
+}
+
+impl ModRegistry {
+    /// 把一份**字段 patch** 合并进 `mods.json` 的 `mods.<id>.config`
+    ///（M1R，Own Config Writer 的未注册 id 路径）。
+    ///
+    /// 与 [`Self::reload_config`] 的分工：那个要求 id 在注册表（走 entries
+    /// 合并 + 内存提交）；本方法**不要求**——desk-pet 在裸核心里不在工厂表，
+    /// 但它的右键菜单 / 换肤仍要持久化 `mods.desk-pet.config`。合并语义与
+    /// `merge_mod_config` 对齐（按键合并、保留未提及键与 entry 内未知字段），
+    /// 并走**同一条原子写盘路径**——所有 mods.json 写入都经 registry 锁 +
+    /// `write_manifest_root`，宿主单写者纪律不被旁路。
+    ///
+    /// 未注入 manifest 路径（纯内存 / 单测）→ no-op `Ok`（与 reload_config
+    /// 的口径一致：内存里没有可污染的东西）。
+    pub fn apply_raw_config_patch(
+        &self,
+        id: &str,
+        patch: &serde_json::Value,
+    ) -> Result<(), ModError> {
+        if self.manifest_path.is_none() {
+            return Ok(());
+        }
+        let mut root = self.manifest_root_for_write();
+        let mods = root
+            .get_mut("mods")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("刚刚保证是对象");
+        let slot = mods
+            .entry(id.to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if !slot.is_object() {
+            *slot = serde_json::json!({});
+        }
+        let obj = slot.as_object_mut().expect("刚刚保证是对象");
+        let config = obj
+            .entry("config".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if !config.is_object() {
+            *config = serde_json::json!({});
+        }
+        let config_obj = config.as_object_mut().expect("刚刚保证是对象");
+        if let Some(patch_obj) = patch.as_object() {
+            for (key, value) in patch_obj {
+                config_obj.insert(key.clone(), value.clone());
+            }
+        }
+        self.write_manifest_root(&root)
+    }
 }

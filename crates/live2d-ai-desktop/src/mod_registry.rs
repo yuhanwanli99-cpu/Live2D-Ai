@@ -244,6 +244,8 @@ mod tts_mode;
 // `merge_mod_config` 的既有调用点（`supervisor` / `web_api`）路径不变。
 pub use self::events::{merge_mod_config, mod_event_sink};
 pub use self::own_config_writer::OwnConfigWriter;
+// M1R：全局单写者安装点与旧 desk_pet 保存路径的入队入口（crate 内）。
+pub(crate) use self::own_config_writer::{install_global, submit_global_or_none};
 
 #[cfg(test)]
 mod tests_host;

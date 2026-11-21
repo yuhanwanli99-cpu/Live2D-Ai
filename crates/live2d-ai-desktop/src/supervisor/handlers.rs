@@ -344,11 +344,18 @@ pub(crate) fn drain_residual_events(rx: &mut mpsc::Receiver<EngineEvent>) {
 /// `session` 是本轮会话 id（与 `SayRequest.session` 同源，#19）：
 /// 前端按它把这一句写回真正发起这一轮的会话，而不是「现在的活动会话」。
 /// 为空 = 全局桶（不带会话），wire 上连 `session_id` 键都不出现。
-pub(crate) fn emit_user_line(emit: &Emit, epoch: u64, text: &str, session: Option<&str>) {
+pub(crate) fn emit_user_line(
+    emit: &Emit,
+    epoch: u64,
+    text: &str,
+    session: Option<&str>,
+    turn: Option<u64>,
+) {
     emit(AppEvent::Conversation(ConversationUiEvent::UserLine {
         epoch,
         text: text.to_string(),
         session: session.map(str::to_string),
+        turn,
     }));
 }
 

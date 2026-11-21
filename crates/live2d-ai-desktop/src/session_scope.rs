@@ -163,6 +163,10 @@ impl SessionScopeStore {
     }
 
     /// 包装成注入给 Mod 的能力句柄。
+    ///
+    /// M1R：生产装配改走 `SupervisorSlot::mod_session_prompts`（晚绑定门面），
+    /// 本方法保留给直接持有 `SessionScopeStore` 的调用方与单测（同表直包）。
+    #[allow(dead_code)]
     pub fn as_mod_prompts(&self) -> ModSessionPrompts {
         ModSessionPrompts::new(self.clone())
     }

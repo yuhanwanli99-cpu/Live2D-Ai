@@ -40,8 +40,23 @@ pub fn config_from_manifest(manifest: &Value) -> PetConfig {
 }
 
 /// 把当前宠物配置写回 `mods.desk-pet.config`，其它键保留。
-/// 文件不存在或不是对象时，写成只含这一段的 JSON。写失败只忽略（菜单不能因此卡住）。
+/// 写失败只忽略（菜单不能因此卡住）。
+///
+/// **M1R 单写者**：生产路径（cli_entry 已装全局 OwnConfigWriter）一律
+/// **入队**，由宿主后台线程合并 + 原子写盘——本函数不再直写 mods.json。
+/// 直写曾是第二个写者：与 `ModRegistry::persist_manifest` 并行读改写同一份
+/// 文件，互相回滚对方的修改、丢未知键。全局 writer 未安装（单测 / 非 web
+/// 上下文）时才走下方直写回退。
 pub fn save_config(path: &Path, config: &PetConfig) {
+    let patch = serde_json::json!({
+        "hit": config.hit.as_str(),
+        "opacity": config.opacity,
+        "always_on_top": config.always_on_top,
+        "height_ratio": config.height_ratio,
+    });
+    if crate::mod_registry::submit_global_or_none(DESK_PET_ID, patch) {
+        return; // 已入队：单写者线程会合并 + 原子写盘。
+    }
     let mut root = read_manifest(path);
     if !root.is_object() {
         root = serde_json::json!({});
@@ -136,7 +151,16 @@ pub fn skin_from_manifest(manifest: &Value) -> Option<String> {
 
 /// 只写当前皮肤；`save_config` 的 4 个键与任何其它键一字不动。
 /// 写失败只忽略（换肤不能因此卡住菜单）。
+///
+/// **M1R 单写者**：同 [`save_config`]——生产路径经全局 OwnConfigWriter
+/// 入队，不再直写 mods.json；未安装时回退直写（单测）。
 pub fn save_skin(path: &Path, skin_rel: &str) {
+    if crate::mod_registry::submit_global_or_none(
+        DESK_PET_ID,
+        serde_json::json!({ "skin": skin_rel }),
+    ) {
+        return; // 已入队：单写者线程会合并 + 原子写盘。
+    }
     let mut root = read_manifest(path);
     if let Some(object) = config_object_mut(&mut root) {
         object.insert("skin".to_string(), serde_json::json!(skin_rel));

@@ -62,9 +62,12 @@ impl ModRegistry {
         }
 
         let config = self.entries.get(id).map(|r| r.config.clone()).unwrap_or_default();
+        // M1R 真实受理：无 HostChannels（无 supervisor / 单测）时 say 恒 `false`
+        // ——旧实现兜底闭包返回 `true`，Mod 以为「已受理」，主链却没人接。
+        // 「受理成功」只能来自真实回路（say_source 或 HostChannels.say）。
         let say = self.say_source.clone()
             .or_else(|| self.host.as_ref().map(|h| h.say.clone()))
-            .unwrap_or_else(|| Arc::new(|_: String| true));
+            .unwrap_or_else(|| Arc::new(|_: String| false));
         match factory.create(self.make_services(id, say), config) {
             Ok(mut runtime) => {
                 let mut registrar = HostRegistrar { mod_id: id,
@@ -331,8 +334,15 @@ impl ModRegistry {
                 );
                 false
             }),
-            // SaySender 保持现有 say(t)
-            SaySender::new(move |t| say(t)),
+            // SaySender 保持现有 say(t)。M1R 真实受理：空 / 纯空白在**这里**
+            // 就拒绝（返回 false，不进 supervisor 通道）——ASR 转写为空、
+            // 输入框误触回车都不该变成一条「已受理」的空轮次。
+            SaySender::new(move |t| {
+                if t.trim().is_empty() {
+                    return false;
+                }
+                say(t)
+            }),
             // Mod→host event：只透传日志。配置写回走一等的 `apply_settings`
             // （rc.4 M4）——旧的 `{"__apply_settings":true,...}` 事件走私已删除。
             ModEventSender::new(|topic, payload| {

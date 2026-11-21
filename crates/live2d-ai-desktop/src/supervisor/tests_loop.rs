@@ -8,6 +8,35 @@ use super::*;
 use crate::app_event::{AppEvent, RootFact};
 use live2d_ai_mod_system::ModEventTopic;
 
+/// M1R 真实受理：空串 / 纯空白**直接拒绝**（不进 Say 通道、不占容量）——
+/// 「受理成功但内容为空」是假成功（ASR 转写为空时 UI 会显示一条空轮次）。
+#[test]
+fn say_rejects_empty_and_whitespace_text() {
+    let llm_base = spawn_llm_mock(Arc::new(Mutex::new(Vec::new())), String::new());
+    let tts_base = spawn_tts_mock();
+    let client = live2d_ai_runtime::OpenAiClient::new(
+        live2d_ai_runtime::LlmConfig::new(llm_base, "test-model"),
+        live2d_ai_runtime::TtsConfig::new(tts_base, "alloy"),
+    )
+    .expect("client");
+    let handle = spawn_supervisor(
+        SupervisorConfig {
+            client,
+            conversation: live2d_ai_runtime::ConversationConfig::new("人设"),
+            capabilities: live2d_ai_core::ModelCapabilities::all(),
+            audio: None,
+            config_path: None,
+            mod_events: None,
+        },
+        |_ev| {},
+    );
+    assert!(!handle.say(""), "空串必须拒绝");
+    assert!(!handle.say("  \t\r\n "), "纯空白必须拒绝");
+    assert!(!handle.say_scoped("   ", None), "带会话入口同样拒绝");
+    // 拒绝不占用容量 1 的 Say 通道：真实文本仍能立刻入队。
+    assert!(handle.say("真实的一句话"), "拒绝不得占用通道容量");
+}
+
 #[test]
 fn closed_loop_two_turns_commit_history_via_drain_path() {
     let _ = ControlCommand::Stop; // 命令通道枚举与句柄 API 联动的引用锚

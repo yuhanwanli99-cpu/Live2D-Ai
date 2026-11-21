@@ -130,6 +130,10 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
         live2d_ai_mod_system::FrontendEventHub::new(),
     ));
     let own_config_writer = crate::mod_registry::OwnConfigWriter::spawn();
+    // M1R：装成进程级全局单写者——旧 desk_pet 右键菜单 / 换肤的保存路径
+    //（manifest::save_config / save_skin）从此入队本 writer，不再直写
+    // mods.json（消灭第二个写者）。
+    crate::mod_registry::install_global(std::sync::Arc::clone(&own_config_writer));
 
     // 2) 装配 supervisor（仅当配置文件存在且可解析）。
     //    **先于 ModRegistry 启动**：registry 需把 supervisor 作为 HostChannels
@@ -172,8 +176,8 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
             std::sync::Arc::clone(&ctx.frontend_events_hub),
             std::sync::Arc::clone(&ctx.playback_gate),
         ) {
-            // M1：supervisor 与它的 Playback 读数一起返回（后者注入
-            // HostChannels，前端 Mod 只读快照）。
+            // M1：supervisor 与它的 Playback 读数一起返回（后者装进
+            // `ctx.playback_source`，HostChannels 的 playback 能力从它现取）。
             Ok((handle, playback)) => {
                 println!("web: supervisor 已启动（详见日志）");
                 // P1WS-1：先**包成 Arc** 再注入到 StatusContext（`Arc` 是
@@ -190,9 +194,11 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
                 ctx.status_ctx
                     .set_performance_source(Box::new(move || handle_for_perf.performance_stats()));
                 ctx = ctx.with_supervisor(handle.clone());
-                Some((
-                    std::sync::Arc::clone(ctx.try_get_supervisor().as_ref().expect("just set")),
-                    playback,
+                // M1R：Playback 读数进晚绑定持有者（晚于 with_supervisor 无妨：
+                // 持有者与槽位都是 Arc 共享，闭包现取）。
+                ctx.playback_source.set(playback);
+                Some(std::sync::Arc::clone(
+                    ctx.try_get_supervisor().as_ref().expect("just set"),
                 ))
             }
             Err(e) => {
@@ -211,170 +217,34 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
     // 桌宠窗的唯一进程内出口：复用同一个 supervisor 句柄的 `say`，不新开
     // HTTP 回路、不新起播放器（出声仍是桌面进程里已有的 cpal）。窗没开时
     // `bridge` 不分配事件通道，也不会去抢麦克风。
-    let pet_say: Option<crate::desk_pet::bridge::SayFn> =
-        supervisor_opt.as_ref().map(|(sup, _playback)| {
-            let sup = std::sync::Arc::clone(sup);
-            std::sync::Arc::new(move |text: String| sup.say(text)) as crate::desk_pet::bridge::SayFn
-        });
+    let pet_say: Option<crate::desk_pet::bridge::SayFn> = supervisor_opt.as_ref().map(|sup| {
+        let sup = std::sync::Arc::clone(sup);
+        std::sync::Arc::new(move |text: String| sup.say(text)) as crate::desk_pet::bridge::SayFn
+    });
     crate::desk_pet::bridge::install_host(pet_say, asr_key_for_pet);
 
     // 3) 装配 ModRegistry（节点 E5，2026-08-30）：用静态编译的
     //    AVAILABLE_MOD_FACTORIES + manifest 配置；start_all() 启动 enabled Mod。
-    //    若 supervisor 已就绪，注入 HostChannels（Mod→host 真实回路）：
-    //    say → supervisor.say；Mod 探测就绪的事件 → settings 写盘 + reload。
+    //
+    //    **M1R：HostChannels 一律晚绑定**（见 [`web_host_channels`]）——
+    //    say / reload / session_prompts 经 supervisor 槽位现取当前句柄，
+    //    playback 经 `ctx.playback_source` 持有者。这样「无配置启动 →
+    //    PATCH 动态装配 supervisor」之后，Mod 拿到的就是**新** supervisor 的
+    //    完整能力，而不是启动时静态捕获的半套（或干脆没有的那套）。
     //    **动作不在其中**（2026-09-12，rc.2）：`ActionRequest → core` 那条线已整体
     //    删除，动作在产品路径上不存在（core-chain-baseline.md §3.3）。
-    let registry = match &supervisor_opt {
-        Some((supervisor, playback)) => {
-            let sup_for_say = Arc::clone(supervisor);
-            let sup_for_reload = Arc::clone(supervisor);
-            // L1 基座：把 supervisor 的会话作用域表（**同一个 Arc**）交给 ModRegistry，
-            // 于是 persona / memory 写进去的会话人设与 supervisor 每轮读的是同一张表。
-            let session_prompts_for_mods = supervisor.session_scopes().as_mod_prompts();
-            let cfg_path_for_settings = config_path.clone();
-            ModRegistry::new(crate::AVAILABLE_MOD_FACTORIES, &mods_manifest_for_web())
-                .with_host_channels(crate::mod_registry::HostChannels {
-                    say: Arc::new(move |t| sup_for_say.say(t)),
-                    // P0-4 真实闭环：Mod 探测就绪后经一等的
-                    // `ModServices.apply_settings` 提交 namespaced patch（rc.4 M4），
-                    // 这里复用 settings_routes 的 PATCH 内核完成写盘 + supervisor.reload。
-                    apply_settings: Arc::new(move |patch_json: serde_json::Value| {
-                        use live2d_ai_runtime::settings::patch::SettingsPatch;
-                        use live2d_ai_runtime::AppSettings;
-                        // patch_json 是 namespaced JSON（如 {"llm":{"base_url":...}}），
-                        // 反序列化为 SettingsPatch 三态结构。
-                        let patch: SettingsPatch =
-                            match serde_json::from_value(patch_json) {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    tracing::error!(target: "mod", "apply_settings patch 反序列化失败: {e}");
-                                    return false;
-                                }
-                            };
-                        // 读取当前 settings，应用 patch，写盘。
-                        let current = match AppSettings::load_from_path(&cfg_path_for_settings) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                tracing::error!(target: "mod", "apply_settings 读取当前配置失败: {e}");
-                                return false;
-                            }
-                        };
-                        let (next, outcome) = match live2d_ai_runtime::settings::patch::apply_patch(&current, &patch) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                tracing::error!(target: "mod", "apply_settings apply_patch 失败: {e}");
-                                return false;
-                            }
-                        };
-                        // 只有真正变更才写盘。
-                        if !matches!(outcome, live2d_ai_runtime::settings::patch::PatchOutcome::Updated) {
-                            tracing::info!(target: "mod", "apply_settings 无变更，跳过写盘");
-                            // 即使无变更，也触发 reload 让 supervisor 重读（探活确认）。
-                            sup_for_reload.reload();
-                            return true;
-                        }
-                        // **合并写回**：保留现有配置的注释与排版。
-                        let toml_text = match next
-                            .to_toml_string_merging(std::path::Path::new(
-                                &cfg_path_for_settings,
-                            )) {
-                            Ok(t) => t,
-                            Err(e) => {
-                                // 读 / 解析现有配置失败 → 零写盘（与 settings_routes 同一口径）。
-                                tracing::error!(target: "mod",
-                                    "apply_settings 合并现有配置失败（拒绝覆盖）: {e}");
-                                return false;
-                            }
-                        };
-                        let target = std::path::Path::new(&cfg_path_for_settings);
-                        if let Some(parent) = target.parent()
-                            && !parent.as_os_str().is_empty()
-                        && let Err(e) = std::fs::create_dir_all(parent)
-                        {
-                            tracing::error!(target: "mod", "apply_settings create_dir_all 失败: {e}");
-                            return false;
-                        }
-                        let tmp = match live2d_ai_runtime::settings::patch::plan_atomic_write(target, &toml_text) {
-                            Ok(t) => t,
-                            Err(e) => {
-                                tracing::error!(target: "mod", "apply_settings plan_atomic_write 失败: {e}");
-                                return false;
-                            }
-                        };
-                        if let Err(e) = std::fs::rename(&tmp, target) {
-                            let _ = std::fs::remove_file(&tmp);
-                            tracing::error!(target: "mod", "apply_settings rename 失败: {e}");
-                            return false;
-                        }
-                        tracing::info!(target: "mod", "apply_settings 写盘成功，触发 supervisor.reload()");
-                        sup_for_reload.reload();
-                        true
-                    }),
-                    config_path: config_path.clone(),
-                    session_prompts: session_prompts_for_mods,
-                    // P1-3：Mod 产出的按句 cue → 与 WS 客户端订阅的同一个 broadcaster
-                    // （rc4 起核心第二路直接 emit AppEvent，不经过这条 Mod 通道）。
-                    cues: {
-                        let bc = ctx.broadcaster.clone();
-                        Arc::new(move |cue: serde_json::Value| {
-                            // 与其余 WS 帧同形（type + data）；封装在 ws::action_cue_frame。
-                            bc.broadcast(&ws::action_cue_frame(&cue));
-                            true
-                        })
-                    },
-                    // rc.4 M5：脱敏设置读取——Mod 可读当前生效设置（无密钥、无变量名），
-                    // 角色卡 Mod 用它记住主链原本的 system_prompt 以便禁用时还原。
-                    //
-                    // W6（症状④ E6，选 (a) 统一口径）：改用**强口径**
-                    // `settings_to_view_with_keys` + `secrets::lookup`，与
-                    // GET/PUT /api/v1/env、GET/PATCH /api/v1/settings 一致——
-                    // `has_api_key` = 「声明了变量名**且**值真的读得到」。
-                    // Mod 面没有「必须弱口径」的实际理由：它读的是同一份
-                    // AppSettings，注入 lookup 不额外暴露任何密钥（视图本就不含
-                    // 变量名与明文）。两种语义的说明见 runtime `settings/view.rs`。
-                    read_settings: {
-                        let path_for_read = config_path.clone();
-                        Arc::new(move || {
-                            let Ok(s) = live2d_ai_runtime::AppSettings::load_from_path(&path_for_read) else {
-                                return serde_json::json!({});
-                            };
-                            serde_json::to_value(
-                                live2d_ai_runtime::settings::view::settings_to_view_with_keys(
-                                    &s,
-                                    &live2d_ai_runtime::secrets::lookup,
-                                ),
-                            )
-                            .unwrap_or_else(|_| serde_json::json!({}))
-                        })
-                    },
-                    // ---------------- M1：通用前端宿主能力 ----------------
-                    // 语义与红线见 mod-system（readiness / frontend / capabilities）；
-                    // 这里一次性注入，`make_services` 再逐 Mod 分发。
-                    readiness: readiness.clone(),
-                    frontend_events: live2d_ai_mod_system::FrontendEvents::new(
-                        std::sync::Arc::clone(&ctx.frontend_events_hub),
-                    ),
-                    playback: playback.clone(),
-                    speech: crate::web_api::mod_capabilities::speech_recognizer(
-                        std::sync::Arc::clone(&ctx.status_ctx),
-                    ),
-                    model_catalog: crate::web_api::mod_capabilities::model_catalog(),
-                    own_config: std::sync::Arc::clone(&own_config_writer),
-                    app_launcher: crate::web_api::mod_capabilities::app_launcher(
-                        readiness.clone(),
-                    ),
-                })
-                // rc.4 M1：注入 manifest 路径，enable/disable/config 原子写回。
-                .with_manifest_path(mods_path_for_web())
-        }
-        None => {
-            println!(
-                "web: 无 supervisor，ModRegistry 以 no-op HostChannels 启动（Mod action 会被丢弃）"
-            );
-            ModRegistry::new(crate::AVAILABLE_MOD_FACTORIES, &mods_manifest_for_web())
-                .with_manifest_path(mods_path_for_web())
-        }
-    };
+    if supervisor_opt.is_none() {
+        println!("web: 无 supervisor，HostChannels 走晚绑定（PATCH 动态装配后 Mod 能力自动补齐）");
+    }
+    let registry = ModRegistry::new(crate::AVAILABLE_MOD_FACTORIES, &mods_manifest_for_web())
+        .with_host_channels(web_host_channels(
+            &ctx,
+            &config_path,
+            &readiness,
+            &own_config_writer,
+        ))
+        // rc.4 M1：注入 manifest 路径，enable/disable/config 原子写回。
+        .with_manifest_path(mods_path_for_web());
     let mut registry = registry;
     registry.start_all();
     println!(
@@ -457,8 +327,8 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
             // 兜底——若槽位已被别处 take 走（如未来动态替换路径），走兜底）。
             if let Some(slot_handle) = ctx.take_supervisor_for_reclaim() {
                 reclaim_supervisor(slot_handle);
-                println!("web: supervisor 已 join（来自 slot）");
-            } else if let Some((sup, _playback)) = supervisor_opt {
+                println!("web: supervisor 已 join（来自槽位）");
+            } else if let Some(sup) = supervisor_opt {
                 reclaim_supervisor(sup);
                 println!("web: supervisor 已 join（来自局部）");
             }
@@ -567,6 +437,158 @@ pub(crate) fn config_watch_post_reload(
 /// `StatusContext::refresh_from_disk`）。
 pub(crate) type ReasoningGate = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// M1R（desk-pet 拆分）：web 模式的 HostChannels——**全部回路晚绑定**。
+///
+/// 为什么必须是晚绑定：HostChannels 在 ModRegistry 构造时注入并被
+/// `make_services` 打包进 `ModServices`，但 supervisor 可能**晚于** registry
+/// 存在（无配置启动 → PATCH 动态装配）。旧实现把 say / session_prompts /
+/// playback 在启动时静态捕获：
+/// - 无 supervisor 启动 → registry 根本没有 HostChannels；
+/// - PATCH 动态装配成功 → supervisor 建了，Mod 却还拿着旧的（或没有的）通道。
+///
+/// 现在三条回路都经「现取」间接层：
+/// - `say` → supervisor 槽位（无 supervisor / 空·空白文本 = `false`，真实受理）；
+/// - `apply_settings` → 写盘逻辑不变，reload 从槽位现取（无 supervisor 时
+///   只写盘；后续 PATCH 动态装配自然读到新配置）；
+/// - `session_prompts` → [`SupervisorSlot::mod_session_prompts`]（逐方法现取）；
+/// - `playback` → `ctx.playback_source` 持有者（启动 / 动态装配成功后 set）。
+///
+/// 抽成独立函数是为了可单测（`tests_host_channels.rs`）：不跑整个 web 模式
+/// 就能证明「空槽位拒绝 → 装配后打通」的时序。
+pub(crate) fn web_host_channels(
+    ctx: &ServerContext,
+    config_path: &str,
+    readiness: &live2d_ai_mod_system::HostReadiness,
+    own_config_writer: &std::sync::Arc<crate::mod_registry::OwnConfigWriter>,
+) -> crate::mod_registry::HostChannels {
+    // say：晚绑定槽位。空 / 纯白白的拒绝在 supervisor.say 里也有（双保险：
+    // 本层拒绝保证「没进通道」，supervisor 层拒绝保证「绕过本层的调用方」）。
+    let say_slot = ctx.supervisor_slot.clone();
+    // apply_settings 的 reload 侧同样晚绑定。
+    let reload_slot = ctx.supervisor_slot.clone();
+    let cfg_path_for_settings = config_path.to_string();
+    crate::mod_registry::HostChannels {
+        say: Arc::new(move |t: String| {
+            if t.trim().is_empty() {
+                return false;
+            }
+            say_slot.try_get().is_some_and(|s| s.say(t))
+        }),
+        // P0-4 真实闭环（rc.4 M4）+ M1R 晚绑定 reload：写盘内核不变，
+        // `supervisor.reload()` 改为从槽位现取——无 supervisor（纯控制平面）
+        // 时写盘照常，reload 缺席（PATCH 动态装配路径由 ensure_after_patch 补）。
+        apply_settings: Arc::new(move |patch_json: serde_json::Value| {
+            use live2d_ai_runtime::AppSettings;
+            use live2d_ai_runtime::settings::patch::SettingsPatch;
+            let patch: SettingsPatch = match serde_json::from_value(patch_json) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::error!(target: "mod", "apply_settings patch 反序列化失败: {e}");
+                    return false;
+                }
+            };
+            let current = match AppSettings::load_from_path(&cfg_path_for_settings) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::error!(target: "mod", "apply_settings 读取当前配置失败: {e}");
+                    return false;
+                }
+            };
+            let (next, outcome) =
+                match live2d_ai_runtime::settings::patch::apply_patch(&current, &patch) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::error!(target: "mod", "apply_settings apply_patch 失败: {e}");
+                        return false;
+                    }
+                };
+            if !matches!(
+                outcome,
+                live2d_ai_runtime::settings::patch::PatchOutcome::Updated
+            ) {
+                tracing::info!(target: "mod", "apply_settings 无变更，跳过写盘");
+                if let Some(sup) = reload_slot.try_get() {
+                    sup.reload();
+                }
+                return true;
+            }
+            let toml_text = match next
+                .to_toml_string_merging(std::path::Path::new(&cfg_path_for_settings))
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::error!(target: "mod", "apply_settings 合并现有配置失败（拒绝覆盖）: {e}");
+                    return false;
+                }
+            };
+            let target = std::path::Path::new(&cfg_path_for_settings);
+            if let Some(parent) = target.parent()
+                && !parent.as_os_str().is_empty()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                tracing::error!(target: "mod", "apply_settings create_dir_all 失败: {e}");
+                return false;
+            }
+            let tmp = match live2d_ai_runtime::settings::patch::plan_atomic_write(
+                target, &toml_text,
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::error!(target: "mod", "apply_settings plan_atomic_write 失败: {e}");
+                    return false;
+                }
+            };
+            if let Err(e) = std::fs::rename(&tmp, target) {
+                let _ = std::fs::remove_file(&tmp);
+                tracing::error!(target: "mod", "apply_settings rename 失败: {e}");
+                return false;
+            }
+            tracing::info!(target: "mod", "apply_settings 写盘成功，触发 supervisor.reload()");
+            if let Some(sup) = reload_slot.try_get() {
+                sup.reload();
+            }
+            true
+        }),
+        config_path: config_path.to_string(),
+        // L1 基座（M1R 晚绑定）：逐方法现取当前 supervisor 的会话作用域表。
+        session_prompts: ctx.supervisor_slot.mod_session_prompts(),
+        // P1-3：Mod 产出的按句 cue → 与 WS 客户端订阅的同一个 broadcaster。
+        cues: {
+            let bc = ctx.broadcaster.clone();
+            Arc::new(move |cue: serde_json::Value| {
+                bc.broadcast(&ws::action_cue_frame(&cue));
+                true
+            })
+        },
+        // rc.4 M5：脱敏设置读取（与 GET/PATCH /api/v1/settings 同一强口径）。
+        read_settings: {
+            let path_for_read = config_path.to_string();
+            Arc::new(move || {
+                let Ok(s) = live2d_ai_runtime::AppSettings::load_from_path(&path_for_read) else {
+                    return serde_json::json!({});
+                };
+                serde_json::to_value(
+                    live2d_ai_runtime::settings::view::settings_to_view_with_keys(
+                        &s,
+                        &live2d_ai_runtime::secrets::lookup,
+                    ),
+                )
+                .unwrap_or_else(|_| serde_json::json!({}))
+            })
+        },
+        // ---------------- M1/M1R：通用前端宿主能力 ----------------
+        readiness: readiness.clone(),
+        frontend_events: live2d_ai_mod_system::FrontendEvents::new(Arc::clone(
+            &ctx.frontend_events_hub,
+        )),
+        playback: ctx.playback_source.capability(),
+        speech: crate::web_api::mod_capabilities::speech_recognizer(Arc::clone(&ctx.status_ctx)),
+        model_catalog: crate::web_api::mod_capabilities::model_catalog(),
+        own_config: std::sync::Arc::clone(own_config_writer),
+        app_launcher: crate::web_api::mod_capabilities::app_launcher(readiness.clone()),
+    }
+}
+
 pub(crate) fn build_web_supervisor(
     config_path: &str,
     broadcaster: ws::Broadcaster,
@@ -648,8 +670,15 @@ pub(crate) fn build_web_supervisor(
     // 两个 emit 闭包（有/无 cpal 声卡）各持一份 clone。
     let show_reasoning_for_emit = show_reasoning.clone();
     let show_reasoning_for_emit2 = show_reasoning;
-    // M1：前端事件 hub 也各持一份 clone（emit 内投影发布；无订阅者≈no-op）。
+    // M1R：前端事件 hub + 身份态也各持一份 clone。发布走
+    // `publish_frontend_event`（UserLine 锚定 turn/session，同轮事件补齐身份；
+    // emit 闭包与 supervisor 同线程，身份态无竞态）。
     let frontend_events_for_emit = std::sync::Arc::clone(&frontend_events);
+    let frontend_identity_for_emit =
+        std::sync::Mutex::new(crate::supervisor::FrontendIdentity::default());
+    let frontend_events_for_emit2 = frontend_events;
+    let frontend_identity_for_emit2 =
+        std::sync::Mutex::new(crate::supervisor::FrontendIdentity::default());
     let handle = Arc::new({
         // WS 音频广播（F6-T2）：browser 模式下它是出声的**唯一路径**，默认开；
         // server 模式下需显式 `LIVE2D_AI_WS_AUDIO=1` 才额外广播（旧行为，二者都响）。
@@ -693,13 +722,13 @@ pub(crate) fn build_web_supervisor(
                     mod_events: mod_events.clone(),
                 },
                 move |ev| {
-                    // M1：前端事件投影发布（先于 WS 闸门——前端通道只投影五类
+                    // M1R：前端事件投影发布（先于 WS 闸门——前端通道只投影五类
                     // 对话事实，与「思考帧是否下发」的开关正交）。
-                    if let Some((kind, epoch, session)) =
-                        crate::supervisor::project_conversation_to_frontend(&ev)
-                    {
-                        frontend_events_for_emit.publish(kind, epoch, session);
-                    }
+                    crate::supervisor::publish_frontend_event(
+                        &frontend_events_for_emit,
+                        &ev,
+                        &frontend_identity_for_emit,
+                    );
                     // **思考闸门**：`llm.show_reasoning=false`（缺省）时思考帧
                     // 不下发（正文/音频/状态/错误不受影响）。
                     if !ws::should_broadcast(&ev, show_reasoning_for_emit()) {
@@ -723,12 +752,12 @@ pub(crate) fn build_web_supervisor(
                     mod_events: mod_events.clone(),
                 },
                 move |ev| {
-                    // M1：同上——前端事件投影发布（与 WS 闸门正交）。
-                    if let Some((kind, epoch, session)) =
-                        crate::supervisor::project_conversation_to_frontend(&ev)
-                    {
-                        frontend_events.publish(kind, epoch, session);
-                    }
+                    // M1R：同上——前端事件投影发布（与 WS 闸门正交）。
+                    crate::supervisor::publish_frontend_event(
+                        &frontend_events_for_emit2,
+                        &ev,
+                        &frontend_identity_for_emit2,
+                    );
                     // 同上：思考帧受 `llm.show_reasoning` 门控。
                     if !ws::should_broadcast(&ev, show_reasoning_for_emit2()) {
                         return;

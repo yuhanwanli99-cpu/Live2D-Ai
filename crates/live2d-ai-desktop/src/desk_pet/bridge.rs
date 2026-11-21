@@ -233,6 +233,7 @@ mod tests {
             epoch: 7,
             text: "用户说的".to_string(),
             session: None,
+            turn: None,
         });
         assert_eq!(
             map_app_event(&user),
