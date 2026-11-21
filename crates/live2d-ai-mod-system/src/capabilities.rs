@@ -227,7 +227,11 @@ impl ModModelCatalog {
 pub struct OwnConfigStatus {
     /// 已入队、尚未落盘的 patch 数。
     pub pending: u32,
-    /// 最近一次**成功**持久化的版本号（单调递增；0 = 从未成功过）。
+    /// 最近一次**成功落盘**的提交序号（M1R2：提交序号在**入队时**由宿主
+    /// 分配、per-Mod 单调递增，**不是成功次数**——Mod 可安全把它当提交 ID：
+    /// 「我提交时拿到的序号 N == confirmed_version」即代表 N 已确认）。
+    /// 序号跳变（N-1 → N+1）= 中间有提交失败，见 [`Self::last_error`]。
+    /// 0 = 从未成功过。
     pub confirmed_version: u64,
     /// 最近一次失败原因（`None` = 无失败 / 无记录）。
     ///
@@ -248,12 +252,15 @@ pub struct OwnConfigStatus {
 #[derive(Clone)]
 pub struct ModOwnConfig {
     mod_id: Option<&'static str>,
-    submit_fn: Option<Arc<dyn Fn(&'static str, serde_json::Value) -> bool + Send + Sync>>,
+    /// 提交一份字段 patch；`Some(seq)` = 已入队并分配提交序号（见
+    /// [`Self::submit`] 的确认判定），`None` = 被拒。
+    #[allow(clippy::type_complexity)]
+    submit_fn: Option<Arc<dyn Fn(&'static str, serde_json::Value) -> Option<u64> + Send + Sync>>,
     status_fn: Option<Arc<dyn Fn(&'static str) -> OwnConfigStatus + Send + Sync>>,
 }
 
 impl ModOwnConfig {
-    /// 未注入的空实现：`submit` 恒 `false`（不静默丢写）。
+    /// 未注入的空实现：`submit` 恒 `None`（不静默丢写）。
     pub fn disabled() -> Self {
         Self {
             mod_id: None,
@@ -265,7 +272,7 @@ impl ModOwnConfig {
     /// 由宿主注入（绑定 mod_id；见宿主侧 OwnConfigWriter 的 `for_mod`）。
     pub fn new(
         mod_id: &'static str,
-        submit_fn: impl Fn(&'static str, serde_json::Value) -> bool + Send + Sync + 'static,
+        submit_fn: impl Fn(&'static str, serde_json::Value) -> Option<u64> + Send + Sync + 'static,
         status_fn: impl Fn(&'static str) -> OwnConfigStatus + Send + Sync + 'static,
     ) -> Self {
         Self {
@@ -280,10 +287,19 @@ impl ModOwnConfig {
         self.mod_id.is_some() && self.submit_fn.is_some()
     }
 
-    /// 提交一份字段 patch；`true` = 已入队（不等于已落盘，见 [`Self::status`]）。
-    pub fn submit(&self, patch: serde_json::Value) -> bool {
+    /// 提交一份字段 patch。
+    ///
+    /// 返回 `Some(seq)` = 已入队，`seq` 是宿主为**本次提交**分配的提交序号
+    ///（per-Mod 单调递增，从 1 起）——**确认判定用相等**：
+    /// `status().confirmed_version == seq` 即本次提交已成功落盘；confirmed
+    /// 越过 `seq`（跳号）= 本次提交**失败**（`last_error` 有原因），后续提交
+    /// 的成功不会挽回本次未落盘的字段。`None` = 被拒（队列满 / 通道关闭 /
+    /// 能力未注入），**未入队、未分配序号**。
+    ///
+    /// 入队不等于落盘；结果经 [`Self::status`] 异步观测。
+    pub fn submit(&self, patch: serde_json::Value) -> Option<u64> {
         let (Some(id), Some(f)) = (self.mod_id, &self.submit_fn) else {
-            return false;
+            return None;
         };
         f(id, patch)
     }

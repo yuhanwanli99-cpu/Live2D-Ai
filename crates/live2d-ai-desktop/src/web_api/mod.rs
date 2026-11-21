@@ -659,10 +659,13 @@ pub fn start_server(ctx: ServerContext, port: u16) -> std::io::Result<tiny_http:
     // **D-P0B**：把监听端口注入 ctx.security；`allow_no_origin` 走环境变量
     // `LIVE2D_AI_ALLOW_NO_ORIGIN`（caller 已在 ctx 里设的 flag 保留）。
     // 这样 cli_entry 不用动；`with_security` 仍可显式覆盖。
+    // M1R2：用**实际绑定端口**（`actual_port`），不是请求端口——请求 0
+    //（内核分配）时 Origin/WS 校验若拿着 0 去比对，正常浏览器请求会被
+    // 当成跨端口而拒绝。
     let allow_no_origin =
         ctx.security.allow_no_origin || crate::web_api::security::read_allow_no_origin_from_env();
     let ctx = ServerContext {
-        security: crate::web_api::security::SecurityContext::new(port, allow_no_origin),
+        security: crate::web_api::security::SecurityContext::new(actual_port, allow_no_origin),
         ..ctx
     };
 

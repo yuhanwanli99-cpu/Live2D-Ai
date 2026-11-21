@@ -202,15 +202,15 @@ pub fn handle_chat_with_supervisor(
         Ok(p) => p,
         Err(_) => return invalid_payload("请求体不是合法 JSON 或缺字段"),
     };
+    // M1R2：纯空白=空串，且必须在副作用（切会话/广播）前拒绝，避免误报 429。
     let text = match parsed.text {
-        Some(t) if !t.is_empty() => t,
+        Some(t) if !t.trim().is_empty() => t,
         _ => return invalid_payload("字段 text 必填且非空"),
     };
     let Some(handle) = handle else {
         return no_supervisor();
     };
     // V10 §9.3（阶段4e）：**新用户消息** = 取消上一轮编排 + 回该会话 baseline。
-    //
     // 这里**不**注入 server 侧 Stop：`supervisor/turn.rs` 的 `do_stop!` 在收到
     // Stop 时会 `while say_rx.try_recv().is_ok() {}`（清 pending says）——那样这条
     // 新消息会被自己的 Stop 吞掉。新消息这条路径上的「清三样」由上一轮的取消事务

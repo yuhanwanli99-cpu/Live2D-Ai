@@ -19,7 +19,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use crate::app_event::{AppEvent, ConversationUiEvent};
 use crate::audio::MouthSnapshot;
@@ -47,7 +47,12 @@ struct Host {
     asr_key: Option<String>,
 }
 
-static HOST: OnceLock<Host> = OnceLock::new();
+/// M1R2：**可替换**（曾用 `OnceLock`，"只认第一次"导致无配置启动 →
+/// PATCH 动态装配 supervisor 后桥里仍是启动期的 `None`——首次配置闭环
+/// 断裂）。宿主在两处安装/刷新：`cli_entry::run_web_mode` 启动时，和
+/// `supervisor_slot::ensure_after_patch` 动态装配/热重载成功后；最新一次
+/// 生效。
+static HOST: Mutex<Option<Host>> = Mutex::new(None);
 /// `None` = 宠物窗没开（此时连 `Sender` 都不存在）。
 static EVENT_TX: Mutex<Option<mpsc::Sender<PetEvent>>> = Mutex::new(None);
 /// 正在播自己的声音：按住说话在这段时间不听（与 Flutter
@@ -56,23 +61,33 @@ static PLAYING: AtomicBool = AtomicBool::new(false);
 /// 当前 cpal facade 的实际输出快照；浏览器 / 无声卡时必须为 None。
 static MOUTH_SNAPSHOT: Mutex<Option<MouthSnapshot>> = Mutex::new(None);
 
-/// 启动期注入（见 `web_api::cli_entry::run_web_mode`）。重复调用只认第一次。
+/// 宿主注入（见 `web_api::cli_entry::run_web_mode` 与
+/// `web_api::supervisor_slot::ensure_after_patch`）。**可重复调用：最新一次
+/// 生效**——PATCH 动态装配 supervisor 后宿主重装，桥立即拿到新句柄 /
+/// 新 ASR key，无需重启进程。
 pub fn install_host(say: Option<SayFn>, asr_key: Option<String>) {
-    let _ = HOST.set(Host { say, asr_key });
+    match HOST.lock() {
+        Ok(mut g) => *g = Some(Host { say, asr_key }),
+        Err(poisoned) => *poisoned.into_inner() = Some(Host { say, asr_key }),
+    }
 }
 
 /// 非空文本 → 直接 `supervisor.say`（热槽 / 导演 / 逐句合成照旧在这一轮里）。
 /// 没装 supervisor（纯控制平面）时返回 false，调用方只记日志。
 pub fn say(text: &str) -> bool {
-    HOST.get()
-        .and_then(|h| h.say.as_ref())
+    // 只 clone `SayFn`（Arc）再调用：不在锁内调宿主闭包，避免任何潜在的
+    // 重入（闭包触发 `install_host`）死锁。
+    HOST.lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|h| h.say.clone()))
         .is_some_and(|f| f(text.to_string()))
 }
 
 /// `[asr].api_key_env` 解析出来的钥匙；**空串视作没配**。
 pub fn asr_key() -> Option<String> {
-    HOST.get()
-        .and_then(|h| h.asr_key.clone())
+    HOST.lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|h| h.asr_key.clone()))
         .filter(|k| !k.is_empty())
 }
 
@@ -251,6 +266,45 @@ mod tests {
         publish(PetEvent::VoiceStarted);
         publish(PetEvent::VoiceEnded);
         assert!(!is_playing(), "窗没开时不应留下播放态");
+    }
+
+    /// M1R2：`install_host` **可替换**（曾是 `OnceLock`「只认第一次」——
+    /// 无配置启动 → PATCH 动态装配 supervisor 后桥里还是启动期的 `None`，
+    /// 首次配置后旧桌宠桥永远调不通）。装 None → 装闭包 → 重装 None，
+    /// 每一步的 say / asr_key 都必须反映**最新一次**安装。结束时还原为
+    /// None，不污染并行测试。
+    #[test]
+    fn install_host_is_replaceable_latest_install_wins() {
+        // 初始态（或前一轮还原后的态）：无宿主。
+        install_host(None, None);
+        assert!(!say("你好"), "无宿主 → false");
+        assert_eq!(asr_key(), None);
+
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_for_fn = std::sync::Arc::clone(&hits);
+        install_host(
+            Some(Arc::new(move |text: String| {
+                assert_eq!(text, "宠物窗说的话");
+                hits_for_fn.fetch_add(1, Ordering::SeqCst);
+                true
+            })),
+            Some("sk-fake-key".to_string()),
+        );
+        assert!(say("宠物窗说的话"), "新宿主装上 → say 可用");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "闭包真的被调用");
+        assert_eq!(
+            asr_key().as_deref(),
+            Some("sk-fake-key"),
+            "ASR key 随新安装生效"
+        );
+
+        // 重装（PATCH 后刷新）：最新一次覆盖旧的。
+        install_host(Some(Arc::new(|_text: String| false)), None);
+        assert!(!say("再试"), "旧闭包已被替换，新闭包返回 false");
+        assert_eq!(asr_key(), None, "新安装没带 key → 旧 key 不得残留");
+
+        // 还原，不泄漏到并行用例。
+        install_host(None, None);
     }
 
     #[test]

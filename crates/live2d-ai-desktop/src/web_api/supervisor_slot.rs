@@ -123,6 +123,18 @@ impl SupervisorSlot {
         playback_source: crate::web_api::mod_capabilities::PlaybackSource,
     ) -> ApplyStatus {
         if let Some(existing) = self.try_get() {
+            // M1R2：槽位已有 supervisor（PATCH 只触发热重载）时，旧桌宠桥的
+            // ASR key 也要随**最新配置**刷新——句柄不变，say 闭包按同一句柄
+            // 重建（与启动期等价）。不刷新的话，启动后才配置的 ASR key 永远
+            // 到不了宠物窗。
+            let sup_for_pet = Arc::clone(&existing);
+            crate::desk_pet::bridge::install_host(
+                Some(
+                    std::sync::Arc::new(move |text: String| sup_for_pet.say(text))
+                        as crate::desk_pet::bridge::SayFn,
+                ),
+                crate::web_api::voice_asr::asr_key(&status_ctx.settings_snapshot()),
+            );
             // S-001（2026-10-16）：从前这里无条件 `reload(); return Applied`——
             // 「槽位非空」被当成了「装上了」。热重载失败时引擎仍在用旧配置，
             // 界面却写「已保存并生效」（FINDINGS.md S-001）。现在按**真实结果**回报：
@@ -172,6 +184,17 @@ impl SupervisorSlot {
                 let handle_for_perf = Arc::clone(&handle);
                 status_ctx
                     .set_performance_source(Box::new(move || handle_for_perf.performance_stats()));
+                // M1R2：旧桌宠桥晚绑定收口——动态装配成功后**重装** pet
+                // host（启动时无配置 → 桥里是启动期的 `None`，到此被替换）。
+                // 右键菜单的 pet_say、宠物窗的 ASR key 立即可用，无需重启。
+                let handle_for_pet = Arc::clone(&handle);
+                crate::desk_pet::bridge::install_host(
+                    Some(
+                        std::sync::Arc::new(move |text: String| handle_for_pet.say(text))
+                            as crate::desk_pet::bridge::SayFn,
+                    ),
+                    crate::web_api::voice_asr::asr_key(&status_ctx.settings_snapshot()),
+                );
                 self.set(handle);
                 ApplyStatus::Applied
             }

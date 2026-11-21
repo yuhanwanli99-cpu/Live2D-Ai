@@ -115,7 +115,10 @@ fn model_catalog_returns_snapshot_verbatim() {
 fn own_config_disabled_refuses_every_patch() {
     let w = ModOwnConfig::disabled();
     assert!(!w.enabled());
-    assert!(!w.submit(serde_json::json!({"skin": "a/b.model3.json"})));
+    assert!(
+        w.submit(serde_json::json!({"skin": "a/b.model3.json"}))
+            .is_none()
+    );
     assert_eq!(w.status(), OwnConfigStatus::default());
 }
 
@@ -129,8 +132,9 @@ fn own_config_submits_and_reports_status() {
             move |id, patch| {
                 assert_eq!(id, "desk-pet");
                 assert!(patch.get("skin").is_some());
-                state.lock().unwrap().0 += 1;
-                true
+                let mut g = state.lock().unwrap();
+                g.0 += 1;
+                Some(g.1 + 1) // 分配下一个提交序号（从 1 起）
             }
         },
         {
@@ -147,7 +151,10 @@ fn own_config_submits_and_reports_status() {
         },
     );
     assert!(w.enabled());
-    assert!(w.submit(serde_json::json!({"skin": "x/y.model3.json"})));
+    assert_eq!(
+        w.submit(serde_json::json!({"skin": "x/y.model3.json"})),
+        Some(1)
+    );
     assert_eq!(w.status().pending, 1);
     assert_eq!(w.status().confirmed_version, 0);
 }

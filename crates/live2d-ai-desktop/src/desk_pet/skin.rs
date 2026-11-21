@@ -49,11 +49,14 @@ pub fn current() -> Option<String> {
 }
 
 /// 菜单选中一项：只写内存 + `mods.desk-pet.config.skin`，不碰别的键。
+/// M1R2：保存被拒必须如实上报（同 `menu::remember`）。
 pub fn select(rel: &str) {
     ensure_loaded();
     with_current(|slot| *slot = Some(rel.to_string()));
     with_pending(|slot| *slot = Some(rel.to_string()));
-    manifest::save_skin(&crate::web_api::cli_entry::mods_path_for_web(), rel);
+    if !manifest::save_skin(&crate::web_api::cli_entry::mods_path_for_web(), rel) {
+        tracing::warn!(target: "desk_pet", "换肤保存被拒（own-config writer 队列满/关闭），本次皮肤未落盘");
+    }
 }
 
 /// 帧循环取一次待换皮肤（取走即清）。

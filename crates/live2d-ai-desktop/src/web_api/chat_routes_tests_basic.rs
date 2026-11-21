@@ -59,6 +59,37 @@ fn chat_missing_text_returns_400() {
     assert_eq!(resp.status_code().0, 400);
 }
 
+/// M1R2：纯空白 text（空格/换行/制表）→ **400**（不是 429），且**零副作用**
+/// ——活动会话游标不被切换、broadcaster 不广播任何帧。旧实现在
+/// `say_scoped` 里才拒绝：本条消息已切走活动会话、已广播 baseline 撤销，
+/// 最后还把「输入非法」误映射成 429「忙」。
+#[test]
+fn chat_whitespace_text_returns_400_without_side_effects() {
+    let (_ctx, handle) = ctx_with_supervisor();
+    let (bc, rx) = broadcaster_with_rx();
+    // 预置一个活动会话作为「不能被动到」的基准。
+    handle.set_active_session(Some("sess-a"));
+
+    let resp = handle_chat_with_supervisor(
+        Some(&handle),
+        Some(&bc),
+        &Method::Post,
+        "/api/v1/chat",
+        r#"{"text":"   \n\t "}"#,
+        0,
+    );
+    assert_eq!(resp.status_code().0, 400, "空白输入 = 400 invalid_payload");
+    assert_eq!(
+        handle.session_scopes().active().as_deref(),
+        Some("sess-a"),
+        "拒绝路径不得切换活动会话游标"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "拒绝路径不得广播任何帧（baseline 撤销也不行）"
+    );
+}
+
 /// text 空串 → 400。
 #[test]
 fn chat_empty_text_returns_400() {

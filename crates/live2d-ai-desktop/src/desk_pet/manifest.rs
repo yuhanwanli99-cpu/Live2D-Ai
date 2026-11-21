@@ -40,22 +40,28 @@ pub fn config_from_manifest(manifest: &Value) -> PetConfig {
 }
 
 /// 把当前宠物配置写回 `mods.desk-pet.config`，其它键保留。
-/// 写失败只忽略（菜单不能因此卡住）。
+/// 返回 `false` = 提交被拒（writer 队列满/关闭）——**未写盘**，调用方必须
+/// 上报（UI 提示保存失败），不得静默当成功。
 ///
 /// **M1R 单写者**：生产路径（cli_entry 已装全局 OwnConfigWriter）一律
 /// **入队**，由宿主后台线程合并 + 原子写盘——本函数不再直写 mods.json。
 /// 直写曾是第二个写者：与 `ModRegistry::persist_manifest` 并行读改写同一份
-/// 文件，互相回滚对方的修改、丢未知键。全局 writer 未安装（单测 / 非 web
-/// 上下文）时才走下方直写回退。
-pub fn save_config(path: &Path, config: &PetConfig) {
+/// 文件，互相回滚对方的修改、丢未知键。
+///
+/// **M1R2 三分态**：全局 writer **未安装**（单测 / 非 web 上下文）才回退
+/// 直写；**队列满 / writer 已关闭**是故障，必须报错——回退直写等于把
+/// 双写者从后门放回来。
+pub fn save_config(path: &Path, config: &PetConfig) -> bool {
     let patch = serde_json::json!({
         "hit": config.hit.as_str(),
         "opacity": config.opacity,
         "always_on_top": config.always_on_top,
         "height_ratio": config.height_ratio,
     });
-    if crate::mod_registry::submit_global_or_none(DESK_PET_ID, patch) {
-        return; // 已入队：单写者线程会合并 + 原子写盘。
+    match crate::mod_registry::submit_global(DESK_PET_ID, patch) {
+        crate::mod_registry::GlobalSubmit::Queued => return true, // 单写者线程会合并 + 原子写盘。
+        crate::mod_registry::GlobalSubmit::Rejected => return false, // 故障：不回退直写。
+        crate::mod_registry::GlobalSubmit::NotInstalled => {}     // 单测回退直写（下方）。
     }
     let mut root = read_manifest(path);
     if !root.is_object() {
@@ -106,6 +112,7 @@ pub fn save_config(path: &Path, config: &PetConfig) {
     if let Ok(text) = serde_json::to_string_pretty(&root) {
         let _ = std::fs::write(path, text);
     }
+    true
 }
 
 /// 拿到 `mods.desk-pet.config` 的可变对象（缺级就补 `{}`，坏类型就地修好）。
@@ -150,16 +157,17 @@ pub fn skin_from_manifest(manifest: &Value) -> Option<String> {
 }
 
 /// 只写当前皮肤；`save_config` 的 4 个键与任何其它键一字不动。
-/// 写失败只忽略（换肤不能因此卡住菜单）。
+/// 返回 `false` = 提交被拒（writer 队列满/关闭）——**未写盘**，调用方必须
+/// 上报，不得静默当成功。
 ///
 /// **M1R 单写者**：同 [`save_config`]——生产路径经全局 OwnConfigWriter
-/// 入队，不再直写 mods.json；未安装时回退直写（单测）。
-pub fn save_skin(path: &Path, skin_rel: &str) {
-    if crate::mod_registry::submit_global_or_none(
-        DESK_PET_ID,
-        serde_json::json!({ "skin": skin_rel }),
-    ) {
-        return; // 已入队：单写者线程会合并 + 原子写盘。
+/// 入队，不再直写 mods.json；未安装时回退直写（单测），队列满/关闭则
+/// 报错（M1R2：不回退直写）。
+pub fn save_skin(path: &Path, skin_rel: &str) -> bool {
+    match crate::mod_registry::submit_global(DESK_PET_ID, serde_json::json!({ "skin": skin_rel })) {
+        crate::mod_registry::GlobalSubmit::Queued => return true, // 已入队：单写者线程会落盘。
+        crate::mod_registry::GlobalSubmit::Rejected => return false, // 故障：不回退直写。
+        crate::mod_registry::GlobalSubmit::NotInstalled => {}     // 单测回退直写（下方）。
     }
     let mut root = read_manifest(path);
     if let Some(object) = config_object_mut(&mut root) {
@@ -168,6 +176,7 @@ pub fn save_skin(path: &Path, skin_rel: &str) {
     if let Ok(text) = serde_json::to_string_pretty(&root) {
         let _ = std::fs::write(path, text);
     }
+    true
 }
 
 /// manifest 里 `mods.desk-pet.enabled` 是否为真（缺 id / 类型不对 → false）。
@@ -193,6 +202,10 @@ mod tests {
     use super::*;
     use crate::desk_pet::config::{HEIGHT_RATIO_MIN, HitMode, OPACITY_MAX};
     use serde_json::json;
+
+    /// M1R2 门闸：`GLOBAL_WRITER` 是进程级状态——「未安装 → 直写回退」的
+    /// 既有用例与「安装后拒绝」的新用例必须互斥（同二进制并行测试）。
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn read_manifest_falls_back_on_missing_file_and_bad_json() {
@@ -314,6 +327,8 @@ mod tests {
 
     #[test]
     fn save_skin_preserves_other_keys_and_round_trips() {
+        // 未装全局 writer → 走直写回退（本用例锁的就是这条回退路径）。
+        let _gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("desk-pet-skin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("建临时目录");
         let path = dir.join("mods.json");
@@ -332,6 +347,58 @@ mod tests {
         assert_eq!(saved["mods"]["desk-pet"]["config"]["hit"], "opaque");
         assert_eq!(saved["mods"]["desk-pet"]["enabled"], false);
         assert_eq!(saved["other"], 42);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// M1R2：writer **队列满 / 已关闭**时保存必须报错（返回 false）且
+    /// **不得回退直写**——直写会把双写者（UI 线程读改写 vs 后台 writer）
+    /// 从后门放回来。与 `save_skin_preserves_other_keys` 共享 GATE 互斥
+    ///（本用例会临时安装全局 writer）。
+    #[test]
+    fn save_rejected_when_writer_queue_full_does_not_fall_back_to_direct_write() {
+        let _gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "desk-pet-reject-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("mods.json");
+        let initial =
+            r#"{"mods":{"desk-pet":{"enabled":false,"config":{"hit":"opaque"}}},"other":42}"#;
+        std::fs::write(&path, initial).expect("写初始 manifest");
+
+        // 安装全局 writer 且**不 attach**（线程停在握手）→ 手动填满 64 容量。
+        let writer = crate::mod_registry::OwnConfigWriter::spawn();
+        crate::mod_registry::install_global(writer);
+        for i in 0..64u64 {
+            assert_eq!(
+                crate::mod_registry::submit_global(DESK_PET_ID, json!({"n": i})),
+                crate::mod_registry::GlobalSubmit::Queued,
+                "第 {i} 笔用来填满队列"
+            );
+        }
+
+        // 队列满：save_skin / save_config 必须被拒，且磁盘一字节不动。
+        assert!(
+            !save_skin(&path, "evil/evil.model3.json"),
+            "队列满：save_skin 必须报 false"
+        );
+        assert!(
+            !save_config(&path, &crate::desk_pet::config::PetConfig::default()),
+            "队列满：save_config 必须报 false"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("回读"),
+            initial,
+            "被拒时不得回退直写：磁盘必须保持原样"
+        );
+
+        // 清理全局状态（后续用例恢复「未安装 → 直写回退」语义）。
+        crate::mod_registry::uninstall_global();
         std::fs::remove_dir_all(&dir).ok();
     }
 }

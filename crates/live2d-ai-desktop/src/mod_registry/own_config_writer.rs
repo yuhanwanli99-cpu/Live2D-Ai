@@ -29,6 +29,7 @@
 //! 不积压无界内存。
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 
@@ -40,13 +41,15 @@ use super::ModRegistry;
 /// patch 也不无限积压）。
 const QUEUE_CAPACITY: usize = 64;
 
-/// 一份入队请求：`(mod_id, 字段 patch)`。
-type PatchMsg = (&'static str, serde_json::Value);
+/// 一份入队请求：`(mod_id, 提交序号, 字段 patch)`。
+type PatchMsg = (&'static str, u64, serde_json::Value);
 
 /// per-Mod 写回状态。
 #[derive(Default)]
 struct ModWriteState {
     pending: u32,
+    /// M1R2：**提交序号分配器**（入队时在锁内自增；从 1 起，0 = 从未提交）。
+    next_seq: u64,
     confirmed_version: u64,
     last_error: Option<String>,
 }
@@ -56,6 +59,9 @@ pub struct OwnConfigWriter {
     tx: SyncSender<PatchMsg>,
     registry_tx: Sender<Arc<Mutex<ModRegistry>>>,
     shared: Arc<Mutex<BTreeMap<&'static str, ModWriteState>>>,
+    /// M1R2：writer 线程退出标志——宿主拆除（所有入队端 + registry 全部
+    /// drop）后线程必须真的退出，本标志让生命周期闭合**可测**。
+    exited: Arc<AtomicBool>,
 }
 
 impl OwnConfigWriter {
@@ -67,16 +73,34 @@ impl OwnConfigWriter {
         let (tx, rx) = sync_channel(QUEUE_CAPACITY);
         let (registry_tx, registry_rx) = std::sync::mpsc::channel();
         let shared = Arc::new(Mutex::new(BTreeMap::new()));
+        let exited = Arc::new(AtomicBool::new(false));
         let shared_for_thread = Arc::clone(&shared);
+        let exited_for_thread = Arc::clone(&exited);
         std::thread::Builder::new()
             .name("mod-own-config-writer".to_string())
-            .spawn(move || writer_loop(registry_rx, rx, shared_for_thread))
+            .spawn(move || {
+                writer_loop(registry_rx, rx, shared_for_thread);
+                exited_for_thread.store(true, Ordering::Release);
+            })
             .expect("spawn mod-own-config-writer");
         Arc::new(Self {
             tx,
             registry_tx,
             shared,
+            exited,
         })
+    }
+
+    /// writer 线程是否已退出（见 [`Self::spawn`] 的生命周期说明）。
+    pub fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
+
+    /// 退出标志的独立句柄——**不持任何入队端**：宿主拆除（drop 本服务的
+    /// 所有 Arc）后仍可观测线程是否真的退出（生命周期闭合的测试口径）。
+    #[cfg(test)]
+    pub fn exit_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.exited)
     }
 
     /// 绑定 ModRegistry（ModRegistry 装配完成后调用一次）。
@@ -84,6 +108,10 @@ impl OwnConfigWriter {
     /// 重复 attach 的第二条消息会留在握手 channel 里无人消费（无害）；本服务
     /// 的唯一装配点在 `cli_entry`，不存在第二次。
     pub fn attach(&self, registry: Arc<Mutex<ModRegistry>>) {
+        if self.has_exited() {
+            tracing::warn!(target: "mod", "own_config attach 失败：writer 线程已退出");
+            return;
+        }
         if self.registry_tx.send(registry).is_err() {
             tracing::warn!(target: "mod", "own_config attach 失败：writer 线程已退出");
         }
@@ -107,19 +135,30 @@ impl OwnConfigWriter {
 }
 
 /// [`OwnConfigWriter::for_mod`] 的提交内核（自由函数：闭包不持 writer Arc）。
+///
+/// M1R2：入队时在**同一把锁内**分配 per-Mod 提交序号（`next_seq` 自增），
+/// 与队列 FIFO 顺序一致——返回值从 `bool` 升级为**分配到的序号**
+///（`None` = 被拒，未分配序号）。`confirmed_version` 因此是**提交序号**
+/// 而非成功次数：Mod 用相等判定（`confirmed == 我拿到的 seq`）确认落盘，
+/// 跳号 = 有失败提交。
 fn submit_via(
     tx: &SyncSender<PatchMsg>,
     shared: &Arc<Mutex<BTreeMap<&'static str, ModWriteState>>>,
     mod_id: &'static str,
     patch: serde_json::Value,
-) -> bool {
+) -> Option<u64> {
     let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-    if tx.try_send((mod_id, patch)).is_err() {
+    let st = shared.entry(mod_id).or_default();
+    let seq = st.next_seq.wrapping_add(1);
+    if tx.try_send((mod_id, seq, patch)).is_err() {
+        // 队列满/关闭：**不消耗序号**——被拒的提交没有进入任何队列，
+        // 若消耗序号会让后续成功提交「凭空跳号」，误导成有失败落盘。
         tracing::warn!(target: "mod", mod_id, "own_config 队列满或已关闭：patch 被拒绝");
-        return false;
+        return None;
     }
-    shared.entry(mod_id).or_default().pending += 1;
-    true
+    st.next_seq = seq;
+    st.pending += 1;
+    Some(seq)
 }
 
 /// [`OwnConfigWriter::for_mod`] 的状态内核（自由函数：闭包不持 writer Arc）。
@@ -149,7 +188,7 @@ fn writer_loop(
         Ok(r) => r,
         Err(_) => return,
     };
-    while let Ok((mod_id, patch)) = rx.recv() {
+    while let Ok((mod_id, seq, patch)) = rx.recv() {
         // registry 锁只在**本线程**拿（UI 线程只入队）；中毒也继续用
         //（`reload_config` 只做内存合并 + 写盘，无不变量可破坏）。
         //
@@ -168,7 +207,9 @@ fn writer_loop(
         st.pending = st.pending.saturating_sub(1);
         match result {
             Ok(()) => {
-                st.confirmed_version += 1;
+                // M1R2：确认的是**本次提交的序号**（见 `submit_via`），
+                // 不是成功次数——跳号即失败痕迹。
+                st.confirmed_version = seq;
                 st.last_error = None;
             }
             Err(err) => {
@@ -197,26 +238,61 @@ fn apply_patch_by_registration(
 }
 
 /// 进程级全局安装点（M1R）：`cli_entry` 装配 OwnConfigWriter 后安装；
-/// 旧 `desk_pet/manifest.rs` 的保存路径经 [`submit_global_or_none`] 走同一条
+/// 旧 `desk_pet/manifest.rs` 的保存路径经 [`submit_global`] 走同一条
 /// 单写者，不再直写 mods.json。
-static GLOBAL_WRITER: std::sync::OnceLock<Arc<OwnConfigWriter>> = std::sync::OnceLock::new();
+///
+/// M1R2：从 `OnceLock` 改为**可替换 / 可卸载**的 `Mutex<Option<…>>`——
+/// OnceLock 永久持强引用会掐死生命周期闭环（入队端永不 drop → writer
+/// 线程永不退出）。生产进程同生共死无需卸载；测试用它证明拆除路径闭合。
+static GLOBAL_WRITER: Mutex<Option<Arc<OwnConfigWriter>>> = Mutex::new(None);
 
-/// 安装全局单写者（生产装配一次；重复安装被忽略并告警）。
+/// 安装全局单写者（生产装配一次；重复安装替换旧实例并告警）。
 pub(crate) fn install_global(writer: Arc<OwnConfigWriter>) {
-    if GLOBAL_WRITER.set(writer).is_err() {
-        tracing::warn!(target: "mod", "OwnConfigWriter 全局实例被重复安装（忽略）");
+    let mut guard = GLOBAL_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_some() {
+        tracing::warn!(target: "mod", "OwnConfigWriter 全局实例被重复安装（替换旧实例）");
     }
+    *guard = Some(writer);
 }
 
-/// 经全局单写者提交一份字段 patch；**未安装**（单测 / 非 web 上下文）返回
-/// `false`，调用方自行决定回退路径。
-pub(crate) fn submit_global_or_none(mod_id: &'static str, patch: serde_json::Value) -> bool {
-    let Some(writer) = GLOBAL_WRITER.get() else {
-        return false;
+/// 卸载全局单写者（测试拆除路径专用；生产不调用）。
+#[cfg(test)]
+pub(crate) fn uninstall_global() {
+    *GLOBAL_WRITER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// [`submit_global`] 的三分态结果。
+///
+/// 区分「writer 未安装」与「队列满/关闭」是 M1R2 的关键语义修复：前者是
+/// 单测 / 非 web 上下文的合法状态（调用方可回退直写）；后者是**必须报错
+/// 的故障**——回退到非原子直写等于重新引入双写者（UI 线程读改写整份
+/// mods.json，与后台 writer 互相回滚）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GlobalSubmit {
+    /// 全局 writer 未安装（单测 / 非 web 上下文）：调用方可自选回退。
+    NotInstalled,
+    /// 已入队（不等于已落盘，结果经 `status()` 异步观测）。
+    Queued,
+    /// 队列满或 writer 已关闭：**禁止回退直写**，必须按错误上报。
+    Rejected,
+}
+
+/// 经全局单写者提交一份字段 patch（三分态见 [`GlobalSubmit`]）。
+pub(crate) fn submit_global(mod_id: &'static str, patch: serde_json::Value) -> GlobalSubmit {
+    let writer = GLOBAL_WRITER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(writer) = writer else {
+        return GlobalSubmit::NotInstalled;
     };
     let tx = writer.tx.clone();
     let shared = Arc::clone(&writer.shared);
-    submit_via(&tx, &shared, mod_id, patch)
+    if submit_via(&tx, &shared, mod_id, patch).is_some() {
+        GlobalSubmit::Queued
+    } else {
+        GlobalSubmit::Rejected
+    }
 }
 
 #[cfg(test)]

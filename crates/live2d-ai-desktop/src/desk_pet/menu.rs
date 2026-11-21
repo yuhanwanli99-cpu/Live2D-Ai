@@ -19,9 +19,13 @@ use super::win32::*;
 use crate::desk_pet::mode::{Mode, apply};
 
 /// 置顶与当前皮肤之外的一切都只住内存：这里只写 `mods.desk-pet.config`。
+/// M1R2：保存被拒（writer 队列满/关闭）必须**如实上报**——静默当成功
+/// 会让 UI 显示与磁盘脱节。
 fn remember(config: super::config::PetConfig) {
     live::publish(config);
-    super::manifest::save_config(&crate::web_api::cli_entry::mods_path_for_web(), &config);
+    if !super::manifest::save_config(&crate::web_api::cli_entry::mods_path_for_web(), &config) {
+        tracing::warn!(target: "desk_pet", "菜单配置保存被拒（own-config writer 队列满/关闭），本次修改未落盘");
+    }
 }
 
 fn apply_topmost(hwnd: Hwnd, on: bool) {
