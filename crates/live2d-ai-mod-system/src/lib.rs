@@ -23,10 +23,20 @@
 //! # 版本
 //!
 //! `api_version` 随本 crate SemVer 主版本递增；Mod 兼容性由它对齐。
+//!
+//! desk-pet 拆分 M1（2026-11-21）：新增七项**可选**通用前端宿主能力
+//!（Readiness / Frontend Events / Playback / Speech / Model Catalog /
+//! Own Config / App Launcher），全部以「ModServices 新字段 + with_* builder +
+//! 默认不可用」的形式落地——不改任何既有 trait 语义、不破坏既有 Mod 的
+//! `create(services, config)` 调用，故**不升** `MOD_API_VERSION`；后续若发生
+//! 不兼容契约变化仍按仓库规则升版。
 
+pub mod capabilities;
 pub mod descriptor;
 pub mod error;
 pub mod factory;
+pub mod frontend;
+pub mod readiness;
 pub mod registry;
 pub mod services;
 pub mod session;
@@ -35,9 +45,18 @@ pub mod start_cause;
 pub mod status;
 pub mod topics;
 
+pub use capabilities::{
+    ModAppLauncher, ModModelCatalog, ModOwnConfig, ModPlayback, ModSpeechRecognizer, ModelCatalog,
+    ModelCatalogEntry, OwnConfigStatus, PlaybackReading, SpeechAudio, SpeechError, SpeechRequest,
+};
 pub use descriptor::{ModDescriptor, ModId};
 pub use error::ModError;
 pub use factory::{ModAction, ModFactory, ModRuntime};
+pub use frontend::{
+    FrontendEvent, FrontendEventHub, FrontendEventItem, FrontendEventKind, FrontendEventReceiver,
+    FrontendEvents, FrontendSnapshot,
+};
+pub use readiness::{HostReadiness, HostReadinessSignal, HostReady, readiness_channel};
 pub use registry::{ModRegistrar, SubscriptionId};
 pub use services::{
     ModActionSender, ModCueSender, ModEventSender, ModLogger, ModServices, ModSettingsApplier,

@@ -116,8 +116,8 @@ mod turn;
 // 2026-10-17（rc4）：`MOD_EVENT_CB` 随导演 Mod 退役删除（见 spawn.rs 头注）。
 pub(crate) use spawn::{AUDIO_CB, AudioCb};
 pub use spawn::{ModEventSink, spawn_supervisor, spawn_supervisor_with_audio};
-// 拆出后原样再导出：`spawn.rs` 的 `super::project_conversation_to_mod` 路径不变。
-pub(crate) use mod_projection::project_conversation_to_mod;
+// 拆出后原样再导出（M1 起另导出 frontend 变体供 cli_entry emit 投影用）。
+pub(crate) use mod_projection::{project_conversation_to_frontend, project_conversation_to_mod};
 
 /// 动作自然完成事实：**携带产生它的原始业务 epoch**（B-P0-5 裁决）。
 ///

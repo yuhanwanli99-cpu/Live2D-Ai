@@ -113,6 +113,8 @@ impl SupervisorSlot {
         broadcaster: ws::Broadcaster,
         status_ctx: Arc<StatusContext>,
         mod_registry: std::sync::Arc<std::sync::Mutex<crate::mod_registry::ModRegistry>>,
+        frontend_events: std::sync::Arc<live2d_ai_mod_system::FrontendEventHub>,
+        playback_gate: std::sync::Arc<crate::web_api::playback_gate::PlaybackGate>,
     ) -> ApplyStatus {
         if let Some(existing) = self.try_get() {
             // S-001（2026-10-16）：从前这里无条件 `reload(); return Applied`——
@@ -148,8 +150,12 @@ impl SupervisorSlot {
             broadcaster,
             mod_events,
             reasoning_gate,
+            frontend_events,
+            playback_gate,
         ) {
-            Ok(handle) => {
+            // M1：动态装配路径没有 HostChannels 可注入（它们只在启动装配时
+            // 绑定），返回的 ModPlayback 丢弃——不接第二条读数源。
+            Ok((handle, _playback)) => {
                 // P1WS-1 同步：注入 epoch 读源到 StatusContext（首次装配
                 // 路径与 `cli_entry` 启动路径同源；保证 `/api/v1/app/status`
                 // 读到的 `current_epoch` 真实而非默认 0）。
@@ -284,6 +290,10 @@ mod tests {
             Arc::new(std::sync::Mutex::new(
                 crate::mod_registry::ModRegistry::new(NO_MODS, &serde_json::json!({})),
             )),
+            // M1：动态装配路径的两个新入参（本用例走既有 handle 分支，
+            // hub / gate 不会被触碰，给共享的空实例即可）。
+            std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::new()),
+            std::sync::Arc::new(crate::web_api::playback_gate::PlaybackGate::new()),
         );
         assert_eq!(
             status,

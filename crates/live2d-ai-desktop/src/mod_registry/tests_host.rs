@@ -266,6 +266,14 @@ fn action_request_is_dormant_not_delivered() {
             read_settings: Arc::new(|| serde_json::json!({})),
             session_prompts: live2d_ai_mod_system::ModSessionPrompts::disabled(),
             cues: Arc::new(|_| false),
+            // M1：单测 HostChannels 不注入前端能力（全部 disabled）。
+            readiness: live2d_ai_mod_system::HostReadiness::disabled(),
+            frontend_events: live2d_ai_mod_system::FrontendEvents::disabled(),
+            playback: live2d_ai_mod_system::ModPlayback::disabled(),
+            speech: live2d_ai_mod_system::ModSpeechRecognizer::disabled(),
+            model_catalog: live2d_ai_mod_system::ModModelCatalog::disabled(),
+            own_config: crate::mod_registry::OwnConfigWriter::spawn(),
+            app_launcher: live2d_ai_mod_system::ModAppLauncher::disabled(),
         });
     reg.start_all(); // 触发 factory.create → 捕获 services。
     let req = ActionRequest {
@@ -303,6 +311,14 @@ fn say_reaches_host_channel() {
             read_settings: Arc::new(|| serde_json::json!({})),
             session_prompts: live2d_ai_mod_system::ModSessionPrompts::disabled(),
             cues: Arc::new(|_| false),
+            // M1：单测 HostChannels 不注入前端能力（全部 disabled）。
+            readiness: live2d_ai_mod_system::HostReadiness::disabled(),
+            frontend_events: live2d_ai_mod_system::FrontendEvents::disabled(),
+            playback: live2d_ai_mod_system::ModPlayback::disabled(),
+            speech: live2d_ai_mod_system::ModSpeechRecognizer::disabled(),
+            model_catalog: live2d_ai_mod_system::ModModelCatalog::disabled(),
+            own_config: crate::mod_registry::OwnConfigWriter::spawn(),
+            app_launcher: live2d_ai_mod_system::ModAppLauncher::disabled(),
         });
     reg.start_all(); // 触发 factory.create → 捕获 services。
     let text = "hello from mod".to_string();
@@ -338,6 +354,14 @@ fn apply_settings_applier_reaches_host() {
         read_settings: Arc::new(|| serde_json::json!({})),
         session_prompts: live2d_ai_mod_system::ModSessionPrompts::disabled(),
         cues: Arc::new(|_| false),
+        // M1：单测 HostChannels 不注入前端能力（全部 disabled）。
+        readiness: live2d_ai_mod_system::HostReadiness::disabled(),
+        frontend_events: live2d_ai_mod_system::FrontendEvents::disabled(),
+        playback: live2d_ai_mod_system::ModPlayback::disabled(),
+        speech: live2d_ai_mod_system::ModSpeechRecognizer::disabled(),
+        model_catalog: live2d_ai_mod_system::ModModelCatalog::disabled(),
+        own_config: crate::mod_registry::OwnConfigWriter::spawn(),
+        app_launcher: live2d_ai_mod_system::ModAppLauncher::disabled(),
     });
     reg.start_all(); // 触发 factory.create → 捕获 services。
 

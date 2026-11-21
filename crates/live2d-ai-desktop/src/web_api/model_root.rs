@@ -91,6 +91,100 @@ pub(crate) fn registry_path() -> PathBuf {
     model_root().join("model_registry.json")
 }
 
+/// 模型目录快照（desk-pet 拆分 M1，2026-11-21）：`ModModelCatalog` 能力的读源。
+///
+/// 扫描语义与原生桌宠换肤菜单（`desk_pet::skin::installed`）**同一张表**：
+/// 模型根下**一层模型目录**（再往下一层 runtime）里各取一个 `*.model3.json`，
+/// 相对路径用 `/` 分隔、去重、排序；内建模型即使不在目录里也保证有一项可回退。
+/// 迁移完成后（P2/P3）桌宠 Mod 将直接消费本能力，主仓的 `skin::installed`
+/// 随专用实现一起删除——**不得**各留一份会漂移的扫描。
+pub(crate) fn catalog() -> live2d_ai_mod_system::ModelCatalog {
+    let root = model_root();
+    let builtin = builtin_model3_rel_path().to_string();
+    live2d_ai_mod_system::ModelCatalog {
+        root: root.clone(),
+        builtin_rel_path: builtin.clone(),
+        entries: scan_installed_model3(&root, &builtin),
+    }
+}
+
+/// 模型根扫描（`catalog` 的内核，纯函数便于单测）。
+///
+/// 每个一级目录取**最靠前**（排序后第一个）的 model3.json；根读不动 / 一个
+/// 模型都没有时返回空表（换肤 UI 如实显示「没有可选项」，不报错、不 panic）。
+fn scan_installed_model3(
+    root: &std::path::Path,
+    builtin: &str,
+) -> Vec<live2d_ai_mod_system::ModelCatalogEntry> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    for dir in entries.flatten() {
+        let path = dir.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let mut found: Vec<String> = Vec::new();
+        collect_model3(&path, root, 2, &mut found);
+        found.sort();
+        if let Some(rel) = found.into_iter().next() {
+            out.push((display_name(&rel), rel));
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    // 出厂皮套兜底：不在目录里（例如只挂了 registry）也要有一项可回退。
+    if !out.iter().any(|(_, rel)| *rel == builtin) && root.join(builtin).is_file() {
+        out.push((display_name(builtin), builtin.to_string()));
+        out.sort_by(|a, b| a.1.cmp(&b.1));
+    }
+    out.into_iter()
+        .map(|(name, rel_path)| live2d_ai_mod_system::ModelCatalogEntry { name, rel_path })
+        .collect()
+}
+
+/// 递归收集 `*.model3.json`（`depth` 层封顶，路径转 `/` 分隔的相对路径）。
+fn collect_model3(dir: &std::path::Path, root: &std::path::Path, depth: u8, out: &mut Vec<String>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_model3(&path, root, depth - 1, out);
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !name.ends_with(".model3.json") {
+            continue;
+        }
+        if let Ok(rel) = path.strip_prefix(root)
+            && let Some(text) = rel.to_str()
+        {
+            out.push(text.replace('\\', "/"));
+        }
+    }
+}
+
+/// 模型 id（一级目录名），给目录条目当显示名。
+fn display_name(rel: &str) -> String {
+    std::path::Path::new(rel)
+        .components()
+        .next()
+        .and_then(|c| c.as_os_str().to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            std::path::Path::new(rel)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("模型")
+                .to_string()
+        })
+}
+
 /// 把 `BUILTIN_MODEL_URL` 的 id 段取出来（`/models/bai/runtime/...` → `bai`）。
 ///
 /// 失败（常量被写成别的形状）= 空串：宁可状态栏空着，也不要报一个猜出来的 id。
@@ -154,5 +248,66 @@ mod tests {
         assert!(BUILTIN_MODEL_URL.starts_with("/models/"));
         assert!(BUILTIN_MODEL_URL.ends_with(".model3.json"));
         assert!(builtin_model3_path().ends_with("bai/runtime/bai.model3.json"));
+    }
+
+    /// M1：`catalog` 的快照必须带唯一根 + 内建兜底，条目路径用 `/` 分隔。
+    #[test]
+    fn catalog_reports_root_builtin_and_slash_paths() {
+        let c = catalog();
+        assert!(c.root.ends_with("assets/models"), "根 = 唯一模型根");
+        assert_eq!(c.builtin_rel_path, "bai/runtime/bai.model3.json");
+        for e in &c.entries {
+            assert!(!e.rel_path.contains('\\'), "相对路径必须是 `/` 分隔");
+            assert!(e.rel_path.ends_with(".model3.json"));
+            assert!(!e.name.is_empty());
+        }
+        // 仓库内置 bai 存在时必须出现在目录里（换肤的出厂兜底）。
+        if c.root.join(&c.builtin_rel_path).is_file() {
+            assert!(
+                c.entries.iter().any(|e| e.rel_path == c.builtin_rel_path),
+                "内建模型必须出现在目录里"
+            );
+        }
+    }
+
+    /// M1：扫描内核与目录形态（每个一级目录一个条目、排序、去重）。
+    #[test]
+    fn scan_kernel_picks_one_model3_per_top_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "model-catalog-scan-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(dir.join("modelA/runtime")).unwrap();
+        std::fs::create_dir_all(dir.join("modelA/extra")).unwrap();
+        std::fs::create_dir_all(dir.join("zeta")).unwrap();
+        std::fs::write(dir.join("modelA/runtime/a.model3.json"), "{}").unwrap();
+        std::fs::write(dir.join("modelA/extra/b.model3.json"), "{}").unwrap();
+        std::fs::write(dir.join("zeta/c.model3.json"), "{}").unwrap();
+        // 非 model3 的文件不该被收进来。
+        std::fs::write(dir.join("zeta/notes.txt"), "x").unwrap();
+
+        let entries = scan_installed_model3(&dir, "no/builtin.model3.json");
+        // modelA 有两个（runtime 与 extra，深度 2 内）→ 取排序后第一个；
+        // zeta 直接放一个；目录整体按相对路径排序。
+        let rels: Vec<&str> = entries.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec!["modelA/extra/b.model3.json", "zeta/c.model3.json"]
+        );
+        assert_eq!(entries[0].name, "modelA");
+        assert_eq!(entries[1].name, "zeta");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M1：根里什么都没有 → 空表（换肤 UI 如实显示没有可选项）。
+    #[test]
+    fn scan_kernel_empty_root_yields_empty_list() {
+        let empty = std::path::Path::new("/definitely/not/a/real/model/root");
+        let entries = scan_installed_model3(empty, "x/y.model3.json");
+        assert!(entries.is_empty());
     }
 }

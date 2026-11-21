@@ -170,6 +170,10 @@ pub mod ws;
 /// 配置文件热重载文件监听器（2026-08-31）。
 pub mod file_watcher;
 
+/// 通用前端宿主能力的宿主侧装配（desk-pet 拆分 M1，2026-11-21）。
+/// 契约类型在 mod-system；这里只做实现拼装，`cli_entry` 注入 HostChannels。
+pub(crate) mod mod_capabilities;
+
 /// 「先进网页，再切桌宠」：`POST /api/v1/desk-pet/mode`。
 /// 走 `dispatch` 内（不作前置路由），与 `/api/v1/chat` 共用同一套 Origin 校验，
 /// 也不会动 `tests_mod.rs` 里 `respond_and_log(` 的源码计数断言。
@@ -395,6 +399,18 @@ pub struct ServerContext {
     /// 缺省闲；`busy=true` 后 120s 无新上报视为闲（warn 一次，**不丢队列**）。
     /// 外部注入泵的 `ready` 判据来源。
     pub playback_gate: std::sync::Arc<crate::web_api::playback_gate::PlaybackGate>,
+    /// desk-pet 拆分 M1（2026-11-21）：HTTP bind 就绪信号（通用宿主能力）。
+    ///
+    /// `start_server` bind 成功后发布真实端口；前端 Mod（原生桌宠）的 UI
+    /// 线程经 `ModServices.readiness` 有界等待它——「bind 失败不留窗口」的
+    /// 启动纪律由它落地。缺省（测试 / 未注入）= disabled（publish 为 no-op）。
+    pub readiness_signal: live2d_ai_mod_system::HostReadinessSignal,
+    /// M1：前端事件 hub（supervisor emit 投影发布 → 前端 Mod UI 线程订阅）。
+    ///
+    /// 放在 ctx 上是为了**启动装配与 PATCH 动态装配两条路径共享同一个 hub**
+    ///（与 `broadcaster` 同款处理）：supervisor 换代后前端订阅不需要重订。
+    /// 无订阅者时 publish 接近 no-op。
+    pub frontend_events_hub: std::sync::Arc<live2d_ai_mod_system::FrontendEventHub>,
     /// 0.4.6：外部注入 FIFO 队列（**仅打包树**——缺省树的三条前置路由是 404
     /// 存根、没有 push 调用方，故字段也只在 `packed-mods` 特性下存在）。
     #[cfg(feature = "packed-mods")]
@@ -424,6 +440,10 @@ impl ServerContext {
             )),
             folder_processes: Arc::new(crate::folder_spawn::FolderProcesses::new()),
             playback_gate: Arc::new(crate::web_api::playback_gate::PlaybackGate::new()),
+            // M1：缺省 disabled；cli_entry 装配真实通道（见 with_readiness_signal）。
+            readiness_signal: live2d_ai_mod_system::HostReadinessSignal::disabled(),
+            // M1：空 hub（无订阅者 = publish no-op）；cli_entry 装配真实通道。
+            frontend_events_hub: std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::new()),
             #[cfg(feature = "packed-mods")]
             external_queue: Arc::new(crate::web_api::external_queue::ExternalQueue::new()),
         }
@@ -441,6 +461,26 @@ impl ServerContext {
     #[allow(dead_code)] // 由 cli_entry::run_web_mode 装配时调用。
     pub fn with_security(mut self, sec: crate::web_api::security::SecurityContext) -> Self {
         self.security = sec;
+        self
+    }
+
+    /// 注入 HTTP readiness 信号（链式 builder，M1）：`cli_entry` 装配真实通道，
+    /// `start_server` bind 成功后发布端口（前端 Mod 的 UI 线程在等它开窗）。
+    pub fn with_readiness_signal(
+        mut self,
+        signal: live2d_ai_mod_system::HostReadinessSignal,
+    ) -> Self {
+        self.readiness_signal = signal;
+        self
+    }
+
+    /// 注入前端事件 hub（链式 builder，M1）：`cli_entry` 在装配 supervisor
+    /// **之前**调用——启动路径与 PATCH 动态装配路径共用同一个 hub。
+    pub fn with_frontend_events_hub(
+        mut self,
+        hub: std::sync::Arc<live2d_ai_mod_system::FrontendEventHub>,
+    ) -> Self {
+        self.frontend_events_hub = hub;
         self
     }
 
@@ -495,6 +535,9 @@ impl ServerContext {
             self.broadcaster.clone(),
             Arc::clone(&self.status_ctx),
             self.mod_registry.clone(),
+            // M1：动态装配路径与启动路径共享同一个前端事件 hub 与播放闸门。
+            std::sync::Arc::clone(&self.frontend_events_hub),
+            std::sync::Arc::clone(&self.playback_gate),
         )
     }
 
@@ -578,6 +621,10 @@ pub fn start_server(ctx: ServerContext, port: u16) -> std::io::Result<tiny_http:
     };
     let bound = server.server_addr();
     eprintln!("web-api: 已监听 127.0.0.1:{port}");
+    // desk-pet 拆分 M1（2026-11-21）：HTTP ready 的**通用**通知——bind 成功、
+    // 「已监听」打印之后发布真实端口。前端 Mod 的 UI 线程等它开窗（bind 失败
+    // 不留窗口）；发布早于 run_request_loop，也早于下方既有的一次性开窗调用。
+    ctx.readiness_signal.publish(port);
     // 0.4.0 rc.1：Windows 包在监听成功后自开启动器页（只有生产 --web 会 arm）。
     #[cfg(windows)]
     crate::browser::open_launcher_after_listen(port);

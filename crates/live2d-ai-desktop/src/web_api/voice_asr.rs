@@ -178,7 +178,11 @@ fn transcribe(
 /// 在**本线程**起一个 current_thread runtime 跑一次上游请求。
 ///
 /// HTTP 循环是同步阻塞的，这里不开新线程池（与 `settings/test/*` 同一条做法）。
-fn run_blocking(
+///
+/// desk-pet 拆分 M1（2026-11-21）：升为 `pub(crate)`——`mod_capabilities` 的
+/// Speech Recognizer 宿主实现在 **Mod 自己的 ASR worker 线程**里复用这条
+/// 上游路径（同一超时、同一错误分类），密钥仍不离开宿主。
+pub(crate) fn run_blocking(
     endpoint: &str,
     key: &str,
     upload: &deepseek::AsrUpload<'_>,

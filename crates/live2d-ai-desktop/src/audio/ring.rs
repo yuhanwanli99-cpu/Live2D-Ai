@@ -257,6 +257,15 @@ impl MouthSnapshot {
     pub fn healthy(&self) -> bool {
         !self.shared.fault.load(Ordering::Acquire)
     }
+    /// 环内待播样本是否已全部被消费（desk-pet 拆分 M1：Mod Playback 能力的
+    /// `playback_active` 读源——与 [`PlaybackHandle::is_drained`] 同一把原子量，
+    /// 让窗口侧不必再持有生产者句柄）。
+    #[allow(dead_code)]
+    pub fn is_drained(&self) -> bool {
+        let p = self.shared.produced.load(Ordering::Acquire);
+        let c = self.shared.consumed.load(Ordering::Acquire);
+        p <= c
+    }
 }
 
 /// [`PlaybackHandle::stats`] 的观测快照。

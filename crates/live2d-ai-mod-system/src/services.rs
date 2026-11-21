@@ -1,9 +1,20 @@
 //! Host services（注入 Mod 的能力，打包而非任意 Box<dyn Fn> 堆叠）。
 //!
 //! E0 ADR §2：Mod 通过 `ModServices` 驱动主链路。动作由 host **固定优先级映射**
-//! （不暴露自定优先级，不破坏 core 仲裁边界）。
+//!（不暴露自定优先级，不破坏 core 仲裁边界）。
+//!
+//! desk-pet 拆分 M1（2026-11-21）：新增七项**可选**通用前端宿主能力——
+//! Readiness / Frontend Events / Playback / Speech / Model Catalog /
+//! Own Config / App Launcher（见 [`crate::readiness`]、[`crate::frontend`]、
+//! [`crate::capabilities`]）。全部默认不可用，宿主显式注入才开通；这是
+//! 「Mod → 主仓」方向上唯一的新增面，不含 desktop 私有类型与密钥。
 
+use crate::capabilities::{
+    ModAppLauncher, ModModelCatalog, ModOwnConfig, ModPlayback, ModSpeechRecognizer,
+};
 use crate::descriptor::ModId;
+use crate::frontend::FrontendEvents;
+use crate::readiness::HostReadiness;
 use crate::session::ModSessionPrompts;
 
 /// 主动作请求 sender（host 端映射为固定 Mod 优先级）。
@@ -223,6 +234,23 @@ pub struct ModServices {
     /// **Mod → host 动作 cue**（2026-09-16，P1-3）：导演产出的按句 cue。
     /// 未注入时为 no-op（`enabled() == false`），Mod 侧必须能察觉。
     pub cues: ModCueSender,
+    // ---------------- desk-pet 拆分 M1（2026-11-21）起：通用前端宿主能力 ----------------
+    // 全部「默认不可用」：显式注入才开通（与 session_prompts / cues 同一条纪律）。
+    /// Host Readiness：UI 线程等待 HTTP bind 就绪（一次性端口通知）。
+    pub readiness: HostReadiness,
+    /// Frontend Events：订阅带序号的主链前端事件（UserLine / Sentence /
+    /// Voice 边沿 / NewEpoch；有界通道 + 权威快照 resync）。
+    pub frontend_events: FrontendEvents,
+    /// Playback Snapshot：只读 `playback_active` + 真实输出 `mouth_level`。
+    pub playback: ModPlayback,
+    /// Speech Recognizer：Mod 在自己的 worker 提交整段音频；密钥留宿主。
+    pub speech: ModSpeechRecognizer,
+    /// Model Catalog：唯一模型根 + 内建模型相对路径 + 根内扫描结果。
+    pub model_catalog: ModModelCatalog,
+    /// Own Config Writer：本 Mod 的 `mods.<id>.config` 字段 patch（宿主单写者）。
+    pub own_config: ModOwnConfig,
+    /// App Launcher：打开宿主 `/app/` URL（端口由宿主 bind 后提供）。
+    pub app_launcher: ModAppLauncher,
 }
 
 impl ModServices {
@@ -244,6 +272,14 @@ impl ModServices {
             // 默认不可用：显式注入才开通（与 apply_settings 同一条纪律）。
             session_prompts: ModSessionPrompts::disabled(),
             cues: ModCueSender::disabled(),
+            // M1 七项前端能力同款纪律：默认全部 disabled / unavailable。
+            readiness: HostReadiness::disabled(),
+            frontend_events: FrontendEvents::disabled(),
+            playback: ModPlayback::disabled(),
+            speech: ModSpeechRecognizer::disabled(),
+            model_catalog: ModModelCatalog::disabled(),
+            own_config: ModOwnConfig::disabled(),
+            app_launcher: ModAppLauncher::disabled(),
         }
     }
 
@@ -274,6 +310,48 @@ impl ModServices {
     /// builder：注入 Mod → host 动作 cue 通道（P1-3）。
     pub fn with_cues(mut self, cues: ModCueSender) -> Self {
         self.cues = cues;
+        self
+    }
+
+    /// builder：注入 Host Readiness（M1，前端宿主能力）。
+    pub fn with_readiness(mut self, readiness: HostReadiness) -> Self {
+        self.readiness = readiness;
+        self
+    }
+
+    /// builder：注入 Frontend Events（M1，前端宿主能力）。
+    pub fn with_frontend_events(mut self, frontend_events: FrontendEvents) -> Self {
+        self.frontend_events = frontend_events;
+        self
+    }
+
+    /// builder：注入 Playback Snapshot（M1，前端宿主能力）。
+    pub fn with_playback(mut self, playback: ModPlayback) -> Self {
+        self.playback = playback;
+        self
+    }
+
+    /// builder：注入 Speech Recognizer（M1，前端宿主能力）。
+    pub fn with_speech(mut self, speech: ModSpeechRecognizer) -> Self {
+        self.speech = speech;
+        self
+    }
+
+    /// builder：注入 Model Catalog（M1，前端宿主能力）。
+    pub fn with_model_catalog(mut self, catalog: ModModelCatalog) -> Self {
+        self.model_catalog = catalog;
+        self
+    }
+
+    /// builder：注入 Own Config Writer（M1，前端宿主能力）。
+    pub fn with_own_config(mut self, own_config: ModOwnConfig) -> Self {
+        self.own_config = own_config;
+        self
+    }
+
+    /// builder：注入 App Launcher（M1，前端宿主能力）。
+    pub fn with_app_launcher(mut self, launcher: ModAppLauncher) -> Self {
+        self.app_launcher = launcher;
         self
     }
 }

@@ -119,6 +119,18 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
     //    共享订阅者集合）。
     let mut ctx = ServerContext::new(settings, config_path.clone(), dev_mode_override);
 
+    // desk-pet 拆分 M1（2026-11-21）：通用前端宿主能力的全局三件套。
+    // - readiness：bind 成功后由 `start_server` 发布端口（UI 线程等它开窗）；
+    // - frontend hub：supervisor emit 投影发布 → 前端 Mod 订阅（两条装配
+    //   路径共享 ctx 上的同一个 hub）；
+    // - own-config writer：`mods.json` 的宿主单写者（registry 句柄装配后补齐）。
+    let (readiness, readiness_signal) = live2d_ai_mod_system::readiness_channel();
+    ctx = ctx.with_readiness_signal(readiness_signal);
+    ctx = ctx.with_frontend_events_hub(std::sync::Arc::new(
+        live2d_ai_mod_system::FrontendEventHub::new(),
+    ));
+    let own_config_writer = crate::mod_registry::OwnConfigWriter::spawn();
+
     // 2) 装配 supervisor（仅当配置文件存在且可解析）。
     //    **先于 ModRegistry 启动**：registry 需把 supervisor 作为 HostChannels
     //    回路注入；supervisor 持 Arc 副本供 HostChannels 闭包捕获。
@@ -156,8 +168,13 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
             ctx.broadcaster.clone(),
             mod_events_for_supervisor,
             reasoning_gate,
+            // M1：启动路径与动态装配路径共享同一个前端事件 hub / 播放闸门。
+            std::sync::Arc::clone(&ctx.frontend_events_hub),
+            std::sync::Arc::clone(&ctx.playback_gate),
         ) {
-            Ok(handle) => {
+            // M1：supervisor 与它的 Playback 读数一起返回（后者注入
+            // HostChannels，前端 Mod 只读快照）。
+            Ok((handle, playback)) => {
                 println!("web: supervisor 已启动（详见日志）");
                 // P1WS-1：先**包成 Arc** 再注入到 StatusContext（`Arc` 是
                 // SupervisorHandle 内部已持有的等价物；这里 clone Arc 即可
@@ -172,9 +189,10 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
                 let handle_for_perf = std::sync::Arc::clone(&handle);
                 ctx.status_ctx
                     .set_performance_source(Box::new(move || handle_for_perf.performance_stats()));
-                ctx = ctx.with_supervisor(handle);
-                Some(Arc::clone(
-                    ctx.try_get_supervisor().as_ref().expect("just set"),
+                ctx = ctx.with_supervisor(handle.clone());
+                Some((
+                    std::sync::Arc::clone(ctx.try_get_supervisor().as_ref().expect("just set")),
+                    playback,
                 ))
             }
             Err(e) => {
@@ -193,10 +211,11 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
     // 桌宠窗的唯一进程内出口：复用同一个 supervisor 句柄的 `say`，不新开
     // HTTP 回路、不新起播放器（出声仍是桌面进程里已有的 cpal）。窗没开时
     // `bridge` 不分配事件通道，也不会去抢麦克风。
-    let pet_say: Option<crate::desk_pet::bridge::SayFn> = supervisor_opt.as_ref().map(|sup| {
-        let sup = std::sync::Arc::clone(sup);
-        std::sync::Arc::new(move |text: String| sup.say(text)) as crate::desk_pet::bridge::SayFn
-    });
+    let pet_say: Option<crate::desk_pet::bridge::SayFn> =
+        supervisor_opt.as_ref().map(|(sup, _playback)| {
+            let sup = std::sync::Arc::clone(sup);
+            std::sync::Arc::new(move |text: String| sup.say(text)) as crate::desk_pet::bridge::SayFn
+        });
     crate::desk_pet::bridge::install_host(pet_say, asr_key_for_pet);
 
     // 3) 装配 ModRegistry（节点 E5，2026-08-30）：用静态编译的
@@ -206,7 +225,7 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
     //    **动作不在其中**（2026-09-12，rc.2）：`ActionRequest → core` 那条线已整体
     //    删除，动作在产品路径上不存在（core-chain-baseline.md §3.3）。
     let registry = match &supervisor_opt {
-        Some(supervisor) => {
+        Some((supervisor, playback)) => {
             let sup_for_say = Arc::clone(supervisor);
             let sup_for_reload = Arc::clone(supervisor);
             // L1 基座：把 supervisor 的会话作用域表（**同一个 Arc**）交给 ModRegistry，
@@ -328,6 +347,22 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
                             .unwrap_or_else(|_| serde_json::json!({}))
                         })
                     },
+                    // ---------------- M1：通用前端宿主能力 ----------------
+                    // 语义与红线见 mod-system（readiness / frontend / capabilities）；
+                    // 这里一次性注入，`make_services` 再逐 Mod 分发。
+                    readiness: readiness.clone(),
+                    frontend_events: live2d_ai_mod_system::FrontendEvents::new(
+                        std::sync::Arc::clone(&ctx.frontend_events_hub),
+                    ),
+                    playback: playback.clone(),
+                    speech: crate::web_api::mod_capabilities::speech_recognizer(
+                        std::sync::Arc::clone(&ctx.status_ctx),
+                    ),
+                    model_catalog: crate::web_api::mod_capabilities::model_catalog(),
+                    own_config: std::sync::Arc::clone(&own_config_writer),
+                    app_launcher: crate::web_api::mod_capabilities::app_launcher(
+                        readiness.clone(),
+                    ),
                 })
                 // rc.4 M1：注入 manifest 路径，enable/disable/config 原子写回。
                 .with_manifest_path(mods_path_for_web())
@@ -347,6 +382,10 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
         crate::AVAILABLE_MOD_FACTORIES.len()
     );
     ctx = ctx.with_mod_registry(registry);
+
+    // M1：Own Config Writer 的 registry 句柄补齐——writer 线程在 spawn 时已
+    // 起来（submit 可先入队），registry 装配完成后它才开始真正合并 + 落盘。
+    own_config_writer.attach(std::sync::Arc::clone(&ctx.mod_registry));
 
     // **Mod 事件桥（d2）**：registry 已装配（`ctx.mod_registry`），把真实路由
     // 到 `dispatch_event` 的闭包安装进晚绑定 holder——supervisor 从此 emit 的
@@ -419,7 +458,7 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
             if let Some(slot_handle) = ctx.take_supervisor_for_reclaim() {
                 reclaim_supervisor(slot_handle);
                 println!("web: supervisor 已 join（来自 slot）");
-            } else if let Some(sup) = supervisor_opt {
+            } else if let Some((sup, _playback)) = supervisor_opt {
                 reclaim_supervisor(sup);
                 println!("web: supervisor 已 join（来自局部）");
             }
@@ -515,6 +554,13 @@ pub(crate) fn config_watch_post_reload(
 /// 晚绑定 holder（registry 后建），动态路径直接捕获 `ctx.mod_registry`。
 /// 「要不要把思考投影成 WS 帧」的**实时**读源（`llm.show_reasoning`）。
 ///
+/// desk-pet 拆分 M1（2026-11-21）：新增两个入参与一个出参——
+/// - `frontend_events`：与 emit 闭包共享的 hub（`AppEvent` → 前端事件投影
+///   在 emit 里发布；两条装配路径传**同一个** ctx 上的 hub）；
+/// - `playback_gate`：browser 音频单源时的播放忙闸门（Playback 能力读源）；
+/// - 返回 `(handle, ModPlayback)`：播放快照读数随 supervisor 一起产出，
+///   启动路径注入 HostChannels；动态路径丢弃（它没有 channels 可注入）。
+///
 /// 传闭包而不是 bool：这个开关必须**热生效**——用户在设置面板勾一下就该
 /// 立刻有/没有思考帧，而不是等到重启。读源是 `StatusContext` 的配置快照，
 /// 它已经被「PATCH 写盘」与「file_watcher 外部手改」两条路径刷新（见
@@ -526,7 +572,9 @@ pub(crate) fn build_web_supervisor(
     broadcaster: ws::Broadcaster,
     mod_events: Option<ModEventSink>,
     show_reasoning: ReasoningGate,
-) -> Result<Arc<SupervisorHandle>, String> {
+    frontend_events: std::sync::Arc<live2d_ai_mod_system::FrontendEventHub>,
+    playback_gate: std::sync::Arc<crate::web_api::playback_gate::PlaybackGate>,
+) -> Result<(Arc<SupervisorHandle>, live2d_ai_mod_system::ModPlayback), String> {
     let path = PathBuf::from(config_path);
     let settings =
         AppSettings::load_from_path(&path).map_err(|e| format!("读取/解析配置失败: {e}"))?;
@@ -539,21 +587,28 @@ pub(crate) fn build_web_supervisor(
     // PCM 经 WS 广播给 Flutter Web（浏览器播放 + 浏览器侧真实 RMS 驱动口型）。
     // `LIVE2D_AI_WEB_AUDIO=server` 退回旧行为（服务端 cpal 播放；届时默认关 WS 音频）。
     let server_audio = std::env::var("LIVE2D_AI_WEB_AUDIO").as_deref() == Ok("server");
+    // M1：Playback 能力读数随音频单源一起决定——server：cpal 环 + 真实 RMS；
+    // browser：忙闸门 + `None` 电平（服务端无真实输出）；声卡失败：静音读数。
+    let playback: live2d_ai_mod_system::ModPlayback;
     let audio: Option<Box<dyn crate::audio::PcmProducer>> = if server_audio {
         match AudioOutputFacade::open_default(resolved.tts.spec, Duration::from_millis(200)) {
             Ok(facade) => {
-                crate::desk_pet::bridge::install_mouth_snapshot(Some(facade.mouth_snapshot()));
+                let snapshot = facade.mouth_snapshot();
+                crate::desk_pet::bridge::install_mouth_snapshot(Some(snapshot.clone()));
+                playback = crate::web_api::mod_capabilities::playback_from_mouth_snapshot(snapshot);
                 println!("[web] LIVE2D_AI_WEB_AUDIO=server —— 服务端 cpal 输出已开启");
                 Some(Box::new(facade))
             }
             Err(e) => {
                 crate::desk_pet::bridge::install_mouth_snapshot(None);
+                playback = crate::web_api::mod_capabilities::playback_silent();
                 warn!("web audio 打开失败（按 dry-run 继续）: {e}");
                 None
             }
         }
     } else {
         crate::desk_pet::bridge::install_mouth_snapshot(None);
+        playback = crate::web_api::mod_capabilities::playback_from_browser_gate(playback_gate);
         println!(
             "[web] 音频单源=browser —— 服务端不开 cpal；PCM 经 WS 交给浏览器播放，口型由浏览器 RMS 驱动"
         );
@@ -593,6 +648,8 @@ pub(crate) fn build_web_supervisor(
     // 两个 emit 闭包（有/无 cpal 声卡）各持一份 clone。
     let show_reasoning_for_emit = show_reasoning.clone();
     let show_reasoning_for_emit2 = show_reasoning;
+    // M1：前端事件 hub 也各持一份 clone（emit 内投影发布；无订阅者≈no-op）。
+    let frontend_events_for_emit = std::sync::Arc::clone(&frontend_events);
     let handle = Arc::new({
         // WS 音频广播（F6-T2）：browser 模式下它是出声的**唯一路径**，默认开；
         // server 模式下需显式 `LIVE2D_AI_WS_AUDIO=1` 才额外广播（旧行为，二者都响）。
@@ -636,6 +693,13 @@ pub(crate) fn build_web_supervisor(
                     mod_events: mod_events.clone(),
                 },
                 move |ev| {
+                    // M1：前端事件投影发布（先于 WS 闸门——前端通道只投影五类
+                    // 对话事实，与「思考帧是否下发」的开关正交）。
+                    if let Some((kind, epoch, session)) =
+                        crate::supervisor::project_conversation_to_frontend(&ev)
+                    {
+                        frontend_events_for_emit.publish(kind, epoch, session);
+                    }
                     // **思考闸门**：`llm.show_reasoning=false`（缺省）时思考帧
                     // 不下发（正文/音频/状态/错误不受影响）。
                     if !ws::should_broadcast(&ev, show_reasoning_for_emit()) {
@@ -659,6 +723,12 @@ pub(crate) fn build_web_supervisor(
                     mod_events: mod_events.clone(),
                 },
                 move |ev| {
+                    // M1：同上——前端事件投影发布（与 WS 闸门正交）。
+                    if let Some((kind, epoch, session)) =
+                        crate::supervisor::project_conversation_to_frontend(&ev)
+                    {
+                        frontend_events.publish(kind, epoch, session);
+                    }
                     // 同上：思考帧受 `llm.show_reasoning` 门控。
                     if !ws::should_broadcast(&ev, show_reasoning_for_emit2()) {
                         return;
@@ -677,7 +747,7 @@ pub(crate) fn build_web_supervisor(
     // `hot_recall` 字段注释）；这里打开才是产品行为。
     handle.enable_hot_recall();
 
-    Ok(handle)
+    Ok((handle, playback))
 }
 
 /// 解析 web 模式下的配置文件路径：**cwd 优先，exe 目录兜底**（0.4.0 rc.1），

@@ -89,6 +89,24 @@ pub struct HostChannels {
     /// （Mod API 保留；rc4 起核心第二路直接 emit `AppEvent`，不经过此通道）。
     /// 无 HostChannels（单测 / 无 supervisor）时由 ModCueSender::disabled() 顶替。
     pub cues: Arc<dyn Fn(serde_json::Value) -> bool + Send + Sync>,
+    // ---------------- desk-pet 拆分 M1（2026-11-21）：通用前端宿主能力 ----------------
+    // 语义与红线见 mod-system `readiness.rs` / `frontend.rs` / `capabilities.rs`；
+    // 全部可选注入，缺省不可用（Mod 靠 enabled() 察觉）。
+    /// UI 线程等待 HTTP bind 就绪（一次性端口通知；start_server bind 后发布）。
+    pub readiness: live2d_ai_mod_system::HostReadiness,
+    /// 前端事件 hub 句柄（supervisor emit 路径发布 → Mod UI 线程订阅）。
+    pub frontend_events: live2d_ai_mod_system::FrontendEvents,
+    /// 播放快照读源（server：cpal 环 + 真实 RMS；browser：闸门 + None 电平）。
+    pub playback: live2d_ai_mod_system::ModPlayback,
+    /// 语音识别能力（密钥 / 上游 / 超时留宿主；Mod 只在自己 worker 里调用）。
+    pub speech: live2d_ai_mod_system::ModSpeechRecognizer,
+    /// 模型目录能力（唯一模型根 + 扫描结果）。
+    pub model_catalog: live2d_ai_mod_system::ModModelCatalog,
+    /// `mods.json` 的 Own Config Writer 宿主服务（per-Mod 绑定发生在
+    /// `make_services`；这里持**宿主级**单写者服务句柄）。
+    pub own_config: Arc<OwnConfigWriter>,
+    /// 打开宿主 `/app/` URL（端口在 bind 后由 readiness 提供）。
+    pub app_launcher: live2d_ai_mod_system::ModAppLauncher,
 }
 
 /// worker 线程可安全访问的 per-Mod runtime 快照（ModRuntime: Send）.
@@ -214,6 +232,9 @@ pub struct ModRegistry {
 // <500 行，否则 >500 棘轮会变红（先例 `models_routes/tests_models_*`）。
 mod events;
 mod lifecycle;
+/// desk-pet 拆分 M1（2026-11-21）：`mods.json` 的宿主侧单写者服务
+///（Own Config Writer 能力的实现体；后台线程合并 patch + 原子持久化）。
+mod own_config_writer;
 mod persist;
 mod registry;
 /// 2026-10-09：语音模式对本地引擎的去留 + 自重启前的收尾（见文件头注）。
@@ -222,6 +243,7 @@ mod tts_mode;
 // 事件管道拆到 `events` 后，`crate::mod_registry::mod_event_sink` /
 // `merge_mod_config` 的既有调用点（`supervisor` / `web_api`）路径不变。
 pub use self::events::{merge_mod_config, mod_event_sink};
+pub use self::own_config_writer::OwnConfigWriter;
 
 #[cfg(test)]
 mod tests_host;

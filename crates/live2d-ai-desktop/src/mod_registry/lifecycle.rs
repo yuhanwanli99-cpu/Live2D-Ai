@@ -356,5 +356,43 @@ impl ModRegistry {
             Some(f) => live2d_ai_mod_system::ModCueSender::new(move |cue| f(cue)),
             None => live2d_ai_mod_system::ModCueSender::disabled(),
         })
+        // ---------------- desk-pet 拆分 M1（2026-11-21）：通用前端宿主能力 ----------------
+        // 与既有能力同一条纪律：无 HostChannels（单测 / 无 supervisor）→ 默认
+        // 不可用，Mod 靠 enabled() 察觉并如实报告 host_capability_unavailable。
+        .with_readiness(
+            host.as_ref()
+                .map(|h| h.readiness.clone())
+                .unwrap_or_else(live2d_ai_mod_system::HostReadiness::disabled),
+        )
+        .with_frontend_events(
+            host.as_ref()
+                .map(|h| h.frontend_events.clone())
+                .unwrap_or_else(live2d_ai_mod_system::FrontendEvents::disabled),
+        )
+        .with_playback(
+            host.as_ref()
+                .map(|h| h.playback.clone())
+                .unwrap_or_else(live2d_ai_mod_system::ModPlayback::disabled),
+        )
+        .with_speech(
+            host.as_ref()
+                .map(|h| h.speech.clone())
+                .unwrap_or_else(live2d_ai_mod_system::ModSpeechRecognizer::disabled),
+        )
+        .with_model_catalog(
+            host.as_ref()
+                .map(|h| h.model_catalog.clone())
+                .unwrap_or_else(live2d_ai_mod_system::ModModelCatalog::disabled),
+        )
+        // Own Config Writer 是唯一 per-Mod 绑定的能力（宿主级服务 + mod_id）。
+        .with_own_config(match host.as_ref().map(|h| Arc::clone(&h.own_config)) {
+            Some(w) => w.for_mod(mod_id),
+            None => live2d_ai_mod_system::ModOwnConfig::disabled(),
+        })
+        .with_app_launcher(
+            host.as_ref()
+                .map(|h| h.app_launcher.clone())
+                .unwrap_or_else(live2d_ai_mod_system::ModAppLauncher::disabled),
+        )
     }
 }
