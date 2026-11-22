@@ -203,10 +203,6 @@ mod tests {
     use crate::desk_pet::config::{HEIGHT_RATIO_MIN, HitMode, OPACITY_MAX};
     use serde_json::json;
 
-    /// M1R2 门闸：`GLOBAL_WRITER` 是进程级状态——「未安装 → 直写回退」的
-    /// 既有用例与「安装后拒绝」的新用例必须互斥（同二进制并行测试）。
-    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn read_manifest_falls_back_on_missing_file_and_bad_json() {
         let dir = std::env::temp_dir().join(format!("desk-pet-manifest-{}", std::process::id()));
@@ -328,7 +324,9 @@ mod tests {
     #[test]
     fn save_skin_preserves_other_keys_and_round_trips() {
         // 未装全局 writer → 走直写回退（本用例锁的就是这条回退路径）。
-        let _gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+        // M1R3：与「安装后拒绝」用例共享 crate 全局测试锁（GLOBAL_WRITER
+        // 是进程级状态）。
+        let _gate = crate::test_globals::lock();
         let dir = std::env::temp_dir().join(format!("desk-pet-skin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("建临时目录");
         let path = dir.join("mods.json");
@@ -350,13 +348,13 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// M1R2：writer **队列满 / 已关闭**时保存必须报错（返回 false）且
-    /// **不得回退直写**——直写会把双写者（UI 线程读改写 vs 后台 writer）
-    /// 从后门放回来。与 `save_skin_preserves_other_keys` 共享 GATE 互斥
-    ///（本用例会临时安装全局 writer）。
+    /// M1R2：writer **队列满 / 已关闭**（M1R3 起含单在飞拒绝）时保存必须
+    /// 报错（返回 false）且**不得回退直写**——直写会把双写者（UI 线程读改
+    /// 写 vs 后台 writer）从后门放回来。与 `save_skin_preserves_other_keys`
+    /// 共享 crate 全局测试锁（本用例会临时安装全局 writer）。
     #[test]
     fn save_rejected_when_writer_queue_full_does_not_fall_back_to_direct_write() {
-        let _gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = crate::test_globals::lock();
         let dir = std::env::temp_dir().join(format!(
             "desk-pet-reject-{}-{}",
             std::process::id(),
@@ -371,14 +369,17 @@ mod tests {
             r#"{"mods":{"desk-pet":{"enabled":false,"config":{"hit":"opaque"}}},"other":42}"#;
         std::fs::write(&path, initial).expect("写初始 manifest");
 
-        // 安装全局 writer 且**不 attach**（线程停在握手）→ 手动填满 64 容量。
+        // 安装全局 writer（Weak 槽：本地句柄必须活着）且**不 attach**（线程
+        // 停在握手）。单在飞（M1R3）下填满 64 容量需要 64 个**不同** Mod 各
+        // 一笔（每个 Mod 至多一笔在飞）。
         let writer = crate::mod_registry::OwnConfigWriter::spawn();
-        crate::mod_registry::install_global(writer);
+        crate::mod_registry::install_global(std::sync::Arc::clone(&writer));
         for i in 0..64u64 {
+            let id: &'static str = Box::leak(format!("filler-{i:02}").into_boxed_str());
             assert_eq!(
-                crate::mod_registry::submit_global(DESK_PET_ID, json!({"n": i})),
+                crate::mod_registry::submit_global(id, json!({"n": i})),
                 crate::mod_registry::GlobalSubmit::Queued,
-                "第 {i} 笔用来填满队列"
+                "第 {i} 笔（不同 Mod）用来填满队列"
             );
         }
 

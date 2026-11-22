@@ -226,17 +226,21 @@ impl ModModelCatalog {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OwnConfigStatus {
     /// 已入队、尚未落盘的 patch 数。
+    ///
+    /// M1R3 起**单在飞**：每个 Mod 同时最多一笔未决提交，取值只可能是
+    /// 0 或 1——`pending == 1` 时新 `submit` 会被拒绝（UI 应合并字段或等
+    /// 这笔落定）。这保证了 `confirmed_version` 的判定是**确定**的。
     pub pending: u32,
-    /// 最近一次**成功落盘**的提交序号（M1R2：提交序号在**入队时**由宿主
-    /// 分配、per-Mod 单调递增，**不是成功次数**——Mod 可安全把它当提交 ID：
-    /// 「我提交时拿到的序号 N == confirmed_version」即代表 N 已确认）。
-    /// 序号跳变（N-1 → N+1）= 中间有提交失败，见 [`Self::last_error`]。
-    /// 0 = 从未成功过。
+    /// 最近一次**成功落盘**的提交序号（M1R3：单在飞合同下的确定语义：
+    /// 「我提交的 seq 是否成功」= 等 `pending == 0` 后比较
+    /// `confirmed_version == seq`——相等即成功；不等即失败（`last_error`
+    /// 有原因）。旧「多笔在飞 + 跳号推断」合同废弃：它无法区分
+    /// 「#1 成功 #2 成功」与「#1 失败 #2 成功」两种终态。
     pub confirmed_version: u64,
     /// 最近一次失败原因（`None` = 无失败 / 无记录）。
     ///
-    /// 失败后**最近确认值**仍有效：UI 应回退显示 `confirmed_version` 的值并
-    /// 报告本错误，而不是把未确认的内存值继续当「已保存」。
+    /// 失败后**最近确认值**仍有效：UI 应回退显示 `confirmed_version` 的值
+    /// 并报告本错误，而不是把未确认的内存值继续当「已保存」。
     pub last_error: Option<String>,
 }
 
@@ -289,12 +293,12 @@ impl ModOwnConfig {
 
     /// 提交一份字段 patch。
     ///
-    /// 返回 `Some(seq)` = 已入队，`seq` 是宿主为**本次提交**分配的提交序号
-    ///（per-Mod 单调递增，从 1 起）——**确认判定用相等**：
-    /// `status().confirmed_version == seq` 即本次提交已成功落盘；confirmed
-    /// 越过 `seq`（跳号）= 本次提交**失败**（`last_error` 有原因），后续提交
-    /// 的成功不会挽回本次未落盘的字段。`None` = 被拒（队列满 / 通道关闭 /
-    /// 能力未注入），**未入队、未分配序号**。
+    /// **单在飞合同**（M1R3）：每个 Mod 同时最多一笔未决提交——`status()`
+    /// 的 `pending > 0` 时本调用返回 `None`（被拒，UI 应合并字段后重提，
+    /// 或等这笔落定）。成功入队返回 `Some(seq)`（per-Mod 提交序号，从 1
+    /// 起；被拒不分配序号）。**确定性判定**：等 `pending == 0` 后比较
+    /// `status().confirmed_version == seq`——相等即已落盘，不等即本笔失败
+    ///（`last_error` 有原因）。
     ///
     /// 入队不等于落盘；结果经 [`Self::status`] 异步观测。
     pub fn submit(&self, patch: serde_json::Value) -> Option<u64> {

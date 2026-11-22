@@ -8,7 +8,7 @@ use crate::mod_registry::tests_support::FACTORIES;
 
 /// 等到 writer 把 `mod_id` 的状态推进到 `confirmed_version >= want`
 ///（有界等待；超时 panic 让失败可读，而不是挂着）。
-fn wait_confirmed(writer: &Arc<OwnConfigWriter>, mod_id: &'static str, want: u64) {
+pub(super) fn wait_confirmed(writer: &Arc<OwnConfigWriter>, mod_id: &'static str, want: u64) {
     let cap = writer.for_mod(mod_id);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while cap.status().confirmed_version < want {
@@ -21,7 +21,7 @@ fn wait_confirmed(writer: &Arc<OwnConfigWriter>, mod_id: &'static str, want: u64
     }
 }
 
-fn registry_with_test_mod(manifest: serde_json::Value) -> Arc<Mutex<ModRegistry>> {
+pub(super) fn registry_with_test_mod(manifest: serde_json::Value) -> Arc<Mutex<ModRegistry>> {
     // 纯内存 registry（manifest_path 不注入 → persist 为 no-op；
     // 本组用例关心的是「单写者合并 + 状态推进」，磁盘路径由第一个用例覆盖）。
     let _ = manifest;
@@ -57,12 +57,20 @@ fn patch_is_merged_and_persisted_single_writer() {
     let writer = OwnConfigWriter::spawn();
     writer.attach(Arc::clone(&registry));
 
-    // UI 线程视角：提交两个字段 patch（一次一条，验证按键合并）。
+    // UI 线程视角：提交两个字段 patch（**单在飞**：一笔落定再提下一笔，
+    // 验证按键合并）。
     let cap = writer.for_mod("test");
     assert_eq!(
         cap.submit(serde_json::json!({"always_on_top": false})),
         Some(1)
     );
+    // 单在飞：第一笔未落定时第二笔必须被拒（不分配序号）。
+    assert_eq!(
+        cap.submit(serde_json::json!({"skin": "a/b.model3.json"})),
+        None,
+        "单在飞：pending=1 时新提交必须拒绝"
+    );
+    wait_confirmed(&writer, "test", 1);
     assert_eq!(
         cap.submit(serde_json::json!({"skin": "a/b.model3.json"})),
         Some(2)
@@ -114,7 +122,8 @@ fn unregistered_mod_goes_the_raw_patch_path() {
         ModRegistry::new(FACTORIES, &serde_json::json!({})).with_manifest_path(&manifest_path),
     ));
     let writer = OwnConfigWriter::spawn();
-    writer.attach(registry);
+    // Weak 语义：attach 只存 Weak，调用方必须保留自己的强引用。
+    writer.attach(Arc::clone(&registry));
 
     let cap = writer.for_mod("desk-pet");
     assert_eq!(
@@ -147,7 +156,8 @@ fn persist_failure_reports_last_error_without_losing_confirmed() {
         ModRegistry::new(FACTORIES, &serde_json::json!({})).with_manifest_path(&broken_manifest),
     ));
     let writer = OwnConfigWriter::spawn();
-    writer.attach(registry);
+    // Weak 语义：attach 只存 Weak，调用方必须保留自己的强引用。
+    writer.attach(Arc::clone(&registry));
 
     let cap = writer.for_mod("test");
     assert_eq!(cap.submit(serde_json::json!({"x": 1})), Some(1));
@@ -259,7 +269,8 @@ fn submit_without_attach_still_queues_then_flushes() {
     let writer = OwnConfigWriter::spawn();
     let cap = writer.for_mod("test");
     assert_eq!(cap.submit(serde_json::json!({"a": 1})), Some(1));
-    writer.attach(registry);
+    // Weak 语义：attach 只存 Weak，调用方必须保留自己的强引用。
+    writer.attach(Arc::clone(&registry));
     wait_confirmed(&writer, "test", 1);
 }
 
@@ -280,7 +291,8 @@ fn confirmed_version_is_submission_sequence_with_gap_on_failure() {
         ModRegistry::new(FACTORIES, &serde_json::json!({})).with_manifest_path(&manifest_path),
     ));
     let writer = OwnConfigWriter::spawn();
-    writer.attach(registry);
+    // Weak 语义：attach 只存 Weak，调用方必须保留自己的强引用。
+    writer.attach(Arc::clone(&registry));
 
     let cap = writer.for_mod("test");
     let perms = std::fs::metadata(&ro).unwrap().permissions();
@@ -311,105 +323,54 @@ fn confirmed_version_is_submission_sequence_with_gap_on_failure() {
 }
 
 /// M1R2：被拒的提交**不消耗序号**——否则后续成功提交凭空跳号，被误读成
-/// 「中间有一笔失败落盘」。装满队列（不 attach，线程停在握手）→ 第 65 笔
-/// 被拒（None）→ attach 让 writer 消化 → 下一笔拿到的序号紧接最后成功
-/// 入队的那笔，没有幻影跳号。
+/// 「中间有一笔失败落盘」。单在飞（M1R3）下队列满需要 64 个**不同** Mod
+/// 各一笔；第 65 笔（新 Mod）被拒（None）→ attach 消化 → 被拒的 Mod 下次
+/// 提交拿到 Some(1)，没有幻影跳号。
 #[test]
 fn rejected_submission_consumes_no_sequence_number() {
     let registry = registry_with_test_mod(serde_json::json!({}));
     let writer = OwnConfigWriter::spawn();
-    let cap = writer.for_mod("test");
-    // 填满 64 容量（writer 未 attach，队列无人消费）。
-    for i in 1..=64u64 {
+    // 64 个不同 Mod 各一笔（未 attach，队列无人消费）——恰好填满容量。
+    let bulk: Vec<&'static str> = (0..QUEUE_CAPACITY)
+        .map(|i| Box::leak(format!("bulk-{i:02}").into_boxed_str()) as &'static str)
+        .collect();
+    for (i, id) in bulk.iter().enumerate() {
         assert_eq!(
-            cap.submit(serde_json::json!({"n": i})),
-            Some(i),
-            "第 {i} 笔必须入队成功"
+            writer.for_mod(id).submit(serde_json::json!({"n": i})),
+            Some(1),
+            "{id} 第一笔必须入队成功"
         );
     }
+    // 队列满：全新 Mod 的提交被拒。
+    let fresh: &'static str = "bulk-fresh";
     assert_eq!(
-        cap.submit(serde_json::json!({"overflow": true})),
+        writer
+            .for_mod(fresh)
+            .submit(serde_json::json!({"overflow": true})),
         None,
         "队列满：第 65 笔被拒"
     );
-    writer.attach(registry);
-    wait_confirmed(&writer, "test", 64);
-    // 拒绝的那笔没有消耗序号：下一笔是 65，不是 66。
-    assert_eq!(cap.submit(serde_json::json!({"after": true})), Some(65));
-    wait_confirmed(&writer, "test", 65);
-}
-
-/// M1R2：writer 生命周期闭合——宿主拆除（全局安装点卸载 + 所有句柄/registry
-/// drop）后，生产线程必须**真的退出**（`has_exited`），而不是被谁永久引用
-/// 挂在后台。
-#[test]
-fn writer_thread_exits_when_host_tears_down() {
-    let registry = registry_with_test_mod(serde_json::json!({}));
-    let writer = OwnConfigWriter::spawn();
+    // Weak 语义：attach 只存 Weak，调用方必须保留自己的强引用。
     writer.attach(Arc::clone(&registry));
-    let cap = writer.for_mod("test");
-    assert_eq!(cap.submit(serde_json::json!({"x": 1})), Some(1));
-    wait_confirmed(&writer, "test", 1);
-    assert!(!writer.has_exited(), "宿主活着时线程必须在跑");
-
-    // 拆除：所有入队端全 drop——`cap`（for_mod 能力，生产里随 registry 的
-    // HostChannels 存活）、registry、服务句柄——之后 tx 全部关闭 → 队列
-    // 通道关闭 → 线程退出。退出标志拿独立句柄（不持任何入队端），
-    // drop 之后仍可观测。
-    let exited = writer.exit_flag();
-    drop(cap);
-    drop(writer);
-    drop(registry);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !exited.load(std::sync::atomic::Ordering::Acquire) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "writer 线程在宿主拆除后 5s 内未退出（生命周期未闭合）"
-        );
-        std::thread::sleep(Duration::from_millis(5));
+    for id in &bulk {
+        wait_confirmed(&writer, id, 1);
     }
-}
-
-/// M1R2：全局安装点**可回收**——`uninstall_global` + 服务句柄 drop 后，
-/// writer 线程必须退出。旧实现用 `OnceLock<Arc<OwnConfigWriter>>`：全局
-/// 槽**永久持有强引用**，入队端永不关闭，线程挂在后台直到进程退出
-///（生命周期不闭合）。
-#[test]
-fn global_writer_instance_is_reclaimable_after_uninstall() {
-    let writer = OwnConfigWriter::spawn();
-    install_global(Arc::clone(&writer));
-    let exited = writer.exit_flag();
-    assert!(
-        !exited.load(std::sync::atomic::Ordering::Acquire),
-        "装着时线程在跑"
+    // 拒绝的那笔没有消耗序号：fresh 下次是 Some(1)，不是 Some(2)。
+    assert_eq!(
+        writer
+            .for_mod(fresh)
+            .submit(serde_json::json!({"after": true})),
+        Some(1)
     );
-    // 卸载 + drop 本地句柄 → 全局槽不再持任何引用 → 线程退出。
-    uninstall_global();
-    drop(writer);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !exited.load(std::sync::atomic::Ordering::Acquire) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "uninstall 后全局槽不得再持有 writer（否则线程永不退出）"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-#[test]
-fn writer_exits_quietly_when_host_never_attaches() {
-    // 服务句柄全部 drop → 握手 channel 关闭 → 线程退出（不悬挂、不 panic）。
-    let writer = OwnConfigWriter::spawn();
-    let exited = writer.exit_flag();
-    drop(writer);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !exited.load(std::sync::atomic::Ordering::Acquire) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "未 attach 的 writer 线程在句柄 drop 后 5s 内未退出"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_confirmed(&writer, fresh, 1);
+    // 已落定的 bulk-00 下一笔紧接 Some(2)（per-Mod 序号连续）。
+    assert_eq!(
+        writer
+            .for_mod(bulk[0])
+            .submit(serde_json::json!({"again": true})),
+        Some(2)
+    );
+    wait_confirmed(&writer, bulk[0], 2);
 }
 
 /// 简易临时目录（tempfile 不在依赖里；复用 std + 唯一后缀）。

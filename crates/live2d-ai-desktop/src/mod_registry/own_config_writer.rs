@@ -17,32 +17,42 @@
 //!   （`confirmed_version` / `last_error`）；
 //! - Mod 经 `status()` 区分「实时显示」与「最终确认」，失败可回退最近确认值。
 //!
-//! # 生命周期
+//! # 生命周期（M1R3：Weak，无持有环）
 //!
-//! [`OwnConfigWriter::spawn`] 起线程：它先在一条**握手 channel** 上等宿主
-//! [`OwnConfigWriter::attach`] 送来的 registry 句柄（HostChannels 必须先于
-//! ModRegistry 构造，时序只能倒过来）；宿主句柄全部 drop（没 attach 就拆除）
-//! 时握手通道关闭，writer 线程安静退出。拿到 registry 后按序消费 patch 队列；
-//! 队列通道关闭（服务句柄全部 drop）时退出。
+//! 生产持有关系（必须无环）：
 //!
-//! 不实现显式 shutdown：进程退出时 registry 随之消亡；队列上限 64 条保证
-//! 不积压无界内存。
+//! ```text
+//! ModRegistry ──强──▶ HostChannels ──强──▶ Arc<OwnConfigWriter>
+//! writer 线程 ──弱──▶ ModRegistry（每笔 patch 短暂 upgrade）
+//! ```
+//!
+//! 旧实现 writer 线程持 `Arc<ModRegistry>`、registry（经 HostChannels）
+//! 持 writer——环。宿主拆除 registry 时环让双方都活着，writer 线程的
+//! 入队端永不关闭、线程永不退出。现在 writer 只持 [`Weak`]：registry
+//! drop → HostChannels → writer Arc → 0 → for_mod 闭包里的 tx 全部
+//! 关闭 → 队列通道关闭 → writer 线程退出。全局安装点同样只持
+//! [`Weak`]（生产里 writer 由 registry 强持有存活，全局槽仅是入口）。
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use live2d_ai_mod_system::{ModOwnConfig, OwnConfigStatus};
 
 use super::ModRegistry;
 
 /// 提交队列容量（有界；「满」说明 UI 写入过快或 writer 卡死，宁可拒绝新
-/// patch 也不无限积压）。
+/// patch 也不无限积压）。M1R3 单在飞后，容量实际由「在册 Mod 数」决定
+///（每个 Mod 至多一笔在飞）。
 const QUEUE_CAPACITY: usize = 64;
 
 /// 一份入队请求：`(mod_id, 提交序号, 字段 patch)`。
 type PatchMsg = (&'static str, u64, serde_json::Value);
+
+/// registry 句柄经握手通道的传输形态：**Weak**（M1R3）——writer 线程不得
+/// 强持 registry，否则 registry ⇄ writer 成环，宿主拆除后线程永不退出。
+type RegistryHandle = Weak<Mutex<ModRegistry>>;
 
 /// per-Mod 写回状态。
 #[derive(Default)]
@@ -57,7 +67,7 @@ struct ModWriteState {
 /// 宿主侧 Own Config Writer 服务（单写者；经 [`super::HostChannels`] 注入）。
 pub struct OwnConfigWriter {
     tx: SyncSender<PatchMsg>,
-    registry_tx: Sender<Arc<Mutex<ModRegistry>>>,
+    registry_tx: Sender<RegistryHandle>,
     shared: Arc<Mutex<BTreeMap<&'static str, ModWriteState>>>,
     /// M1R2：writer 线程退出标志——宿主拆除（所有入队端 + registry 全部
     /// drop）后线程必须真的退出，本标志让生命周期闭合**可测**。
@@ -67,8 +77,9 @@ pub struct OwnConfigWriter {
 impl OwnConfigWriter {
     /// 起后台 writer 线程并返回服务句柄。
     ///
-    /// registry 句柄稍后经 [`Self::attach`] 注入：HostChannels（含本服务）
-    /// 必须先于 ModRegistry 构造，而 registry 句柄要到装配后才存在。
+    /// registry 句柄稍后经 [`Self::attach`] 注入（**Weak**，见模块头注的
+    /// 无环持有关系）：HostChannels（含本服务）必须先于 ModRegistry 构造，
+    /// 而 registry 句柄要到装配后才存在。
     pub fn spawn() -> Arc<Self> {
         let (tx, rx) = sync_channel(QUEUE_CAPACITY);
         let (registry_tx, registry_rx) = std::sync::mpsc::channel();
@@ -105,14 +116,18 @@ impl OwnConfigWriter {
 
     /// 绑定 ModRegistry（ModRegistry 装配完成后调用一次）。
     ///
-    /// 重复 attach 的第二条消息会留在握手 channel 里无人消费（无害）；本服务
-    /// 的唯一装配点在 `cli_entry`，不存在第二次。
+    /// 内部降级为 [`Weak`]（模块头注的无环关系）。**调用方必须保留自己的
+    /// registry 强引用**（生产：`ServerContext::mod_registry` 长期持有；
+    /// 调用点用 `Arc::clone` 传入）——把最后一个强引用 move 进来会让
+    /// registry 立刻析构、writer 每笔落盘都报「宿主已回收」。
+    /// 重复 attach 的第二条消息会留在握手 channel 里无人消费（无害）；
+    /// 本服务的唯一装配点在 `cli_entry`，不存在第二次。
     pub fn attach(&self, registry: Arc<Mutex<ModRegistry>>) {
         if self.has_exited() {
             tracing::warn!(target: "mod", "own_config attach 失败：writer 线程已退出");
             return;
         }
-        if self.registry_tx.send(registry).is_err() {
+        if self.registry_tx.send(Arc::downgrade(&registry)).is_err() {
             tracing::warn!(target: "mod", "own_config attach 失败：writer 线程已退出");
         }
     }
@@ -136,11 +151,10 @@ impl OwnConfigWriter {
 
 /// [`OwnConfigWriter::for_mod`] 的提交内核（自由函数：闭包不持 writer Arc）。
 ///
-/// M1R2：入队时在**同一把锁内**分配 per-Mod 提交序号（`next_seq` 自增），
-/// 与队列 FIFO 顺序一致——返回值从 `bool` 升级为**分配到的序号**
-///（`None` = 被拒，未分配序号）。`confirmed_version` 因此是**提交序号**
-/// 而非成功次数：Mod 用相等判定（`confirmed == 我拿到的 seq`）确认落盘，
-/// 跳号 = 有失败提交。
+/// **M1R3 单在飞**：`pending > 0`（该 Mod 已有一笔未决）时直接拒绝
+///（`None`，不分配序号）。这使 `confirmed_version == seq` 成为**确定**的
+/// 成功判定（见 mod-system `OwnConfigStatus::confirmed_version` 的合同）：
+/// UI 等 `pending == 0` 再比较即可，不需要提交历史。
 fn submit_via(
     tx: &SyncSender<PatchMsg>,
     shared: &Arc<Mutex<BTreeMap<&'static str, ModWriteState>>>,
@@ -149,15 +163,20 @@ fn submit_via(
 ) -> Option<u64> {
     let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
     let st = shared.entry(mod_id).or_default();
+    if st.pending > 0 {
+        tracing::warn!(target: "mod", mod_id, pending = st.pending,
+            "own_config 单在飞：上一笔尚未落定，本次提交被拒（UI 应合并或等待）");
+        return None;
+    }
     let seq = st.next_seq.wrapping_add(1);
     if tx.try_send((mod_id, seq, patch)).is_err() {
         // 队列满/关闭：**不消耗序号**——被拒的提交没有进入任何队列，
-        // 若消耗序号会让后续成功提交「凭空跳号」，误导成有失败落盘。
+        // 若消耗序号会让后续成功提交「凭空跳号」。
         tracing::warn!(target: "mod", mod_id, "own_config 队列满或已关闭：patch 被拒绝");
         return None;
     }
     st.next_seq = seq;
-    st.pending += 1;
+    st.pending = 1;
     Some(seq)
 }
 
@@ -179,8 +198,12 @@ fn status_via(
 
 /// writer 线程主循环：先等 registry（握手 channel 关闭 = 宿主没 attach 就
 /// 拆除，安静退出），再按序消费 patch 队列。
+///
+/// registry 是 **Weak**（M1R3）：宿主拆除 registry 后 upgrade 失败——此时
+/// 在册的入队端（registry 里的 for_mod 闭包）已死，队列通道即将关闭，本笔
+/// 记为失败后循环自然终止。
 fn writer_loop(
-    registry_rx: Receiver<Arc<Mutex<ModRegistry>>>,
+    registry_rx: Receiver<RegistryHandle>,
     rx: Receiver<PatchMsg>,
     shared: Arc<Mutex<BTreeMap<&'static str, ModWriteState>>>,
 ) {
@@ -198,9 +221,14 @@ fn writer_loop(
         //   （直接合并进 mods.json 的 `mods.<id>.config`，同一条原子写盘路径）。
         //   两者的 mods.json 写入都在 registry 锁内 → 与 HTTP 路径互斥，
         //   宿主单写者纪律不被旁路。
-        let result = match registry.lock() {
-            Ok(mut guard) => apply_patch_by_registration(&mut guard, mod_id, patch),
-            Err(poisoned) => apply_patch_by_registration(&mut poisoned.into_inner(), mod_id, patch),
+        let result = match registry.upgrade() {
+            Some(reg) => match reg.lock() {
+                Ok(mut guard) => apply_patch_by_registration(&mut guard, mod_id, patch),
+                Err(poisoned) => {
+                    apply_patch_by_registration(&mut poisoned.into_inner(), mod_id, patch)
+                }
+            },
+            None => Err("宿主 registry 已回收，无法落盘".to_string()),
         };
         let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
         let st = shared.entry(mod_id).or_default();
@@ -241,10 +269,12 @@ fn apply_patch_by_registration(
 /// 旧 `desk_pet/manifest.rs` 的保存路径经 [`submit_global`] 走同一条
 /// 单写者，不再直写 mods.json。
 ///
-/// M1R2：从 `OnceLock` 改为**可替换 / 可卸载**的 `Mutex<Option<…>>`——
-/// OnceLock 永久持强引用会掐死生命周期闭环（入队端永不 drop → writer
-/// 线程永不退出）。生产进程同生共死无需卸载；测试用它证明拆除路径闭合。
-static GLOBAL_WRITER: Mutex<Option<Arc<OwnConfigWriter>>> = Mutex::new(None);
+/// M1R3：槽里持 **Weak**——生产里 writer 由 registry（经 HostChannels）
+/// 强持有存活，全局槽只是「desk_pet 菜单路径」的入口，不得反向把 writer
+/// 钉死（强持会让 writer 线程活到进程退出，破坏拆除语义）。registry 拆除
+/// 后 upgrade 失败 → [`GlobalSubmit::NotInstalled`]（此时整个宿主都在拆，
+/// 直写回退不会与后台 writer 并发）。
+static GLOBAL_WRITER: Mutex<Option<Weak<OwnConfigWriter>>> = Mutex::new(None);
 
 /// 安装全局单写者（生产装配一次；重复安装替换旧实例并告警）。
 pub(crate) fn install_global(writer: Arc<OwnConfigWriter>) {
@@ -252,7 +282,7 @@ pub(crate) fn install_global(writer: Arc<OwnConfigWriter>) {
     if guard.is_some() {
         tracing::warn!(target: "mod", "OwnConfigWriter 全局实例被重复安装（替换旧实例）");
     }
-    *guard = Some(writer);
+    *guard = Some(Arc::downgrade(&writer));
 }
 
 /// 卸载全局单写者（测试拆除路径专用；生产不调用）。
@@ -269,11 +299,13 @@ pub(crate) fn uninstall_global() {
 /// mods.json，与后台 writer 互相回滚）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GlobalSubmit {
-    /// 全局 writer 未安装（单测 / 非 web 上下文）：调用方可自选回退。
+    /// 全局 writer 未安装（单测 / 非 web 上下文 / 宿主已拆除）：调用方可
+    /// 自选回退。
     NotInstalled,
     /// 已入队（不等于已落盘，结果经 `status()` 异步观测）。
     Queued,
-    /// 队列满或 writer 已关闭：**禁止回退直写**，必须按错误上报。
+    /// 队列满或 writer 已关闭（含单在飞拒绝）：**禁止回退直写**，必须按
+    /// 错误上报。
     Rejected,
 }
 
@@ -282,7 +314,8 @@ pub(crate) fn submit_global(mod_id: &'static str, patch: serde_json::Value) -> G
     let writer = GLOBAL_WRITER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone();
+        .as_ref()
+        .and_then(Weak::upgrade);
     let Some(writer) = writer else {
         return GlobalSubmit::NotInstalled;
     };
@@ -295,6 +328,9 @@ pub(crate) fn submit_global(mod_id: &'static str, patch: serde_json::Value) -> G
     }
 }
 
+#[cfg(test)]
+#[path = "own_config_writer_tests_lifecycle.rs"]
+mod lifecycle_tests;
 #[cfg(test)]
 #[path = "own_config_writer_tests.rs"]
 mod tests;

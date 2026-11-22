@@ -273,8 +273,11 @@ mod tests {
     /// 首次配置后旧桌宠桥永远调不通）。装 None → 装闭包 → 重装 None，
     /// 每一步的 say / asr_key 都必须反映**最新一次**安装。结束时还原为
     /// None，不污染并行测试。
+    ///
+    /// M1R3：HOST 是进程级全局态，本测试持 crate 全局测试锁。
     #[test]
     fn install_host_is_replaceable_latest_install_wins() {
+        let _guard = crate::test_globals::lock();
         // 初始态（或前一轮还原后的态）：无宿主。
         install_host(None, None);
         assert!(!say("你好"), "无宿主 → false");

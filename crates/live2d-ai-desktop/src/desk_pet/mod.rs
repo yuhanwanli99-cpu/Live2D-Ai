@@ -162,19 +162,19 @@ pub fn arm_from_manifest(cli_requested: bool, manifest: &serde_json::Value) -> b
 /// （实测 `arm_from_manifest_follows_cli_and_reads_config` 在
 /// `armed_for_test()` 上读到另一条测试留下的 `Some(PetConfig)`）。
 ///
+/// M1R3：这把锁升级为**整个 crate 的全局态测试锁**
+///（`crate::test_globals`）——`bridge::HOST`（install_host 可替换）、
+/// `own_config_writer::GLOBAL_WRITER`、本模块的 ARMED 都属于同一类
+/// 进程级单例，任何一把模块私锁都罩不住跨模块的并行组合。
 /// 只在测试目标存在，生产的 `arm` / `start_if_armed` 语义一字未改。
-#[cfg(test)]
-pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
-
-/// 取那把测试锁；调用方必须把返回值绑到一个活到测试结束的变量上
-/// （`let _guard = test_guard();`），否则锁在语句末尾就放掉了。
+///
+/// 取那把锁；调用方必须把返回值绑到一个活到测试结束的变量上
+///（`let _guard = test_guard();`），否则锁在语句末尾就放掉了。
 ///
 /// 一条测试 panic 后锁会中毒：取回内值继续，避免**一次失败连坐后面所有测试**。
 #[cfg(test)]
 pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
-    TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    crate::test_globals::lock()
 }
 
 #[cfg(test)]

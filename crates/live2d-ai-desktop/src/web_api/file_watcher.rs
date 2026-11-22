@@ -124,12 +124,14 @@ impl FileWatcher {
     ///
     /// `debounce_ms`：防抖窗口（毫秒），避免编辑器一次保存触发多次 reload。
     /// `post_reload`：reload 之后的额外副作用（刷新设置快照 / 密钥快照）；
-    /// `None` = 只 reload。
+    /// `host_refresh`：reload 成功路径上刷新宿主旁路缓存（桌宠桥 ASR key）。
+    /// 两者 `None` = 只 reload。
     pub fn watch_config(
         config_path: impl AsRef<Path>,
         supervisor: SupervisorSource,
         debounce_ms: u64,
         post_reload: Option<PostReloadHook>,
+        host_refresh: Option<HostRefreshHook>,
     ) -> Result<Self, String> {
         let config_path = config_path.as_ref().to_path_buf();
         // **密钥文件路径不再猜「配置同目录」**（0.7.0 P1.4）：唯一真源是
@@ -148,7 +150,14 @@ impl FileWatcher {
         let handle = std::thread::Builder::new()
             .name("config-file-watcher".into())
             .spawn(move || {
-                Self::run(plan, supervisor, stop_flag_clone, debounce_ms, post_reload);
+                Self::run(
+                    plan,
+                    supervisor,
+                    stop_flag_clone,
+                    debounce_ms,
+                    post_reload,
+                    host_refresh,
+                );
             })
             .map_err(|e| format!("启动文件监听线程失败: {e}"))?;
 
@@ -164,6 +173,7 @@ impl FileWatcher {
         stop_flag: Arc<AtomicBool>,
         debounce_ms: u64,
         post_reload: Option<PostReloadHook>,
+        host_refresh: Option<HostRefreshHook>,
     ) {
         let WatchPlan { dirs, targets } = plan;
         let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -223,7 +233,7 @@ impl FileWatcher {
                     // 超时：检查是否需要触发 reload。
                     if pending {
                         pending = false;
-                        on_config_changed(&supervisor, post_reload.as_ref());
+                        on_config_changed(&supervisor, post_reload.as_ref(), host_refresh.as_ref());
                         // 防抖：等待期间忽略新事件。
                         std::thread::sleep(debounce);
                         // 清空可能累积的事件。
@@ -238,17 +248,33 @@ impl FileWatcher {
     }
 }
 
+/// **宿主刷新钩子**（M1R3）：外部修改触发的 reload 成功路径上，除了
+/// supervisor 自身，还有**挂在 supervisor 上的旁路缓存**需要刷新——目前是
+/// 旧桌宠桥（`desk_pet::bridge::HOST` 缓存的 pet_say / ASR key：用户手改
+/// `.env` 换 key 后，宠物窗的语音识别必须立刻用新 key，而不是等重启）。
+/// 参数是事件发生时槽位里现取的 supervisor 句柄。
+pub type HostRefreshHook = Box<dyn Fn(&Arc<SupervisorHandle>) + Send>;
+
 /// 外部修改被接受后要做的动作（从 `run` 的事件循环里抽出来，**可单测**）。
 ///
 /// 返回是否真的触发了 reload：
-/// - 槽位里有 supervisor → `reload()` + 返回 `true`；
+/// - 槽位里有 supervisor → `reload()` + 调 `host_refresh`（刷新桌宠桥等
+///   旁路缓存）+ 返回 `true`；
 /// - **首跑窗口**（配置刚建、supervisor 还没装配）→ 只刷新快照并返回 `false`
 ///   （F-0002-01：以前这种情况下 watcher 压根没装，改 `.env` 要等下次启动）。
-fn on_config_changed(supervisor: &SupervisorSource, post_reload: Option<&PostReloadHook>) -> bool {
+fn on_config_changed(
+    supervisor: &SupervisorSource,
+    post_reload: Option<&PostReloadHook>,
+    host_refresh: Option<&HostRefreshHook>,
+) -> bool {
     let reloaded = match supervisor() {
         Some(sup) => {
             tracing::info!("配置文件外部修改 detected，触发 supervisor reload");
             sup.reload();
+            // M1R3：reload 成功路径上刷新宿主旁路缓存（桌宠桥的 ASR key 等）。
+            if let Some(hook) = host_refresh {
+                hook(&sup);
+            }
             true
         }
         None => {
@@ -302,7 +328,7 @@ mod tests {
         });
 
         assert!(
-            !on_config_changed(&source, Some(&hook)),
+            !on_config_changed(&source, Some(&hook), None),
             "没有 supervisor 时不得报告「已 reload」"
         );
         assert_eq!(
@@ -310,6 +336,62 @@ mod tests {
             1,
             "首跑窗口也必须刷新设置/密钥快照（F-0002-01 的修复点）"
         );
+    }
+
+    /// M1R3：有 supervisor 时，外部修改的 reload 成功路径必须调
+    /// `host_refresh`（刷新桌宠桥缓存的 ASR key）；没有 supervisor 时
+    /// **不得**调（桥里的旧句柄不该被无端清掉）。
+    #[test]
+    fn on_config_changed_with_supervisor_calls_host_refresh() {
+        use crate::supervisor::SupervisorConfig;
+        use std::sync::mpsc;
+
+        // 轻量假 supervisor：reload 走信箱，句柄可被钩子观察。
+        let (reload_tx, reload_rx) = mpsc::channel::<()>();
+        let client = live2d_ai_runtime::OpenAiClient::new(
+            live2d_ai_runtime::LlmConfig::new("http://127.0.0.1:1/v1", "m"),
+            live2d_ai_runtime::TtsConfig::new("http://127.0.0.1:2/v1", "alloy"),
+        )
+        .expect("client");
+        let sup: Arc<crate::supervisor::SupervisorHandle> =
+            Arc::new(crate::supervisor::spawn_supervisor(
+                SupervisorConfig {
+                    client,
+                    conversation: live2d_ai_runtime::ConversationConfig::new("人设"),
+                    capabilities: live2d_ai_core::ModelCapabilities::all(),
+                    audio: None,
+                    config_path: None,
+                    mod_events: None,
+                },
+                move |_ev| {
+                    let _ = reload_tx.send(());
+                },
+            ));
+        let sup_for_source = Arc::clone(&sup);
+        let source: SupervisorSource = Box::new(move || Some(Arc::clone(&sup_for_source)));
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let seen_in_hook = Arc::clone(&seen);
+        let hook: HostRefreshHook =
+            Box::new(move |s: &Arc<crate::supervisor::SupervisorHandle>| {
+                // 钩子拿到的必须是**同一个** supervisor 句柄。
+                seen_in_hook.lock().unwrap().push(Arc::as_ptr(s) as usize);
+            });
+
+        assert!(
+            on_config_changed(&source, None, Some(&hook)),
+            "有 supervisor 时必须报告「已 reload」"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "host_refresh 必须被调用一次");
+        assert_eq!(
+            seen[0],
+            Arc::as_ptr(&sup) as usize,
+            "钩子拿到的是事件时的 supervisor 句柄"
+        );
+        drop(seen);
+        drop(sup);
+        let _ = reload_rx; // supervisor 线程自有生命周期
     }
 
     /// ③（0.7.0 P1.4）：watcher 目标 = 配置文件 + **锚定 `.env` 的父目录与文件名**，

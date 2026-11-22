@@ -64,6 +64,23 @@ mod logging;
 mod mod_registry;
 mod platform;
 
+/// 进程级测试互斥（M1R3）：跨模块的**全局单例**——`desk_pet::bridge::HOST`、
+/// `mod_registry::own_config_writer::GLOBAL_WRITER`、`desk_pet` 的 ARMED ——
+/// 被 `cargo test` 同一二进制的多线程并行测试读写时会互相污染（一边装上
+/// 的替身被另一边卸掉）。凡是触碰这些全局态的测试必须先取本锁。
+#[cfg(test)]
+pub(crate) mod test_globals {
+    use std::sync::Mutex;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    /// 取全局测试锁；调用方必须把返回值绑到活到测试结束的变量
+    ///（`let _guard = test_globals::lock();`）。
+    pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 /// 已编译进本二进制的 Mod 工厂（静态注册；启用与否由 manifest `[mods.<id>]` 决定）。
 /// 由 `cli_entry::run_web_mode` 装配 `ModRegistry`（节点 E5，2026-08-30）。
 ///

@@ -299,11 +299,15 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
             config_path.clone(),
             ctx.broadcaster.clone(),
         );
+        // M1R3：外部修改触发的 reload 成功路径上，同步刷新旧桌宠桥缓存的
+        // pet_say / ASR key（与 PATCH 两条路径共用 refresh_pet_host）。
+        let host_refresh = crate::web_api::supervisor_slot::pet_host_refresh_hook(&ctx.status_ctx);
         match crate::web_api::file_watcher::FileWatcher::watch_config(
             &config_path,
             supervisor_source,
             500, // 500ms 防抖
             Some(post_reload),
+            Some(host_refresh),
         ) {
             Ok(w) => {
                 println!(

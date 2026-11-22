@@ -127,14 +127,7 @@ impl SupervisorSlot {
             // ASR key 也要随**最新配置**刷新——句柄不变，say 闭包按同一句柄
             // 重建（与启动期等价）。不刷新的话，启动后才配置的 ASR key 永远
             // 到不了宠物窗。
-            let sup_for_pet = Arc::clone(&existing);
-            crate::desk_pet::bridge::install_host(
-                Some(
-                    std::sync::Arc::new(move |text: String| sup_for_pet.say(text))
-                        as crate::desk_pet::bridge::SayFn,
-                ),
-                crate::web_api::voice_asr::asr_key(&status_ctx.settings_snapshot()),
-            );
+            refresh_pet_host(&existing, &status_ctx.settings_snapshot());
             // S-001（2026-10-16）：从前这里无条件 `reload(); return Applied`——
             // 「槽位非空」被当成了「装上了」。热重载失败时引擎仍在用旧配置，
             // 界面却写「已保存并生效」（FINDINGS.md S-001）。现在按**真实结果**回报：
@@ -187,14 +180,7 @@ impl SupervisorSlot {
                 // M1R2：旧桌宠桥晚绑定收口——动态装配成功后**重装** pet
                 // host（启动时无配置 → 桥里是启动期的 `None`，到此被替换）。
                 // 右键菜单的 pet_say、宠物窗的 ASR key 立即可用，无需重启。
-                let handle_for_pet = Arc::clone(&handle);
-                crate::desk_pet::bridge::install_host(
-                    Some(
-                        std::sync::Arc::new(move |text: String| handle_for_pet.say(text))
-                            as crate::desk_pet::bridge::SayFn,
-                    ),
-                    crate::web_api::voice_asr::asr_key(&status_ctx.settings_snapshot()),
-                );
+                refresh_pet_host(&handle, &status_ctx.settings_snapshot());
                 self.set(handle);
                 ApplyStatus::Applied
             }
@@ -227,6 +213,38 @@ impl Default for SupervisorSlot {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 旧桌宠桥的统一刷新入口（M1R3 抽取；三条路径共用）：
+/// - PATCH 动态装配（[`SupervisorSlot::ensure_after_patch`] 空槽分支）；
+/// - PATCH 热重载（同函数非空分支）；
+/// - file-watcher 外部修改配置（`cli_entry` 的 host-refresh 钩子）。
+///
+/// pet_say 按当前 supervisor 句柄重建，ASR key 从**最新设置快照**解析
+///（用户手改 `.env` 后无需重启即可用）。
+pub(crate) fn refresh_pet_host(
+    sup: &Arc<SupervisorHandle>,
+    settings: &live2d_ai_runtime::AppSettings,
+) {
+    let sup_for_pet = Arc::clone(sup);
+    crate::desk_pet::bridge::install_host(
+        Some(
+            std::sync::Arc::new(move |text: String| sup_for_pet.say(text))
+                as crate::desk_pet::bridge::SayFn,
+        ),
+        crate::web_api::voice_asr::asr_key(settings),
+    );
+}
+
+/// M1R3：file-watcher 用的宿主刷新钩子（`cli_entry` 装配；内部走
+/// [`refresh_pet_host`]）——外部修改配置触发的 reload 成功后刷新桌宠桥。
+pub(crate) fn pet_host_refresh_hook(
+    status_ctx: &Arc<StatusContext>,
+) -> crate::web_api::file_watcher::HostRefreshHook {
+    let status_ctx = Arc::clone(status_ctx);
+    Box::new(move |sup: &Arc<SupervisorHandle>| {
+        refresh_pet_host(sup, &status_ctx.settings_snapshot());
+    })
 }
 
 // ---------------------------------------------------------------------------

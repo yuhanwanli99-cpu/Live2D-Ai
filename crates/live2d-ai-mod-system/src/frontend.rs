@@ -24,9 +24,15 @@
 //!    内部审计事件**不进入**前端通道；
 //! 2. 无订阅者时发布是 no-op（不积累 UI 队列）；订阅者 `close` 后同样不再排队；
 //! 3. 快照 [`FrontendSnapshot`] 是权威状态（`voice_active` / `epoch` /
-//!    `last_seq`），事件只是增量——溢出后以快照为准；
-//! 4. `turn` 身份当前恒 `None`（主链事件尚未携带 turn id）；契约预留字段，
-//!    将来由宿主在同一投影点填充，不需要前端第二套状态机。
+//!    `last_seq` / `session` / `turn`），事件只是增量——溢出后以快照为准；
+//!    **宿主侧单调权威**（M1R3）：旧 epoch / 同 epoch 旧 turn 的事件不得
+//!    改写快照身份、不得把 `voice_active` 重新置真；`session=None` 是全局
+//!    桶（不清除已知 session），`turn=None` 不清除已知 turn。消费者 resync
+//!    **无条件采纳**快照即可，无需自行防回退；
+//! 4. `turn` 身份由宿主在同一投影点填充（supervisor 的 `UserLine` 携带
+//!    turn id，投影闭包按事件维护 `(epoch, session, turn)` 身份态——
+//!    见 desktop `supervisor/mod_projection.rs`）；主链未携带 turn 的事件
+//!    以 `None` 投递，消费端按当前绑定解释。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -68,7 +74,8 @@ pub struct FrontendEvent {
     pub epoch: u64,
     /// 本事件所属会话（`None` = 全局桶；宿主归一化后才投递）。
     pub session: Option<String>,
-    /// 轮次身份（当前恒 `None`；主链事件尚未携带，契约预留）。
+    /// 轮次身份（主链未携带时为 `None`；宿主投影点会填充 UserLine 的
+    /// turn id）。
     pub turn: Option<u64>,
     /// 事实本体。
     pub kind: FrontendEventKind,
@@ -76,9 +83,10 @@ pub struct FrontendEvent {
 
 /// 权威最新快照（溢出 resync 的依据）。
 ///
-/// `session` / `turn` 是**最近一次发布**的身份（M1R）：事件被溢出挤掉时，
-/// 消费方仍能从快照恢复「现在处在哪一轮、哪个会话」，不至于把旧轮事件
-/// 混进新窗。
+/// `session` / `turn` 是**权威身份**（M1R3 宿主侧单调）：旧 epoch / 同
+/// epoch 旧 turn 的事件不会改写它们；`voice_active` 也只由当前代事件推进
+/// （迟到的旧 `VoiceStarted` 不能让快照回到 Playing）。溢出后消费方**无
+/// 条件采纳**本快照即可，无需自行防回退。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FrontendSnapshot {
     /// 最近一条事件的 seq（0 = 尚无事件）。
@@ -191,16 +199,38 @@ impl FrontendEventHub {
             kind,
         };
         inner.snapshot.last_seq = seq;
-        inner.snapshot.epoch = epoch;
-        inner.snapshot.session = ev.session.clone();
-        inner.snapshot.turn = ev.turn;
-        match &ev.kind {
-            FrontendEventKind::VoiceStarted => inner.snapshot.voice_active = true,
-            // VoiceEnded / NewEpoch 都是「不再发声」的收口事实。
-            FrontendEventKind::VoiceEnded | FrontendEventKind::NewEpoch => {
-                inner.snapshot.voice_active = false;
+        // M1R3：**宿主侧快照单调权威**。旧合同「宿主不保证单调、消费端自行
+        // 防回退」废弃——那要求每个新消费者都带一套猜测逻辑，且全新订阅者
+        // 没有旧绑定可比，reopen 无法保证正确。现在 hub 自己保证：
+        // - 旧 epoch、或同 epoch 旧 turn 的事件**不得**改写权威身份，也
+        //   **不得**把 voice_active 重新置真（迟到的旧 VoiceStarted 不能让
+        //   新轮回放）。旧事件对快照完全无效（连收口也不采用——权威状态
+        //   只由当前代事件推进）；
+        // - `session=None` = 全局桶：**不清除**已知的 session 绑定；
+        // - `turn=None`（主链未携带）：**不清除**已知的 turn 绑定。
+        // 事件本身照常投递给订阅者（消费端的旧轮隔离逻辑不变）。
+        let stale = epoch < inner.snapshot.epoch
+            || (epoch == inner.snapshot.epoch
+                && inner
+                    .snapshot
+                    .turn
+                    .is_some_and(|cur| turn.is_some_and(|t| t < cur)));
+        if !stale {
+            inner.snapshot.epoch = epoch;
+            if ev.session.is_some() {
+                inner.snapshot.session = ev.session.clone();
             }
-            FrontendEventKind::UserLine { .. } | FrontendEventKind::Sentence { .. } => {}
+            if ev.turn.is_some() {
+                inner.snapshot.turn = ev.turn;
+            }
+            match &ev.kind {
+                FrontendEventKind::VoiceStarted => inner.snapshot.voice_active = true,
+                // VoiceEnded / NewEpoch 都是「不再发声」的收口事实。
+                FrontendEventKind::VoiceEnded | FrontendEventKind::NewEpoch => {
+                    inner.snapshot.voice_active = false;
+                }
+                FrontendEventKind::UserLine { .. } | FrontendEventKind::Sentence { .. } => {}
+            }
         }
         // 惰性回收已关闭的订阅者，避免「没人消费的窗」一直占队列。
         inner

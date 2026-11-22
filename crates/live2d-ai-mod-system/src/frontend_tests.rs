@@ -278,3 +278,134 @@ fn concurrent_publishes_keep_seq_total_and_snapshot_monotonic() {
     }
     assert_eq!(hub.snapshot().last_seq, total);
 }
+
+// ------------------------------------------------ M1R3：宿主侧快照单调权威
+
+/// 旧 epoch 的事件对快照**完全无效**——不改身份、不置 Playing：
+/// 迟到的旧 VoiceStarted 不能让新代重新进入播放态。
+#[test]
+fn stale_epoch_event_never_reopens_playing_or_rewrites_identity() {
+    let hub = Arc::new(FrontendEventHub::new());
+    // 当前代：epoch 5、s5、turn 9，正在播放。
+    hub.publish(
+        FrontendEventKind::VoiceStarted,
+        5,
+        Some("s5".to_string()),
+        Some(9),
+    );
+    assert!(hub.snapshot().voice_active);
+
+    // 迟到的旧代 VoiceStarted（epoch 3）：不得改写身份（此刻本来就 true，
+    // 重点是收口之后旧事件再也翻不回去）。
+    hub.publish(
+        FrontendEventKind::VoiceStarted,
+        3,
+        Some("s3".to_string()),
+        Some(7),
+    );
+    let snap = hub.snapshot();
+    assert_eq!(snap.epoch, 5, "旧 epoch 不得改写身份");
+    assert_eq!(snap.session.as_deref(), Some("s5"));
+    assert_eq!(snap.turn, Some(9));
+
+    // 当前代收口。
+    hub.publish(
+        FrontendEventKind::VoiceEnded,
+        5,
+        Some("s5".to_string()),
+        Some(9),
+    );
+    assert!(!hub.snapshot().voice_active);
+
+    // 收口后迟到的旧 VoiceStarted 不得让快照回到 Playing。
+    hub.publish(
+        FrontendEventKind::VoiceStarted,
+        3,
+        Some("s3".to_string()),
+        Some(7),
+    );
+    let snap = hub.snapshot();
+    assert!(!snap.voice_active, "旧 VoiceStarted 不得重新置 Playing");
+    assert_eq!(snap.epoch, 5);
+    assert_eq!(snap.session.as_deref(), Some("s5"));
+    assert_eq!(snap.turn, Some(9));
+}
+
+/// 同 epoch 的**旧 turn** 事件同样无效（含收口事件——权威只由当前轮推进）。
+#[test]
+fn stale_turn_event_is_ignored_by_snapshot() {
+    let hub = Arc::new(FrontendEventHub::new());
+    hub.publish(
+        FrontendEventKind::VoiceStarted,
+        2,
+        Some("s2".to_string()),
+        Some(8),
+    );
+    // 旧 turn（7）的 VoiceEnded：不得收口当前轮、不得回退身份。
+    hub.publish(
+        FrontendEventKind::VoiceEnded,
+        2,
+        Some("s1".to_string()),
+        Some(7),
+    );
+    let snap = hub.snapshot();
+    assert!(snap.voice_active, "旧轮收口不得作用于当前轮");
+    assert_eq!(snap.turn, Some(8));
+    assert_eq!(snap.session.as_deref(), Some("s2"));
+    // 旧 turn 的 VoiceStarted 同理（不改变什么，但也不得回退）。
+    hub.publish(
+        FrontendEventKind::VoiceStarted,
+        2,
+        Some("s1".to_string()),
+        Some(6),
+    );
+    assert!(hub.snapshot().voice_active);
+    assert_eq!(hub.snapshot().turn, Some(8));
+    assert_eq!(hub.snapshot().session.as_deref(), Some("s2"));
+}
+
+/// `session=None`（全局桶）与 `turn=None`（主链未携带）都**不得清除**快照
+/// 已知的身份绑定。
+#[test]
+fn anonymous_event_keeps_known_identity() {
+    let hub = Arc::new(FrontendEventHub::new());
+    hub.publish(
+        FrontendEventKind::UserLine {
+            text: "绑定".to_string(),
+        },
+        1,
+        Some("s1".to_string()),
+        Some(3),
+    );
+    let snap = hub.snapshot();
+    assert_eq!(snap.session.as_deref(), Some("s1"));
+    assert_eq!(snap.turn, Some(3));
+
+    // 全局桶事件（session=None）：生效但不清 session。
+    hub.publish(FrontendEventKind::VoiceStarted, 1, None, Some(3));
+    let snap = hub.snapshot();
+    assert!(snap.voice_active);
+    assert_eq!(
+        snap.session.as_deref(),
+        Some("s1"),
+        "全局桶不得清除 session"
+    );
+
+    // 无 turn 事件：生效但不清 turn。
+    hub.publish(
+        FrontendEventKind::VoiceEnded,
+        1,
+        Some("s1".to_string()),
+        None,
+    );
+    let snap = hub.snapshot();
+    assert!(!snap.voice_active);
+    assert_eq!(snap.turn, Some(3), "turn 缺失不得清除已知 turn");
+
+    // 完全匿名（None/None）同上。
+    hub.publish(FrontendEventKind::VoiceStarted, 1, None, None);
+    let snap = hub.snapshot();
+    assert!(snap.voice_active);
+    assert_eq!(snap.session.as_deref(), Some("s1"));
+    assert_eq!(snap.turn, Some(3));
+}
