@@ -140,6 +140,16 @@ pub fn dispatch_with_security(
             let apply_status = std::cell::Cell::new(ApplyStatus::NoSupervisor);
             let hook: Box<dyn Fn() -> ApplyStatus> = Box::new(|| {
                 let status = ctx.ensure_supervisor_after_patch();
+                // M1R4R：**没有引擎可分歧**的状态（无 supervisor / 需重启）才
+                // 直接从磁盘刷新设置快照；Applied 由 ensure_after_patch 安装
+                // 同源 settings；ReloadFailed/Queued 不换快照（engine 仍旧代）。
+                if matches!(
+                    status,
+                    ApplyStatus::NoSupervisor | ApplyStatus::RestartRequired
+                ) && ctx.status_ctx.refresh_from_disk(&config_path).is_ok()
+                {
+                    tracing::debug!(path = %config_path, "无引擎路径：设置快照已同步磁盘");
+                }
                 apply_status.set(status);
                 status
             });
@@ -153,6 +163,13 @@ pub fn dispatch_with_security(
                 &live2d_ai_runtime::secrets::lookup,
                 &active_model_id,
             );
+            // 无引擎路径（含 no-op PATCH / 配置不完整）把快照同步到磁盘：
+            // 没有引擎可分歧，且 dev_mode 等运行时开关必须与磁盘一致。
+            if ctx.try_get_supervisor().is_none()
+                && ctx.status_ctx.refresh_from_disk(&config_path).is_ok()
+            {
+                tracing::debug!(path = %config_path, "无 supervisor：PATCH 后设置快照同步磁盘");
+            }
             // 仅在 PATCH 真正写盘成功（HTTP 200）后才触发 supervisor 重载。
             // 校验失败（400）或磁盘错误（500）→ 不通知 supervisor（保留旧
             // engine，避免「用户改一半」也被吞掉）。仅 200 时刷新
@@ -162,12 +179,9 @@ pub fn dispatch_with_security(
                 // 日志端点门控取 StatusContext.dev_mode()）。与文件监听器
                 // 那条外部修改路径**共用同一个** `refresh_from_disk`，避免
                 // 「两条更新路径各写一份」而语义漂移。
-                // S-007：返回 Result 后这里只看成败。失败时 refresh_from_disk
-                // 内部已 warn 并保留旧快照；PATCH 路径**不**发 error 帧
-                // （该帧只属于「手改坏 toml 且无 supervisor」这一条）。
-                if ctx.status_ctx.refresh_from_disk(&config_path).is_ok() {
-                    tracing::debug!(path = %config_path, "PATCH 后已刷新设置快照");
-                }
+                // M1R4R：**不**在结果之后无条件 refresh_from_disk——reload
+                // 失败/延后时那会把 Status 换到新代（engine=A/HOST=A/Status=B）。
+                // 成功路径由 `ensure_after_patch` 安装「引擎同一份」settings。
                 // 2026-10-09 §2：语音模式决定本地引擎去留（local = 幂等启用
                 // local-tts-melo；cloud = 停掉它）。后台线程，不拖住这次响应。
                 ctx.reconcile_local_tts_mod();

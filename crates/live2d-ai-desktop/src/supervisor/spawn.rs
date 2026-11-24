@@ -19,7 +19,7 @@ use crate::app_event::AppEvent;
 use crate::session_scope::SessionScopeStore;
 
 use super::{
-    Emit, PerformanceStatsSlot, ReloadAck, SupervisorConfig, SupervisorHandle,
+    Emit, PerformanceStatsSlot, ReloadCoordinator, SupervisorConfig, SupervisorHandle,
     project_conversation_to_mod, run::run_forever,
 };
 
@@ -98,10 +98,13 @@ fn spawn_supervisor_impl(
     // handle 读（`GET /api/v1/app/status`）。
     let performance_stats: PerformanceStatsSlot = Arc::new(std::sync::Mutex::new(None));
     let performance_stats_for_thread = Arc::clone(&performance_stats);
-    // S-001（2026-10-16）：热重载结果的回话槽（handle 装、supervisor 线程回）。
-    let reload_ack: Arc<std::sync::Mutex<Option<ReloadAck>>> =
+    // S-001（2026-10-16）立、M1R4R 换代次协调器：handle 登记等待者、
+    // supervisor 线程 claim + complete（并发等待不互相覆盖）。
+    let reload_coord = ReloadCoordinator::new();
+    let reload_coord_for_thread = Arc::clone(&reload_coord);
+    let last_settings: Arc<std::sync::Mutex<Option<live2d_ai_runtime::AppSettings>>> =
         Arc::new(std::sync::Mutex::new(None));
-    let reload_ack_for_thread = Arc::clone(&reload_ack);
+    let last_settings_for_thread = Arc::clone(&last_settings);
     // 3.0 队首第一片（2026-10-17）：一轮在飞标志，supervisor 线程在
     // `run_one_turn` 前后置位 / 清零。2026-10-19 起消费者（外部文本端点的
     // 忙时合并窗口）已随 `external-input` Mod 移出主仓——标志暂时无人读，
@@ -160,7 +163,8 @@ fn spawn_supervisor_impl(
                 mod_events_for_thread,
                 session_scopes_for_thread,
                 performance_stats_for_thread,
-                reload_ack_for_thread,
+                reload_coord_for_thread,
+                last_settings_for_thread,
                 turn_in_flight_for_thread,
                 hot_slot_for_thread,
                 hot_recall_for_thread,
@@ -177,7 +181,8 @@ fn spawn_supervisor_impl(
         current_epoch,
         session_scopes,
         performance_stats,
-        reload_ack,
+        reload_coord,
+        last_settings,
         turn_in_flight,
         hot_slot,
         hot_recall,

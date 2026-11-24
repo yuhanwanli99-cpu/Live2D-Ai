@@ -25,14 +25,28 @@
 //! 2. 无订阅者时发布是 no-op（不积累 UI 队列）；订阅者 `close` 后同样不再排队；
 //! 3. 快照 [`FrontendSnapshot`] 是权威状态（`voice_active` / `epoch` /
 //!    `last_seq` / `session` / `turn`），事件只是增量——溢出后以快照为准；
-//!    **宿主侧单调权威**（M1R3）：旧 epoch / 同 epoch 旧 turn 的事件不得
-//!    改写快照身份、不得把 `voice_active` 重新置真；`session=None` 是全局
-//!    桶（不清除已知 session），`turn=None` 不清除已知 turn。消费者 resync
-//!    **无条件采纳**快照即可，无需自行防回退；
+//!    **宿主侧单调权威**（M1R3 立、M1R4 补齐）。事件对快照分四类处置：
+//!    - **stale**（epoch 更旧 / 同 epoch 旧 turn）：完全无效；
+//!    - **foreign**（同 epoch、**显式会话与已绑定会话不同**——含同 turn
+//!      串台、含缺 turn 的异会话事件）：完全无效，连 `VoiceEnded` /
+//!      `NewEpoch` 的收口也不得作用于当前会话（会话隔离优先）；
+//!    - **turn advance**（事件携带**新 turn**：大于快照绑定，或快照尚未
+//!      绑定）：权威轮次起点（只有 `UserLine` 携带 turn）——**整体重绑**：
+//!      `session = 事件会话`（`None` = 全局桶，**清除**命名会话绑定）、
+//!      `turn = 新 turn`；
+//!    - **unproven**（同 epoch、事件缺 turn、快照已绑定 turn）：无法证明
+//!      属于当前轮——不得改写身份、不得开嗓；收口事实（`VoiceEnded` /
+//!      `NewEpoch`）仍采纳（全局桶的收口不能把 UI 永久卡在 Playing）。
+//!
+//!    其余事件（同轮 / 无轮且无绑定）：生效但**不清除**已知绑定；事件侧
+//!    `session=None` 是**全局桶**、`turn=None` 是主链未携带。快照侧
+//!    `None` 一律 = **尚无绑定**（见 [`FrontendSnapshot`] 的统一口径；
+//!    唯一能让快照回到「无会话绑定」的是**权威新 turn 的全局桶事件**）。
+//!    消费者 resync **无条件采纳**快照即可，无需自行防回退；
 //! 4. `turn` 身份由宿主在同一投影点填充（supervisor 的 `UserLine` 携带
 //!    turn id，投影闭包按事件维护 `(epoch, session, turn)` 身份态——
 //!    见 desktop `supervisor/mod_projection.rs`）；主链未携带 turn 的事件
-//!    以 `None` 投递，消费端按当前绑定解释。
+//!    以 `None` 投递，宿主侧按第 3 条处置，消费端按当前绑定解释。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -72,10 +86,12 @@ pub struct FrontendEvent {
     pub seq: u64,
     /// 所属业务代次。
     pub epoch: u64,
-    /// 本事件所属会话（`None` = 全局桶；宿主归一化后才投递）。
+    /// 本事件所属会话（`None` = **全局桶**：宿主归一化后未归属任何会话的
+    /// 全局事实）。普通事件生效但**不改写**快照的已知会话绑定；唯一的
+    /// 例外是**携带新 turn 的权威 `UserLine`**——它把绑定整体重绑到全局桶
+    ///（清除命名会话），见模块头注第 3 条。
     pub session: Option<String>,
-    /// 轮次身份（主链未携带时为 `None`；宿主投影点会填充 UserLine 的
-    /// turn id）。
+    /// 轮次身份（`None` = 主链未携带；不改写快照的已知 turn 绑定）。
     pub turn: Option<u64>,
     /// 事实本体。
     pub kind: FrontendEventKind,
@@ -83,19 +99,36 @@ pub struct FrontendEvent {
 
 /// 权威最新快照（溢出 resync 的依据）。
 ///
-/// `session` / `turn` 是**权威身份**（M1R3 宿主侧单调）：旧 epoch / 同
-/// epoch 旧 turn 的事件不会改写它们；`voice_active` 也只由当前代事件推进
-/// （迟到的旧 `VoiceStarted` 不能让快照回到 Playing）。溢出后消费方**无
-/// 条件采纳**本快照即可，无需自行防回退。
+/// **身份字段的统一口径（M1R4R）**：`session` 的三态由 `(session, turn)`
+/// 共同表达，事件侧与快照侧同一套：
+/// - `(None, None)` = **Unbound**（尚无绑定）；
+/// - `(None, Some(_))` = **Global**（全局桶轮次：turn 只由 UserLine 建立，
+///   它同时决定会话；`session=None` + 已知 turn 只可能是全局轮）；
+/// - `(Some(s), _)` = **Named(s)**。
+///
+/// 事件侧 `session=None` 不是「清除」指令：普通事件生效但不改写已知会话；
+/// 只有**权威新 turn 的 UserLine**（`session=None`）把绑定整体重绑为 Global。
+/// `turn=None` 表示主链未携带轮次，不改写已知 turn。补充：非 UserLine 事件
+/// 在 **Unbound** 状态下允许补绑会话（兼容历史匿名开场），但 turn 只能由
+/// UserLine 绑定/推进——这是有意的窄口径，不是「任何事件都能绑定身份」。
+///
+/// 身份是**权威**的（M1R3 起宿主侧单调）：旧 epoch / 同 epoch 旧 turn /
+/// 显式异会话（含同 turn 串台与缺 turn 的异会话事件）都不会改写它们；
+/// 缺 turn 且无法证明属于当前轮的事件同样不改写（M1R4）。`voice_active`
+/// 也只由当前权威事件推进（迟到的旧 `VoiceStarted` 不能让快照回到
+/// Playing）。唯一能把 `session` 置回 `None` 的是**权威新 turn 的全局桶
+/// `UserLine`**（A→全局新 turn）。溢出后消费方**无条件采纳**本快照即可，
+/// 无需自行防回退。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FrontendSnapshot {
     /// 最近一条事件的 seq（0 = 尚无事件）。
     pub last_seq: u64,
     /// 当前 epoch。
     pub epoch: u64,
-    /// 最近一次发布所属会话（`None` = 全局桶 / 尚无发布）。
+    /// 当前权威会话绑定（`None` 需结合 `turn` 解读：`(None,None)`=Unbound、
+    /// `(None,Some)`=Global；普通匿名事件不改写已知会话）。
     pub session: Option<String>,
-    /// 最近一次发布所属轮次（`None` = 主链未携带）。
+    /// 当前权威轮次绑定（`None` = **尚无绑定**；缺 turn 的事件不改写它）。
     pub turn: Option<u64>,
     /// 当前是否处于发声态（`VoiceStarted` 置真；`VoiceEnded` / `NewEpoch`
     /// 置假）。**权威**：即便 `VoiceEnded` 事件被溢出挤掉，这里也是收口后的值。
@@ -141,12 +174,26 @@ impl Subscriber {
     }
 }
 
+/// 会话绑定的内部判别（M1R4R）：公开字段 `session: Option<String>` 把
+/// **尚无绑定**与**全局桶**都表示成 `None`，无法区分「全局轮里的命名事件
+/// 是串台」与「尚未绑定、可以接受命名事件」。这里保存三态，公开快照仍是
+/// `Option<String>`（`Named` → `Some`，其余 → `None`），不改公共布局。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum SessionBinding {
+    #[default]
+    Unbound,
+    Global,
+    Named(String),
+}
+
 struct HubInner {
     /// seq 分配器（M1R：**锁内**自增——与快照更新同一临界区，保证「先拿到
     /// 小 seq 的一方先更新快照」的全序；锁外 fetch_add 会让两个线程的
     /// seq 与快照推进顺序交错，快照 last_seq 可能回退）。
     next_seq: u64,
     snapshot: FrontendSnapshot,
+    /// 三态会话绑定（见 [`SessionBinding`]；`snapshot.session` 是它的投影）。
+    binding: SessionBinding,
     subscribers: Vec<Arc<Subscriber>>,
 }
 
@@ -171,6 +218,7 @@ impl FrontendEventHub {
             inner: Mutex::new(HubInner {
                 next_seq: 0,
                 snapshot: FrontendSnapshot::default(),
+                binding: SessionBinding::Unbound,
                 subscribers: Vec::new(),
             }),
         }
@@ -199,32 +247,70 @@ impl FrontendEventHub {
             kind,
         };
         inner.snapshot.last_seq = seq;
-        // M1R3：**宿主侧快照单调权威**。旧合同「宿主不保证单调、消费端自行
-        // 防回退」废弃——那要求每个新消费者都带一套猜测逻辑，且全新订阅者
-        // 没有旧绑定可比，reopen 无法保证正确。现在 hub 自己保证：
-        // - 旧 epoch、或同 epoch 旧 turn 的事件**不得**改写权威身份，也
-        //   **不得**把 voice_active 重新置真（迟到的旧 VoiceStarted 不能让
-        //   新轮回放）。旧事件对快照完全无效（连收口也不采用——权威状态
-        //   只由当前代事件推进）；
-        // - `session=None` = 全局桶：**不清除**已知的 session 绑定；
-        // - `turn=None`（主链未携带）：**不清除**已知的 turn 绑定。
-        // 事件本身照常投递给订阅者（消费端的旧轮隔离逻辑不变）。
+        // **宿主侧快照单调权威**（M1R3 立、M1R4/M1R4R 补齐）。判定顺序：
+        // 1. stale：epoch 更旧，或同 epoch 且 turn 更旧 → 完全无效；
+        // 2. 非 UserLine 携带**未来 turn**：turn 只有权威 UserLine 能推进，
+        //    其余事件带更高 turn 一律隔离（不得重绑 / 开嗓 / 收口）；
+        // 3. foreign：显式命名会话与当前绑定不符（同 turn 串台、缺 turn 的
+        //    异会话事件、**全局桶里的命名事件**）→ 完全无效（含收口）；
+        // 4. turn advance：**只有 UserLine** 携带新 turn（> 绑定，或绑定仍
+        //    为 None）→ 整体重绑（session=None → 全局桶并清除命名会话）；
+        // 5. unproven：同 epoch、缺 turn、已绑定 turn → 身份不动、开嗓拒绝，
+        //    收口事实仍采纳（全局桶事件不能把 UI 卡在 Playing）。
+        // 其余事件生效但不改写 / 不清除已知绑定。
+        let is_user_line = matches!(&ev.kind, FrontendEventKind::UserLine { .. });
         let stale = epoch < inner.snapshot.epoch
             || (epoch == inner.snapshot.epoch
                 && inner
                     .snapshot
                     .turn
                     .is_some_and(|cur| turn.is_some_and(|t| t < cur)));
-        if !stale {
+        let turn_advance =
+            is_user_line && turn.is_some_and(|t| inner.snapshot.turn.is_none_or(|cur| t > cur));
+        // 非 UserLine 事件只能作用于**当前权威身份**：携带不同 turn（无论更高
+        // 还是更高 epoch 下的更低 turn）一律隔离——不得借高 epoch 整体重绑 /
+        // 回退 turn / 开嗓。
+        let turn_mismatch = !is_user_line && turn.is_some() && inner.snapshot.turn != turn;
+        let foreign = !stale
+            && !turn_advance
+            && !turn_mismatch
+            && match (&ev.session, &inner.binding) {
+                (Some(s), SessionBinding::Named(cur)) => s != cur,
+                // 全局桶轮次里的命名事件：不属于全局桶，按串台隔离。
+                (Some(_), SessionBinding::Global) => true,
+                _ => false,
+            };
+        let unproven = !stale
+            && !foreign
+            && !turn_mismatch
+            && !turn_advance
+            && inner.snapshot.turn.is_some()
+            && turn.is_none();
+        if !stale && !foreign && !turn_mismatch {
+            // epoch 单调前进（NewEpoch 等换代事实仍生效）。
             inner.snapshot.epoch = epoch;
-            if ev.session.is_some() {
+            if turn_advance {
+                // 权威新轮（只有 UserLine）：整体重绑，session=None → 全局桶。
+                inner.binding = match &ev.session {
+                    Some(s) => SessionBinding::Named(s.clone()),
+                    None => SessionBinding::Global,
+                };
                 inner.snapshot.session = ev.session.clone();
-            }
-            if ev.turn.is_some() {
-                inner.snapshot.turn = ev.turn;
+                inner.snapshot.turn = turn;
+            } else if !unproven {
+                // 非 UserLine 只能**补绑**空会话，不能覆盖已知绑定；turn 只能
+                // 由 UserLine 绑定/推进（这里不再写 snapshot.turn）。
+                if let (Some(s), SessionBinding::Unbound) = (&ev.session, &inner.binding) {
+                    inner.binding = SessionBinding::Named(s.clone());
+                    inner.snapshot.session = ev.session.clone();
+                }
             }
             match &ev.kind {
-                FrontendEventKind::VoiceStarted => inner.snapshot.voice_active = true,
+                FrontendEventKind::VoiceStarted if !unproven => {
+                    inner.snapshot.voice_active = true;
+                }
+                // 缺 turn（unproven）或非权威高 turn：开嗓拒绝。
+                FrontendEventKind::VoiceStarted => {}
                 // VoiceEnded / NewEpoch 都是「不再发声」的收口事实。
                 FrontendEventKind::VoiceEnded | FrontendEventKind::NewEpoch => {
                     inner.snapshot.voice_active = false;
@@ -384,3 +470,6 @@ impl FrontendEvents {
 #[cfg(test)]
 #[path = "frontend_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "frontend_tests_m1r4.rs"]
+mod tests_m1r4;

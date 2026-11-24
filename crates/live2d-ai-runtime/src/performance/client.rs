@@ -194,11 +194,34 @@ impl OpenAiPerformanceClient {
         mode: StructuredMode,
         allow: &[String],
     ) -> Result<Self, String> {
+        Self::new_with_lookup(
+            base_url,
+            model,
+            api_key_env,
+            timeout_ms,
+            mode,
+            allow,
+            &crate::secrets::lookup,
+        )
+    }
+
+    /// 注入式构造（M1R4R）：热重载用**候选** .env 快照解析 performance 的
+    /// `api_key_env`，不得读全局旧快照（否则单次 reload 可能出现
+    /// 「主 client=new、performance=old」）。
+    pub fn new_with_lookup(
+        base_url: &str,
+        model: &str,
+        api_key_env: &str,
+        timeout_ms: u64,
+        mode: StructuredMode,
+        allow: &[String],
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self, String> {
         let env_name = api_key_env.trim();
         let api_key = if env_name.is_empty() {
             None
         } else {
-            crate::secrets::lookup(env_name).map(ApiSecret::new)
+            lookup(env_name).map(ApiSecret::new)
         };
         Self::with_api_key(base_url, model, api_key, timeout_ms, mode, allow)
     }

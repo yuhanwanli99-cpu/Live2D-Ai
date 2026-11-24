@@ -143,6 +143,9 @@ mod tests_mod;
 mod tests_p0c;
 #[cfg(test)]
 mod tests_reload;
+#[cfg(test)]
+#[path = "tests_reload_m1r4r.rs"]
+mod tests_reload_m1r4r;
 /// 安全边界单元测试（D-P0B，2026-08-29）。
 #[cfg(test)]
 mod tests_security;
@@ -174,6 +177,7 @@ pub mod wasm_assets;
 pub mod ws;
 
 /// 配置文件热重载文件监听器（2026-08-31）。
+pub mod config_watch;
 pub mod file_watcher;
 
 /// 通用前端宿主能力的宿主侧装配（desk-pet 拆分 M1，2026-11-21）。
@@ -423,6 +427,10 @@ pub struct ServerContext {
     /// HostChannels 的 `playback` 能力从它现取——「无配置启动 → PATCH 装配
     /// supervisor」后 Mod 拿到的是**新** supervisor 的读数，不是启动期的空实现。
     pub playback_source: crate::web_api::mod_capabilities::PlaybackSource,
+    /// M1R4R-5：共享停止状态（停止流程在回收 supervisor **之前**置位；
+    /// queued follow-up 在等待/安装/刷 HOST 前检查——生产还有其它强引用，
+    /// Weak 不足以证明 stop）。
+    pub shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 0.4.6：外部注入 FIFO 队列（**仅打包树**——缺省树的三条前置路由是 404
     /// 存根、没有 push 调用方，故字段也只在 `packed-mods` 特性下存在）。
     #[cfg(feature = "packed-mods")]
@@ -458,6 +466,8 @@ impl ServerContext {
             frontend_events_hub: std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::new()),
             // M1R：空持有者；装配路径（启动 / PATCH 动态）成功后 set 读数源。
             playback_source: crate::web_api::mod_capabilities::PlaybackSource::new(),
+            // M1R4R-5：显式停止状态（停止流程在回收 supervisor **之前**置位）。
+            shutdown: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(feature = "packed-mods")]
             external_queue: Arc::new(crate::web_api::external_queue::ExternalQueue::new()),
         }
@@ -465,6 +475,17 @@ impl ServerContext {
 
     /// 注入 supervisor 句柄（链式 builder；`web` 模式启动时若配置可解析
     /// 则调用）。直接写槽位（写锁短暂持锁）。
+    /// 停止流程：置位共享停止状态（**必须在回收 supervisor 之前**调用）。
+    pub fn begin_shutdown(&self) {
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 共享停止状态（queued follow-up 在等待/安装/刷 HOST 前检查）。
+    pub(crate) fn shutdown_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.shutdown)
+    }
+
     pub fn with_supervisor(self, supervisor: Arc<SupervisorHandle>) -> Self {
         self.supervisor_slot.set(supervisor);
         self
@@ -555,6 +576,7 @@ impl ServerContext {
             // M1R：动态装配成功后 Playback 读数装进晚绑定持有者
             //（HostChannels 的 playback 能力从它现取）。
             self.playback_source.clone(),
+            self.shutdown_flag(),
         )
     }
 

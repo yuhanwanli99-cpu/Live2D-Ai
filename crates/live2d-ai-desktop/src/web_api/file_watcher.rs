@@ -17,6 +17,24 @@
 //! - 监听配置文件与密钥文件的**父目录**（notify 只能监听目录），过滤出目标文件事件。
 //! - 防抖：事件触发后等待 `debounce_ms`，期间的事件合并为一次 reload。
 //! - 通过 `SupervisorHandle::reload()` 触发热重载（线程安全：原子标志 + channel）。
+//!
+//! # 一代配置的收口顺序（M1R4R）
+//!
+//! 一次外部修改要让 **supervisor / StatusContext / pet HOST** 看到同一代配置：
+//!
+//! 1. reload 自身在解析配置**之前**刷新 `.env` 密钥快照（见
+//!    `supervisor::reload::rebuild_engine_from_config`）——引擎不会用旧 key；
+//! 2. reload **确认成功**后才刷 `StatusContext` 设置快照（`post_reload`），
+//!    它的返回值是**真实结果**；
+//! 3. 快照刷新成功才刷 `host_refresh`（桌宠桥缓存的 ASR key）。reload 失败 /
+//!    超时 / 快照失败一律不刷——宁可保持旧的一代，也不制造「引擎旧、桥新」。
+//!
+//! # 延迟完成与 trailing dirty
+//!
+//! `reload_reported` 最长等 5s：supervisor 在飞一轮时结果会推迟。超时后本
+//! 线程记下**请求代次**继续轮询 `reload_completed_generation()`——迟到成功
+//! 最终仍会收口（不需要用户再手改一次文件）。等待期间与防抖期间的新事件
+//! **不丢弃**：它们留在 channel 里，收口后触发下一轮（读取最新磁盘内容）。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,25 +43,32 @@ use std::time::Duration;
 
 use crate::supervisor::SupervisorHandle;
 
+/// `reload_reported` 的等待上限。reload 只做读盘 + 本地构造（无网络往返），
+/// 5s 足够宽；supervisor 长时间忙（在飞对话轮）时超时 → 转为按代次轮询。
+const RELOAD_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 事件循环轮询间隔（同时决定「迟到完成」的收口延迟上界）。
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 /// 文件监听器句柄（drop 时停止监听线程）。
 pub struct FileWatcher {
     /// 停止标志：true = 线程退出。
     stop_flag: Arc<AtomicBool>,
-    /// 监听线程 join handle（drop 时 join）。
+    /// 监听线程 join handle。
     handle: Option<std::thread::JoinHandle<()>>,
+    /// 线程退出信号：Drop 用它做**有上界**等待（不被在飞 reload / 钩子拖住）。
+    done_rx: std::sync::mpsc::Receiver<()>,
 }
 
-/// 外部修改被接受后要做的**副作用**（在 reload 之后、防抖之前调用）。
+/// 外部修改被接受后要做的**副作用**（快照刷新）。
 ///
-/// 存在的理由：`supervisor.reload()` 只重建 LLM/TTS client，**不**刷新
-/// `StatusContext` 里的设置快照——那会让「界面上显示的值」与「磁盘上的值」
-/// 静默分叉（详见 `StatusContext::refresh_from_disk` 的说明）。
-///
-/// 实参 = **本次事件发生时**槽位里是否真的有 supervisor（由
-/// [`on_config_changed`] 现取后传入，不是启动时的静态值）。钩子据此分流：
-/// 有 supervisor 的 reload 失败由 `apply_reload` 统一 emit error 帧；
-/// **没有** supervisor 时那条出口不存在，钩子自己补发（S-007）。
-pub type PostReloadHook = Box<dyn Fn(bool) + Send>;
+/// 实参 = **本次事件时**的 supervisor 句柄（首跑窗口 = `None`）。有句柄时
+/// 钩子必须用 `last_reloaded_settings()` 的**同一份解析结果**安装设置快照
+/// （不再二次读盘——否则 reload 之后用户又保存一次会出现 engine=A、
+/// StatusContext=B 的分代）；`None` 时才走盘（首跑窗口）。
+/// 返回值是**真实结果**：`Err` = 快照没换成新的一代，调用方据此**不**刷新
+/// 宿主旁路缓存。
+pub type PostReloadHook = Box<dyn Fn(Option<&Arc<SupervisorHandle>>) -> Result<(), String> + Send>;
 
 /// **惰性** supervisor 来源：每次外部修改发生时**现取**当前句柄。
 ///
@@ -123,8 +148,8 @@ impl FileWatcher {
     /// 所以内部按「目录集合 + (目录, 文件名)」监听，见 [`watch_plan`]。
     ///
     /// `debounce_ms`：防抖窗口（毫秒），避免编辑器一次保存触发多次 reload。
-    /// `post_reload`：reload 之后的额外副作用（刷新设置快照 / 密钥快照）；
-    /// `host_refresh`：reload 成功路径上刷新宿主旁路缓存（桌宠桥 ASR key）。
+    /// `post_reload`：reload 成功后的快照刷新（返回真实结果）；
+    /// `host_refresh`：快照刷新成功后刷新宿主旁路缓存（桌宠桥 ASR key）。
     /// 两者 `None` = 只 reload。
     pub fn watch_config(
         config_path: impl AsRef<Path>,
@@ -146,6 +171,7 @@ impl FileWatcher {
         let plan = watch_plan(&config_path, &env_file)?;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_clone = stop_flag.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
 
         let handle = std::thread::Builder::new()
             .name("config-file-watcher".into())
@@ -158,12 +184,14 @@ impl FileWatcher {
                     post_reload,
                     host_refresh,
                 );
+                let _ = done_tx.send(());
             })
             .map_err(|e| format!("启动文件监听线程失败: {e}"))?;
 
         Ok(Self {
             stop_flag,
             handle: Some(handle),
+            done_rx,
         })
     }
 
@@ -210,6 +238,12 @@ impl FileWatcher {
         };
         // notify 只能监听目录：计划里的每个目录各监听一次（同目录已去重）。
         for dir in &dirs {
+            // 目录可能尚未创建（首跑 / 测试锚定到临时路径）：跳过该目录而不是
+            // 让整条监听线程退出——另一个目录（配置或 .env）仍应被监听。
+            if !dir.exists() {
+                tracing::warn!(dir = %dir.display(), "监听目录不存在，跳过");
+                continue;
+            }
             if let Err(e) =
                 notify::Watcher::watch(&mut watcher, dir, notify::RecursiveMode::NonRecursive)
             {
@@ -219,28 +253,55 @@ impl FileWatcher {
         }
 
         let debounce = Duration::from_millis(debounce_ms);
-        let mut pending = false;
+        let mut dirty = false;
+        // 已登记、尚未收口的请求（超时后按代次轮询，迟到成功也收口）。
+        let mut in_flight: Option<(u64, Arc<SupervisorHandle>)> = None;
         loop {
             if stop_flag.load(Ordering::Relaxed) {
                 break;
             }
-            // 等待事件或超时（100ms 轮询停止标志）。
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(()) => {
-                    pending = true;
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    // 超时：检查是否需要触发 reload。
-                    if pending {
-                        pending = false;
-                        on_config_changed(&supervisor, post_reload.as_ref(), host_refresh.as_ref());
-                        // 防抖：等待期间忽略新事件。
-                        std::thread::sleep(debounce);
-                        // 清空可能累积的事件。
-                        while rx.try_recv().is_ok() {}
+            // 1) 迟到完成：代次已落定 → 按**本代**结果刷新快照 / 宿主缓存。
+            if let Some((gen_id, sup)) = in_flight.take() {
+                if sup.reload_completed_generation() >= gen_id {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
                     }
+                    let outcome = sup.reload_outcome_for(gen_id).unwrap_or_else(|| {
+                        Err("reload 已完成但结果已出保留窗（不可追溯）".to_string())
+                    });
+                    settle_change(
+                        &sup,
+                        &outcome,
+                        post_reload.as_ref(),
+                        host_refresh.as_ref(),
+                        &stop_flag,
+                    );
+                } else {
+                    in_flight = Some((gen_id, sup));
                 }
+            }
+            // 2) 收事件（**不** try_recv 盲丢：等待/防抖期间的事件留在队列里，
+            //    收口后作为 trailing dirty 触发下一轮，最终读取最新一代）。
+            match rx.recv_timeout(POLL_INTERVAL) {
+                Ok(()) => dirty = true,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            // 3) 无在飞请求时才触发新的一轮（防抖期间的保存由本轮读取覆盖）。
+            if dirty && in_flight.is_none() {
+                dirty = false;
+                debounce_wait(&stop_flag, debounce);
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some((gen_id, sup)) = start_change(
+                    &supervisor,
+                    post_reload.as_ref(),
+                    host_refresh.as_ref(),
+                    &stop_flag,
+                ) {
+                    in_flight = Some((gen_id, sup));
+                }
             }
         }
         // Drop watcher 自动停止监听。
@@ -248,185 +309,165 @@ impl FileWatcher {
     }
 }
 
-/// **宿主刷新钩子**（M1R3）：外部修改触发的 reload 成功路径上，除了
-/// supervisor 自身，还有**挂在 supervisor 上的旁路缓存**需要刷新——目前是
-/// 旧桌宠桥（`desk_pet::bridge::HOST` 缓存的 pet_say / ASR key：用户手改
-/// `.env` 换 key 后，宠物窗的语音识别必须立刻用新 key，而不是等重启）。
+/// 防抖等待：分片 sleep，期间检查停止标志。**不读 channel**——期间到达的
+/// 事件留在队列里，由下一轮循环作为 trailing dirty 处理。
+fn debounce_wait(stop: &AtomicBool, total: Duration) {
+    let step = Duration::from_millis(25);
+    let mut left = total;
+    while !left.is_zero() {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let slice = left.min(step);
+        std::thread::sleep(slice);
+        left -= slice;
+    }
+}
+
+/// **宿主刷新钩子**：reload 成功**且**设置快照刷新成功后，刷新挂在 supervisor
+/// 上的旁路缓存——目前是旧桌宠桥（`desk_pet::bridge::HOST` 缓存的 pet_say /
+/// ASR key：用户手改 `.env` 换 key 后，宠物窗的语音识别必须立刻用新 key）。
 /// 参数是事件发生时槽位里现取的 supervisor 句柄。
 pub type HostRefreshHook = Box<dyn Fn(&Arc<SupervisorHandle>) + Send>;
 
-/// 外部修改被接受后要做的动作（从 `run` 的事件循环里抽出来，**可单测**）。
+/// 触发一次外部修改的 reload；返回 `Some((代次, 句柄))` = 结果超时、待收口。
 ///
-/// 返回是否真的触发了 reload：
-/// - 槽位里有 supervisor → `reload()` + 调 `host_refresh`（刷新桌宠桥等
-///   旁路缓存）+ 返回 `true`；
-/// - **首跑窗口**（配置刚建、supervisor 还没装配）→ 只刷新快照并返回 `false`
-///   （F-0002-01：以前这种情况下 watcher 压根没装，改 `.env` 要等下次启动）。
-fn on_config_changed(
+/// - 槽位里有 supervisor → `reload_reported_gen(wait)`：拿到结果就当场编排
+///   副作用；超时则把代次交回调用方轮询（[`settle_change`]）。
+/// - **首跑窗口**（配置刚建、supervisor 还没装配）→ 只刷新快照（F-0002-01：
+///   以前这种情况下 watcher 压根没装，改 `.env` 要等下次启动）。
+fn start_change(
     supervisor: &SupervisorSource,
     post_reload: Option<&PostReloadHook>,
     host_refresh: Option<&HostRefreshHook>,
-) -> bool {
-    let reloaded = match supervisor() {
+    stop: &AtomicBool,
+) -> Option<(u64, Arc<SupervisorHandle>)> {
+    start_change_with_timeout(
+        supervisor,
+        post_reload,
+        host_refresh,
+        stop,
+        RELOAD_REPORT_TIMEOUT,
+    )
+}
+
+/// [`start_change`] 的可注入等待版本（测试用 0ms 构造「超时 → 迟到完成」）。
+fn start_change_with_timeout(
+    supervisor: &SupervisorSource,
+    post_reload: Option<&PostReloadHook>,
+    host_refresh: Option<&HostRefreshHook>,
+    stop: &AtomicBool,
+    wait: Duration,
+) -> Option<(u64, Arc<SupervisorHandle>)> {
+    match supervisor() {
         Some(sup) => {
-            tracing::info!("配置文件外部修改 detected，触发 supervisor reload");
-            sup.reload();
-            // M1R3：reload 成功路径上刷新宿主旁路缓存（桌宠桥的 ASR key 等）。
-            if let Some(hook) = host_refresh {
-                hook(&sup);
+            tracing::info!("配置文件外部修改 detected，触发 supervisor reload（等待结果）");
+            let (gen_id, outcome) = sup.reload_reported_gen(wait);
+            // stop 之后**不得**再产生任何副作用（快照 / 桥 / 下一次 reload）。
+            if stop.load(Ordering::Relaxed) {
+                return None;
             }
-            true
+            match outcome {
+                Some(outcome) => {
+                    settle_change(&sup, &outcome, post_reload, host_refresh, stop);
+                    None
+                }
+                None => {
+                    tracing::warn!(
+                        target: "web_api",
+                        gen_id,
+                        "reload 结果等待超时（supervisor 忙）：按代次继续轮询，迟到成功仍会收口"
+                    );
+                    Some((gen_id, sup))
+                }
+            }
         }
         None => {
             tracing::info!(
                 "配置文件外部修改 detected，但当前没有 supervisor（首次配置窗口）——快照照常刷新，reload 待下次启动"
             );
-            false
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(hook) = post_reload
+                && let Err(e) = hook(None)
+            {
+                tracing::warn!(target: "web_api", error = %e,
+                    "首跑窗口快照刷新失败（保留旧快照）");
+            }
+            None
         }
-    };
-    // **快照也要刷新**（2026-09-11 修）：只 reload client 会让
-    // `GET /api/v1/settings` 与磁盘分叉，且用户手改的值会在下一次界面
-    // 「保存」时被旧快照覆盖回去。没有 supervisor 时这一步**照样要做**——
-    // 首跑窗口里改的 `.env` 至少必须立刻进快照（F-0002-01）。
-    if let Some(hook) = post_reload {
-        // 传「本次事件时是否真的有 supervisor」（= 上面 reload 分支的判定结果），
-        // 让钩子能在「无 supervisor + 解析失败」时补发 error 帧（S-007）。
-        hook(reloaded);
     }
-    reloaded
+}
+
+/// 收口一次**已完成**的 reload：快照刷新成功才刷宿主旁路缓存（M1R4R 顺序契约）。
+///
+/// - `Ok(())`：`post_reload(true)` → 成功才 `host_refresh`；快照失败 = 这一代
+///   没有完整生效，跳桥（返回的 `Err` 已由调用方记录）；
+/// - `Err`：引擎保持旧配置 —— 快照也不换、桥不刷（三代同代）。
+pub(crate) fn settle_change(
+    sup: &Arc<SupervisorHandle>,
+    outcome: &Result<(), String>,
+    post_reload: Option<&PostReloadHook>,
+    host_refresh: Option<&HostRefreshHook>,
+    stop: &AtomicBool,
+) {
+    // stop 之后**不产生任何新副作用**（快照 / 桥）；已经开始的 post 钩子
+    // 返回后同样不得再刷桥——否则 Drop 分离的线程会在停机后改宿主缓存。
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+    match outcome {
+        Ok(()) => {
+            let snapshot = match post_reload {
+                Some(hook) => hook(Some(sup)),
+                None => Ok(()),
+            };
+            if stop.load(Ordering::Relaxed) {
+                tracing::debug!(target: "web_api", "stop 后钩子返回：跳过宿主刷新");
+                return;
+            }
+            match snapshot {
+                Ok(()) => {
+                    if let Some(hook) = host_refresh {
+                        hook(sup);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(target: "web_api", error = %e,
+                        "reload 成功但设置快照刷新失败：跳过宿主旁路缓存刷新（保持旧的一代）");
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(target: "web_api", error = %e,
+                "reload 失败（引擎保持旧配置）：快照与宿主旁路缓存都不刷新");
+        }
+    }
 }
 
 impl Drop for FileWatcher {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        // 有上界等待：线程可能正卡在 reload 的 5s 等待或用户钩子里；2s 未退
+        // 则分离（stop 之后的代码路径都不会再产生副作用）。
+        match self.done_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(()) => {
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+            Err(_) => {
+                tracing::warn!(target: "web_api",
+                    "file-watcher 未在 2s 内退出：线程分离（stop 后不再产生副作用）");
+            }
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicU64;
-
-    /// F-0002-01：**首跑窗口**（槽位空）下，外部修改仍必须刷新快照，只是不 reload。
-    ///
-    /// 这条测试就是那个缺陷的守门人：把 `on_config_changed` 改回「没有 supervisor
-    /// 就整个跳过」（= 旧行为：干脆不装 watcher），它必须变红。
-    ///
-    /// 有 supervisor 的那条分支这里**不重复**覆盖：它只是「调一次
-    /// `SupervisorHandle::reload`」，reload 语义的回归在
-    /// `supervisor/tests_reload.rs`；本文件新增的契约只有「空槽位也要刷新快照」。
-    #[test]
-    fn on_config_changed_without_supervisor_still_refreshes_snapshots() {
-        let calls = Arc::new(AtomicU64::new(0));
-        let calls_in_hook = Arc::clone(&calls);
-        let source: SupervisorSource = Box::new(|| None);
-        let hook: PostReloadHook = Box::new(move |_had_supervisor| {
-            calls_in_hook.fetch_add(1, Ordering::SeqCst);
-        });
-
-        assert!(
-            !on_config_changed(&source, Some(&hook), None),
-            "没有 supervisor 时不得报告「已 reload」"
-        );
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "首跑窗口也必须刷新设置/密钥快照（F-0002-01 的修复点）"
-        );
-    }
-
-    /// M1R3：有 supervisor 时，外部修改的 reload 成功路径必须调
-    /// `host_refresh`（刷新桌宠桥缓存的 ASR key）；没有 supervisor 时
-    /// **不得**调（桥里的旧句柄不该被无端清掉）。
-    #[test]
-    fn on_config_changed_with_supervisor_calls_host_refresh() {
-        use crate::supervisor::SupervisorConfig;
-        use std::sync::mpsc;
-
-        // 轻量假 supervisor：reload 走信箱，句柄可被钩子观察。
-        let (reload_tx, reload_rx) = mpsc::channel::<()>();
-        let client = live2d_ai_runtime::OpenAiClient::new(
-            live2d_ai_runtime::LlmConfig::new("http://127.0.0.1:1/v1", "m"),
-            live2d_ai_runtime::TtsConfig::new("http://127.0.0.1:2/v1", "alloy"),
-        )
-        .expect("client");
-        let sup: Arc<crate::supervisor::SupervisorHandle> =
-            Arc::new(crate::supervisor::spawn_supervisor(
-                SupervisorConfig {
-                    client,
-                    conversation: live2d_ai_runtime::ConversationConfig::new("人设"),
-                    capabilities: live2d_ai_core::ModelCapabilities::all(),
-                    audio: None,
-                    config_path: None,
-                    mod_events: None,
-                },
-                move |_ev| {
-                    let _ = reload_tx.send(());
-                },
-            ));
-        let sup_for_source = Arc::clone(&sup);
-        let source: SupervisorSource = Box::new(move || Some(Arc::clone(&sup_for_source)));
-
-        let seen = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
-        let seen_in_hook = Arc::clone(&seen);
-        let hook: HostRefreshHook =
-            Box::new(move |s: &Arc<crate::supervisor::SupervisorHandle>| {
-                // 钩子拿到的必须是**同一个** supervisor 句柄。
-                seen_in_hook.lock().unwrap().push(Arc::as_ptr(s) as usize);
-            });
-
-        assert!(
-            on_config_changed(&source, None, Some(&hook)),
-            "有 supervisor 时必须报告「已 reload」"
-        );
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1, "host_refresh 必须被调用一次");
-        assert_eq!(
-            seen[0],
-            Arc::as_ptr(&sup) as usize,
-            "钩子拿到的是事件时的 supervisor 句柄"
-        );
-        drop(seen);
-        drop(sup);
-        let _ = reload_rx; // supervisor 线程自有生命周期
-    }
-
-    /// ③（0.7.0 P1.4）：watcher 目标 = 配置文件 + **锚定 `.env` 的父目录与文件名**，
-    /// 不再硬编码「配置同目录的 `.env`」。纯函数注入路径，不碰全局锚定。
-    #[test]
-    fn watch_plan_uses_anchored_env_dir_and_name() {
-        let config_dir = std::env::temp_dir().join("l2d-watch-plan-config");
-        let env_dir = std::env::temp_dir().join("l2d-watch-plan-home");
-        let config = config_dir.join("live2d-ai.toml");
-        // 文件名也不假设必须是 `.env`（LIVE2D_AI_ENV_FILE 可显式指定任意名）。
-        let env = env_dir.join("custom.keys");
-        let plan = watch_plan(&config, &env).expect("监听计划");
-        assert_eq!(
-            plan.dirs,
-            vec![config_dir.clone(), env_dir.clone()],
-            "配置目录与密钥目录不同 → 两个目录都要监听"
-        );
-        assert!(
-            plan.targets
-                .contains(&(config_dir, std::ffi::OsString::from("live2d-ai.toml")))
-        );
-        assert!(
-            plan.targets
-                .contains(&(env_dir, std::ffi::OsString::from("custom.keys"))),
-            "监视目标必须带锚定路径的父目录 + 文件名：{:?}",
-            plan.targets
-        );
-    }
-
-    /// 同目录时只监听一次目录（不重复 watch），但两个文件名都要在目标里。
-    #[test]
-    fn watch_plan_dedupes_shared_dir() {
-        let dir = std::env::temp_dir().join("l2d-watch-plan-same");
-        let plan = watch_plan(&dir.join("live2d-ai.toml"), &dir.join(".env")).expect("监听计划");
-        assert_eq!(plan.dirs, vec![dir.clone()], "同目录只 watch 一次");
-        assert_eq!(plan.targets.len(), 2);
-    }
-}
+#[path = "file_watcher_tests.rs"]
+mod tests;
+#[cfg(test)]
+#[path = "file_watcher_tests_m1r4r.rs"]
+mod tests_m1r4r;

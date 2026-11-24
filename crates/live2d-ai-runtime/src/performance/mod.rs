@@ -288,6 +288,11 @@ impl PerformanceRuntime {
     }
 
     /// 客户端种类（状态面）。
+    /// 是否已解析出 API key（**布尔**；装配同源性的可观测口径）。
+    pub fn api_key_configured(&self) -> bool {
+        self.client.has_api_key()
+    }
+
     pub fn client_kind(&self) -> &'static str {
         self.client.kind()
     }
@@ -461,19 +466,30 @@ pub fn assemble(
     allow: Vec<String>,
     rule: Option<RuleFallback>,
 ) -> PerformanceSetup {
+    assemble_with(settings, allow, rule, &crate::secrets::lookup)
+}
+
+/// 注入式装配（M1R4R）：热重载用候选 .env 快照解析 `api_key_env`。
+pub fn assemble_with(
+    settings: &crate::settings::PerformanceSettings,
+    allow: Vec<String>,
+    rule: Option<RuleFallback>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> PerformanceSetup {
     if !settings.enabled {
         return PerformanceSetup::disabled();
     }
     let timeout_ms = settings.effective_timeout_ms();
     let mode = StructuredMode::parse(&settings.structured);
     let api_key_env = settings.api_key_env.as_deref().unwrap_or("");
-    match OpenAiPerformanceClient::new(
+    match OpenAiPerformanceClient::new_with_lookup(
         &settings.base_url,
         &settings.model,
         api_key_env,
         timeout_ms,
         mode,
         &allow,
+        lookup,
     ) {
         Ok(client) => {
             let note = if client.has_api_key() || api_key_env.trim().is_empty() {

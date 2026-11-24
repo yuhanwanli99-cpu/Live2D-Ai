@@ -760,3 +760,172 @@ body_scale = 1.1
     assert!(!leftover, "写盘后不得留 .tmp.<pid> 残留");
     let _ = std::fs::remove_file(&tmp);
 }
+
+// ------------------------------------------------ M1R4R：写盘并发（乐观校验）
+
+fn tmp_cfg(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("l2d-conflict-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("live2d-ai.toml")
+}
+
+fn settings_with_prompt(prompt: &str, dev_mode: bool) -> AppSettings {
+    let mut s = AppSettings::default();
+    s.persona.system_prompt = prompt.to_string();
+    s.dev_mode = dev_mode;
+    s
+}
+
+/// 外部 B 精确落在「读盘之后、rename 之前」：必须重读重放为 **B+C**，
+/// 不得退回「旧基底 A+C」。
+#[test]
+fn patch_retries_when_external_write_lands_before_rename() {
+    let path = tmp_cfg("retry");
+    let a = settings_with_prompt("A", false);
+    std::fs::write(&path, a.to_toml_string()).unwrap();
+
+    // 只写一次 B（第二次重试时磁盘已是 B，hook 再写同内容不会造成新冲突）。
+    let b = settings_with_prompt("B", false);
+    let hook = || {
+        std::fs::write(&path, b.to_toml_string()).unwrap();
+    };
+    let patch = live2d_ai_runtime::settings::patch::SettingsPatch {
+        dev_mode: Some(Some(true)),
+        ..Default::default()
+    };
+    let resp = super::apply_and_write_with(
+        &a,
+        &patch,
+        &path.to_string_lossy(),
+        None,
+        &live2d_ai_runtime::secrets::lookup,
+        "m",
+        Some(&hook),
+    )
+    .expect("重试后应成功");
+    assert!(resp.persisted);
+
+    let on_disk = AppSettings::load_from_path(&path).expect("parse");
+    assert_eq!(on_disk.persona.system_prompt, "B", "外部 B 不得被覆盖");
+    assert!(on_disk.dev_mode, "本次 patch 必须生效");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// 外部写入持续插队（每次尝试都改）：3 次后返回 `config_conflict`（409），
+/// 磁盘保留最后一次外部内容（B 原样保留，不写 A+C）。
+#[test]
+fn patch_returns_conflict_when_external_writes_keep_racing() {
+    let path = tmp_cfg("conflict");
+    let a = settings_with_prompt("A", false);
+    std::fs::write(&path, a.to_toml_string()).unwrap();
+
+    let counter = std::cell::Cell::new(0u32);
+    let hook = || {
+        counter.set(counter.get() + 1);
+        let b = settings_with_prompt(&format!("B{}", counter.get()), false);
+        std::fs::write(&path, b.to_toml_string()).unwrap();
+    };
+    let patch = live2d_ai_runtime::settings::patch::SettingsPatch {
+        dev_mode: Some(Some(true)),
+        ..Default::default()
+    };
+    let err = super::apply_and_write_with(
+        &a,
+        &patch,
+        &path.to_string_lossy(),
+        None,
+        &live2d_ai_runtime::secrets::lookup,
+        "m",
+        Some(&hook),
+    )
+    .expect_err("持续冲突必须报错");
+    assert_eq!(err.error.code, "config_conflict");
+
+    let on_disk = AppSettings::load_from_path(&path).expect("parse");
+    assert_eq!(on_disk.persona.system_prompt, "B3", "外部内容原样保留");
+    assert!(!on_disk.dev_mode, "冲突时不得写入本次 patch");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// 外部在「读取之后、rename 之前」写入**坏 TOML**：必须报冲突且磁盘逐字不变，
+/// 不得用旧基底+C 覆盖（旧实现把所有读盘 Err 当无冲突）。
+#[test]
+fn patch_does_not_overwrite_a_corrupt_external_write() {
+    let path = tmp_cfg("bad-external");
+    let a = settings_with_prompt("A", false);
+    std::fs::write(&path, a.to_toml_string()).unwrap();
+    let bad = "这不是 = = 合法 TOML [";
+    let hook = || {
+        std::fs::write(&path, bad).unwrap();
+    };
+    let patch = live2d_ai_runtime::settings::patch::SettingsPatch {
+        dev_mode: Some(Some(true)),
+        ..Default::default()
+    };
+    let err = super::apply_and_write_with(
+        &a,
+        &patch,
+        &path.to_string_lossy(),
+        None,
+        &live2d_ai_runtime::secrets::lookup,
+        "m",
+        Some(&hook),
+    )
+    .expect_err("外部坏内容必须报错");
+    assert_eq!(err.error.code, "config_conflict");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        bad,
+        "磁盘必须逐字保留外部坏内容"
+    );
+    // 无残留 tmp（同目录只应有配置文件本身）。
+    let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "live2d-ai.toml")
+        .collect();
+    assert!(leftovers.is_empty(), "不得残留 tmp：{leftovers:?}");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// 读取现有配置失败（权限）：返回 persist_failed，且不覆盖目标。
+#[cfg(unix)]
+#[test]
+fn patch_refuses_when_existing_config_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = tmp_cfg("unreadable");
+    let a = settings_with_prompt("A", false);
+    std::fs::write(&path, a.to_toml_string()).unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_to_string(&path).is_ok() {
+        // root 环境读得到 → 该用例无判别力，跳过（不伪造结论）。
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        return;
+    }
+    let patch = live2d_ai_runtime::settings::patch::SettingsPatch {
+        dev_mode: Some(Some(true)),
+        ..Default::default()
+    };
+    let err = super::apply_and_write_with(
+        &a,
+        &patch,
+        &path.to_string_lossy(),
+        None,
+        &live2d_ai_runtime::secrets::lookup,
+        "m",
+        None,
+    )
+    .expect_err("读失败必须报错");
+    assert_eq!(err.error.code, "persist_failed");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        before,
+        "目标不得被覆盖"
+    );
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}

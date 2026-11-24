@@ -31,8 +31,9 @@ use crate::supervisor::{
     AudioCb, ModEventSink, SupervisorConfig, SupervisorHandle, spawn_supervisor,
     spawn_supervisor_with_audio,
 };
-use crate::web_api::app_routes::StatusContext;
 use crate::web_api::ws;
+
+pub(crate) use crate::web_api::config_watch::config_watch_post_reload;
 use crate::web_api::{ServerContext, start_server};
 
 /// 退出码：与 `main.rs` 契约保持一致（0 成功 / 1 错误 / 3 环境）。
@@ -288,7 +289,7 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
     // 才生效，而且没有任何提示——可首跑窗口正是用户建配置、写 key 的那一步。
     // 现在 watcher **惰性**从槽位现取 supervisor：首跑时槽位为空 → 只刷新快照；
     // 之后经 PATCH 动态装配（SupervisorSlot::ensure_after_patch）也能被同一条监听看见。
-    let _file_watcher = {
+    let file_watcher = {
         let ctx_for_watch = ctx.clone();
         let supervisor_source: crate::web_api::file_watcher::SupervisorSource =
             Box::new(move || ctx_for_watch.try_get_supervisor());
@@ -326,6 +327,12 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
     match start_server(ctx.clone(), port) {
         Ok(addr) => {
             println!("web: server 退出（{addr:?}）");
+            // M1R4R-5：先置位共享停止状态（queued follow-up 在安装/刷 HOST
+            // 前检查它），再停 watcher，最后回收 supervisor。
+            ctx.begin_shutdown();
+            // M1R4R：**先停并 join watcher，再回收 supervisor**——否则 watcher
+            // 可能正卡在 reload 等待里，回收后还会对已停的引擎产生副作用。
+            drop(file_watcher);
             // 退出后回收 supervisor（**D-P0C 优先**用 `take_supervisor_for_reclaim`
             // 拿回槽位；外部 `supervisor_opt` 仍持 Arc（cli_entry 局部变量）作
             // 兜底——若槽位已被别处 take 走（如未来动态替换路径），走兜底）。
@@ -349,66 +356,6 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
             EXIT_ENVIRONMENT
         }
     }
-}
-
-/// 文件监听器的 `post_reload` 钩子（外部手改 `live2d-ai.toml` / `.env` 之后的副作用）。
-///
-/// 抽成普通函数是为了**可单测**（`web_api::tests_reload` 直接构造它并断言实际
-/// 广播的帧原文），生产装配仍只有这一条路径。
-///
-/// 做三件事（顺序即生产行为）：
-/// 1. 刷新 `StatusContext` 的设置快照（解析失败保留旧快照并返回 `Err`）；
-/// 2. **无 supervisor** 且解析失败 → 广播既有 `error` 帧（S-007：没有 supervisor
-///    时 `apply_reload` 那条出口不存在，界面此前完全没有提示）；有 supervisor
-///    时**不**广播——那条失败由 `supervisor::reload::apply_reload` 统一投影，
-///    两处都发会让界面出现两条重复横幅；
-/// 3. 刷新 `.env` 密钥快照（rc.2：密钥真源被手改后必须生效）。
-///
-/// `had_supervisor` 是**本次事件发生时**槽位里是否真有 supervisor（由
-/// `file_watcher::on_config_changed` 现取后传入），不是启动时的静态值。
-pub(crate) fn config_watch_post_reload(
-    status: Arc<StatusContext>,
-    config_path: String,
-    broadcaster: ws::Broadcaster,
-) -> crate::web_api::file_watcher::PostReloadHook {
-    Box::new(move |had_supervisor: bool| {
-        match status.refresh_from_disk(&config_path) {
-            Ok(()) => tracing::info!(path = %config_path, "外部修改已同步进设置快照"),
-            Err(e) => {
-                if had_supervisor {
-                    // 有 supervisor：失败帧由 apply_reload 发（同一个 code），
-                    // 这里只留 debug——否则界面会出现两条一样的横幅。
-                    tracing::debug!(
-                        path = %config_path,
-                        error = %e,
-                        "手改配置解析失败；error 帧由 supervisor 的 apply_reload 分支发出"
-                    );
-                } else {
-                    // 无 supervisor：apply_reload 不会跑，这条失败没有任何出口。
-                    // 投影**同一个** AppEvent（同 code / stage / hint），前端既有
-                    // 错误横幅因此照常出现（不新增 WS 帧类型、不改 Dart）。
-                    tracing::error!(
-                        path = %config_path,
-                        error = %e,
-                        code = "config_reload_failed",
-                        "手改配置解析失败且当前没有 supervisor——保留旧快照，广播 error 帧"
-                    );
-                    let event = crate::app_event::AppEvent::Error(
-                        crate::app_event::AppErrorEvent::config_reload_failed(format!(
-                            "配置已保存到磁盘，但引擎没能用上它：{e}"
-                        )),
-                    );
-                    if let Some(frame) = ws::app_event_to_ws_frame(&event) {
-                        broadcaster.broadcast(&frame.to_string());
-                    }
-                }
-            }
-        }
-        match live2d_ai_runtime::secrets::refresh_from_disk() {
-            Ok(n) => tracing::info!(keys = n, "外部修改已同步进密钥快照"),
-            Err(e) => tracing::warn!(error = %e, "密钥快照刷新失败（沿用旧快照）"),
-        }
-    })
 }
 
 /// 装配 web 模式 supervisor（与 `backend/chat.rs` 同源的最小子集）。
@@ -904,10 +851,12 @@ fn reclaim_supervisor(handle: Arc<SupervisorHandle>) {
             h.quit();
             h.join();
         }
-        Err(_) => {
+        Err(handle) => {
             // ServerContext 仍持 Arc（用户 Ctrl-C 时 server 可能未完全 drop）。
-            // 退路：直接 quit()；进程退出时由 OS 回收线程。
-            warn!("reclaim_supervisor: Arc 多 owner（ServerContext 仍存活），仅 quit 不 join");
+            // 退路：**必须真的 quit**（旧注释说 quit、代码只 warn，会让引擎在
+            // 停止后继续跑）；不 join，交给进程退出回收。
+            handle.quit();
+            warn!("reclaim_supervisor: Arc 多 owner（ServerContext 仍存活），已 quit 不 join");
         }
     }
 }
@@ -995,6 +944,41 @@ mod tests {
                 mods.get(gone).is_none(),
                 "`{gone}` 缺省不得出现在 manifest（挂载须维护者手动加回）"
             );
+        }
+    }
+
+    /// M1R4R-5：`reclaim_supervisor` 的**多 owner** 分支必须真的 quit（旧实现
+    /// 只 warn），否则引擎在停止后继续跑，follow-up 的 Weak 也可能仍 upgrade。
+    #[test]
+    fn reclaim_with_multiple_owners_actually_quits_the_supervisor() {
+        let client = live2d_ai_runtime::OpenAiClient::new(
+            live2d_ai_runtime::LlmConfig::new("http://127.0.0.1:1/v1", "m"),
+            live2d_ai_runtime::TtsConfig::new("http://127.0.0.1:2/v1", "alloy"),
+        )
+        .expect("client");
+        let sup: Arc<crate::supervisor::SupervisorHandle> =
+            Arc::new(crate::supervisor::spawn_supervisor(
+                crate::supervisor::SupervisorConfig {
+                    client,
+                    conversation: live2d_ai_runtime::ConversationConfig::new("人设"),
+                    capabilities: live2d_ai_core::ModelCapabilities::all(),
+                    audio: None,
+                    config_path: None,
+                    mod_events: None,
+                },
+                |_ev| {},
+            ));
+        let extra = Arc::clone(&sup);
+        // 两个 owner：try_unwrap 失败 → Err 分支；必须 quit。
+        reclaim_supervisor(Arc::clone(&extra));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while extra.say("ping") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "多 owner 回收必须真正 quit（旧实现只 warn，线程仍在）"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 }

@@ -272,6 +272,59 @@ mod tests {
         );
         assert!(!body(err).contains(secret), "错误信息泄漏了 value");
     }
+    /// M1R4R：写 key 后 reload 失败/延后 → 密钥快照回滚到旧一代
+    ///（引擎仍旧配置，不能让 lookup/Status/HOST 看到新 key）；成功则保留。
+    #[test]
+    fn failed_apply_rolls_back_secret_snapshot() {
+        let _guard = crate::test_globals::lock();
+        let mut old = std::collections::BTreeMap::new();
+        old.insert("L2D_ROLLBACK".to_string(), "old".to_string());
+        live2d_ai_runtime::secrets::restore_snapshot(old.clone());
+        let s = settings_with((Some("L2D_ROLLBACK"), None));
+
+        // 写盘动作模拟 `write_key`：写成功后立刻提交新快照。
+        let write = |_k: &str, _v: &str| {
+            let mut m = old.clone();
+            m.insert("L2D_ROLLBACK".to_string(), "new".to_string());
+            live2d_ai_runtime::secrets::restore_snapshot(m);
+            Ok(())
+        };
+        let resp = handle_put(
+            &s,
+            &Method::Put,
+            r#"{"key":"L2D_ROLLBACK","value":"new"}"#,
+            &write,
+            Some(&|| ApplyStatus::ReloadFailed),
+        );
+        assert!(resp.is_ok());
+        assert_eq!(
+            live2d_ai_runtime::secrets::lookup("L2D_ROLLBACK").as_deref(),
+            Some("old"),
+            "reload 失败：密钥快照必须回滚"
+        );
+
+        // 成功路径：保留新快照。
+        let write_ok = |_k: &str, _v: &str| {
+            let mut m = old.clone();
+            m.insert("L2D_ROLLBACK".to_string(), "new".to_string());
+            live2d_ai_runtime::secrets::restore_snapshot(m);
+            Ok(())
+        };
+        let resp = handle_put(
+            &s,
+            &Method::Put,
+            r#"{"key":"L2D_ROLLBACK","value":"new"}"#,
+            &write_ok,
+            Some(&|| ApplyStatus::Applied),
+        );
+        assert!(resp.is_ok());
+        assert_eq!(
+            live2d_ai_runtime::secrets::lookup("L2D_ROLLBACK").as_deref(),
+            Some("new"),
+            "成功路径：新 key 保留"
+        );
+        live2d_ai_runtime::secrets::restore_snapshot(std::collections::BTreeMap::new());
+    }
 }
 
 #[cfg(test)]

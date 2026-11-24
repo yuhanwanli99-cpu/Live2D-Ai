@@ -245,13 +245,18 @@ pub struct SupervisorHandle {
     /// 表演层计数槽（2026-09-22）：`GET /api/v1/app/status` 的
     /// `performance` 块从这里读「成功几轮 / 回退几轮 / 最近原因码」。
     performance_stats: PerformanceStatsSlot,
-    /// 热重载结果的**回话槽**（S-001，2026-10-16）。
+    /// 热重载结果的**回话协调器**（S-001 立，M1R4R 换代次身份）。
     ///
-    /// `reload()` 一直是「发出去就不管」：supervisor 线程里那次 reload 成功还是
-    /// 失败，PATCH 端看不到，于是界面永远写「已保存并生效」。这里放一个一次性
-    /// 回话口：谁真正执行了 reload（空闲态 select 或 turn 收口后的兜底），谁就
-    /// 把结果 `try_send` 回来。**没有等待者时是 None**（巡检/手改 toml 那条路）。
-    reload_ack: Arc<std::sync::Mutex<Option<ReloadAck>>>,
+    /// 旧实现是「单槽一次性的 `SyncSender`」：watcher 与 PATCH 并发等待时后到
+    /// 者覆盖前者 → 结果错配 / 一方永远拿不到。现在按**请求代次**排队，同一
+    /// 代次（`pending` 尚未被 supervisor 消费）的等待者共享同一次完成结果；
+    /// 超时方不再占用槽位，迟到完成仍可从
+    /// [`SupervisorHandle::reload_completed_generation`] / `last_reload_outcome`
+    /// 观测到（`file_watcher` 的延迟收口依据）。
+    reload_coord: Arc<ReloadCoordinator>,
+    /// 最近一次**成功** reload 的解析结果（M1R4R）：watcher 的 post_reload
+    /// 用它安装设置快照，不再二次读盘（engine 与 StatusContext 同源）。
+    last_settings: Arc<std::sync::Mutex<Option<live2d_ai_runtime::AppSettings>>>,
     /// 「一轮是否在飞」（3.0 队首第一片，2026-10-17）。
     ///
     /// 2026-10-19：唯一的消费者——外部文本端点的忙时合并窗口——已随
@@ -353,13 +358,62 @@ impl SupervisorHandle {
     ///   （`reload_pending` 兜底）——**不得**当成已生效。
     ///
     /// `wait` 必须有界：HTTP 请求循环是单线程的，等太久等于把整个 API 占住。
+    #[allow(dead_code)] // 生产收口走 reload_reported_gen（按代）；本方法是同步便捷入口。
     pub fn reload_reported(&self, wait: std::time::Duration) -> Option<Result<(), String>> {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
-        if let Ok(mut slot) = self.reload_ack.lock() {
-            *slot = Some(tx);
-        }
+        self.reload_reported_gen(wait).1
+    }
+
+    /// 同 [`Self::reload_reported`]，额外返回本次请求的**代次**——调用方
+    /// （`file_watcher`）超时后可用它判断「那次 reload 后来完成了吗」，
+    /// 而不是再手改文件触发一次。
+    pub(crate) fn reload_reported_gen(
+        &self,
+        wait: std::time::Duration,
+    ) -> (u64, Option<Result<(), String>>) {
+        let (gen_id, rx) = self.reload_coord.request();
         self.reload();
-        rx.recv_timeout(wait).ok()
+        (gen_id, rx.recv_timeout(wait).ok())
+    }
+
+    /// 已完成的最高 reload 代次（0 = 尚未完成任何一次）。
+    ///
+    /// 与 [`Self::last_reload_outcome`] 一起用于**延迟成功**的收口：`> gen`
+    /// 表示 `gen` 那笔请求已经落定（成功或失败），可以按结果刷新旁路缓存。
+    pub fn reload_completed_generation(&self) -> u64 {
+        self.reload_coord.completed_gen()
+    }
+
+    /// 最近一次完成的 reload 结果（`Err` = 引擎保持旧配置）。
+    ///
+    /// 生产收口按代取（[`Self::reload_outcome_for`]）；本方法供测试/诊断读最近一次。
+    #[allow(dead_code)]
+    pub fn last_reload_outcome(&self) -> Option<Result<(), String>> {
+        self.reload_coord.last_outcome()
+    }
+
+    /// 指定代次的完成结果（M1R4R：watcher 在迟到收口时按代取，避免把下一代
+    /// 的结果错当成本代）。
+    pub fn reload_outcome_for(&self, gen_id: u64) -> Option<Result<(), String>> {
+        self.reload_coord.outcome_for(gen_id)
+    }
+
+    /// 登记/注销某一代的 queued 收口等待者（去重；见 coordinator）。
+    pub(crate) fn begin_settlement_followup(&self, gen_id: u64) -> bool {
+        self.reload_coord.begin_followup(gen_id)
+    }
+
+    pub(crate) fn end_settlement_followup(&self, gen_id: u64) {
+        self.reload_coord.end_followup(gen_id);
+    }
+
+    /// **指定代次**成功 reload 的解析结果（follow-up 必须用它）。
+    pub fn reload_settings_for(&self, gen_id: u64) -> Option<live2d_ai_runtime::AppSettings> {
+        self.reload_coord.settings_for(gen_id)
+    }
+
+    /// 最近一次成功 reload 的**同一份**解析结果（只用于「最新一代」路径）。
+    pub fn last_reloaded_settings(&self) -> Option<live2d_ai_runtime::AppSettings> {
+        self.last_settings.lock().ok().and_then(|g| g.clone())
     }
 
     /// 回收 supervisor 线程（shutdown handshake 完成后近乎即时返回）。
@@ -387,6 +441,16 @@ impl SupervisorHandle {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// 测试专用：登记一个等待者并分配代次，**不**投递 reload 命令。
+    ///
+    /// 用于复现「等待超时后请求仍留在代次表里」的状态：随后一次真实
+    /// `reload()` 的完成必须让该代次可观测（`file_watcher` 的迟到收口依据）。
+    #[cfg(test)]
+    pub(crate) fn register_reload_waiter_for_test(&self) -> u64 {
+        let (gen_id, _rx) = self.reload_coord.request();
+        gen_id
+    }
+
     /// 测试专用：访问 `reload_pending` 原子标志的只读视图。
     ///
     /// 用于 `web_api` / `tests_reload` 断言「PATCH 写盘成功后 Reload 抵
@@ -400,25 +464,8 @@ impl SupervisorHandle {
 
 type Emit = Arc<dyn Fn(AppEvent) + Send + Sync>;
 
-/// 热重载结果的**一次性回话口**（S-001，2026-10-16）。
-///
-/// 用 `std::sync::mpsc` 而不是 tokio：等待方是同步的 HTTP 请求线程，
-/// 只有 `recv_timeout` 才谈得上「有界等待」。容量 1（结果只有一个）。
-pub type ReloadAck = std::sync::mpsc::SyncSender<Result<(), String>>;
-
-/// 把这次热重载的结果回给等待者（S-001）。
-///
-/// 没有等待者（`None`）= 手改 toml / 巡检路径，no-op；等待者已经走了
-/// （超时返回 Queued）= `try_send` 失败，同样丢弃。**绝不阻塞** supervisor 线程。
-pub(crate) fn reply_reload(
-    ack: &Arc<std::sync::Mutex<Option<ReloadAck>>>,
-    outcome: &Result<(), String>,
-) {
-    let taken = ack.lock().ok().and_then(|mut slot| slot.take());
-    if let Some(tx) = taken {
-        let _ = tx.try_send(outcome.clone());
-    }
-}
+mod reload_coord;
+pub(crate) use reload_coord::ReloadCoordinator;
 
 #[cfg(test)]
 mod support;

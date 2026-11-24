@@ -190,7 +190,35 @@ pub fn apply_and_write(
     lookup: &dyn Fn(&str) -> Option<String>,
     active_model_id: &str,
 ) -> Result<PatchResponse, ErrorResponse> {
-    let (next, outcome) = apply_patch(current, patch).map_err(|msg| {
+    apply_and_write_with(
+        current,
+        patch,
+        config_path,
+        after_hook,
+        lookup,
+        active_model_id,
+        None,
+    )
+}
+
+/// [`apply_and_write`] 的可注入版本（测试用 `before_rename` 精确制造
+/// 「读盘之后、rename 之前」的外部写入）。
+///
+/// M1R4R：写盘是「读盘 → 合并 → rename」。外部 B 可能落在读盘之后、rename
+/// 之前——只按「最新磁盘」选一次基线仍会把它覆盖成旧基底+C。这里在 rename
+/// 前**重新读盘做乐观校验**：与本次基线不一致就重读重放（最多 3 次），
+/// 仍冲突则返回 `config_conflict`（409），B 原样保留。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_and_write_with(
+    current: &AppSettings,
+    patch: &SettingsPatch,
+    config_path: &str,
+    after_hook: Option<&dyn Fn() -> ApplyStatus>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    active_model_id: &str,
+    before_rename: Option<&dyn Fn()>,
+) -> Result<PatchResponse, ErrorResponse> {
+    let map_err = |msg: String| -> ErrorResponse {
         // apply_patch 返回的 String 形态错误码语义不细；按消息前缀判。
         if msg.contains("base_url 非法") {
             ErrorResponse::new(ErrorDetail::new("url_invalid", msg.clone()))
@@ -203,21 +231,103 @@ pub fn apply_and_write(
         } else {
             ErrorResponse::new(ErrorDetail::new("invalid_payload", msg))
         }
-    })?;
-    let persisted = matches!(outcome, PatchOutcome::Updated);
-    if persisted {
+    };
+
+    let target = std::path::Path::new(config_path);
+    for attempt in 0..3 {
+        // 基线：读**原始文本**（既是合并基线，也是 rename 前的代次凭据）。
+        // 只有明确 NotFound 才视为「首次保存、无冲突」；解析/IO 错误不得被
+        // 当成无冲突继续覆盖（外部写了坏 TOML 时会把 B 静默换成旧基底+C）。
+        let baseline_raw = match std::fs::read_to_string(target) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(ErrorResponse::new(ErrorDetail::new(
+                    "persist_failed",
+                    format!("读取现有配置失败：{e}"),
+                )));
+            }
+        };
+        let mut base = current.clone();
+        if let Some(text) = baseline_raw.as_deref() {
+            match AppSettings::from_toml_str(text) {
+                Ok(on_disk) => {
+                    if attempt > 0 || on_disk != *current {
+                        base = on_disk;
+                    }
+                }
+                Err(e) if attempt > 0 => {
+                    // 重试时才发现基线坏：外部内容在插队，明确报冲突（不覆盖）。
+                    tracing::warn!(path = config_path, error = %e, "重试时现有配置无法解析：报冲突");
+                    return Err(ErrorResponse::new(ErrorDetail::new(
+                        "config_conflict",
+                        "配置文件在保存期间被外部修改为不可解析内容，请修复后重试（本次未写入）",
+                    )));
+                }
+                Err(e) => {
+                    // 首次尝试：盘上文件本来就坏，拒绝整份重写（零写盘）。
+                    return Err(ErrorResponse::new(ErrorDetail::new(
+                        "persist_failed",
+                        format!("现有配置无法解析，拒绝覆盖：{e}"),
+                    )));
+                }
+            }
+        }
+        let (next, outcome) = apply_patch(&base, patch).map_err(map_err)?;
+        let persisted = matches!(outcome, PatchOutcome::Updated);
+        if !persisted {
+            // NoChange：本次 patch 在最新磁盘上没有变化；若基线原本落后于
+            // 磁盘（外部修改已被 watcher 装配），仍要走 hook 同步那一代。
+            let apply_status = if base != *current {
+                after_hook.map(|h| h()).unwrap_or(ApplyStatus::NoSupervisor)
+            } else {
+                ApplyStatus::NoSupervisor
+            };
+            return Ok(PatchResponse {
+                persisted,
+                settings: settings_to_view_with_keys_and_model(&next, lookup, active_model_id),
+                apply_status,
+            });
+        }
+
         // **合并写回**：保留现有文件里的注释与排版。
-        // 直接 `to_toml_string()` 会重新生成整份文档、抹掉所有注释
-        //（2026-09-11 实测发生：在界面上切一次 dev_mode，46 行注释全消失）。
         let toml_text = next
-            .to_toml_string_merging(std::path::Path::new(config_path))
-            .map_err(|e| {
-                // 读 / 解析现有配置失败 → **零写盘**，绝不整份重写（P0，2026-11-19）。
-                ErrorResponse::new(ErrorDetail::new("persist_failed", e))
-            })?;
-        // 写盘前创建父目录（P0-4 关联）：首次保存时 `~/.config/live2d-ai/`
-        // 不存在也能成功。
-        let target = std::path::Path::new(config_path);
+            .to_toml_string_merging(target)
+            .map_err(|e| ErrorResponse::new(ErrorDetail::new("persist_failed", e)))?;
+
+        // 测试闸门：精确模拟「读取之后、rename 之前」的外部写入。
+        if let Some(hook) = before_rename {
+            hook();
+        }
+
+        // 乐观并发校验：rename 前磁盘**逐字**必须仍是本次基线。
+        // 用原始文本比对（而非解析结果）：外部写入坏 TOML / 权限变化都能区分。
+        let raw_now = match std::fs::read_to_string(target) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(ErrorResponse::new(ErrorDetail::new(
+                    "persist_failed",
+                    format!("校验现有配置失败：{e}"),
+                )));
+            }
+        };
+        if raw_now != baseline_raw {
+            tracing::warn!(
+                path = config_path,
+                attempt,
+                "保存期间配置被外部修改：重读并重放本次 patch"
+            );
+            if attempt == 2 {
+                return Err(ErrorResponse::new(ErrorDetail::new(
+                    "config_conflict",
+                    "配置文件在保存期间被外部修改，请重试（本次未写入）",
+                )));
+            }
+            continue;
+        }
+
+        // 写盘前创建父目录（首次保存时 `~/.config/live2d-ai/` 不存在也能成功）。
         if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -231,35 +341,23 @@ pub fn apply_and_write(
         let tmp = plan_atomic_write(target, &toml_text)
             .map_err(|e| ErrorResponse::new(ErrorDetail::new("persist_failed", e)))?;
         if let Err(e) = std::fs::rename(&tmp, target) {
-            // rename 失败：清理 tmp 不留垃圾（NotFound 静默忽略）。
             let _ = std::fs::remove_file(&tmp);
             return Err(ErrorResponse::new(ErrorDetail::new(
                 "persist_failed",
                 format!("rename {}: {e}", tmp.display()),
             )));
         }
-        // D-P0C：写盘成功 → 调 hook 拿 apply_status。
-        // 注：必须**写盘成功**之后才能保证 dispatch 看到的是新配置；
-        // 旧版直接 `request_reload` 的 no-op 隐患在此闭合（hook 内部
-        // 会做动态装配）。
         let apply_status = after_hook.map(|h| h()).unwrap_or(ApplyStatus::NoSupervisor);
         return Ok(PatchResponse {
             persisted,
-            // PATCH 响应与 GET 同口径（都走 with_keys），否则「保存后
-            // 界面显示已配置、但 GET 又说没有」这类两义会在同一面板里打架。
             settings: settings_to_view_with_keys_and_model(&next, lookup, active_model_id),
             apply_status,
         });
     }
-    // NoChange：盘上无变化 → 不调 hook（不视为热重载机会），但仍返回
-    // 当前视图。apply_status 用一个保守的「重启」状态——但前端只在
-    // `persisted=true` 时才解析 apply_status 字段（写入未发生 = 文案
-    // 无意义），所以这里选什么都安全。
-    Ok(PatchResponse {
-        persisted,
-        settings: settings_to_view_with_keys_and_model(&next, lookup, active_model_id),
-        apply_status: ApplyStatus::NoSupervisor,
-    })
+    Err(ErrorResponse::new(ErrorDetail::new(
+        "config_conflict",
+        "配置文件在保存期间被外部修改，请重试（本次未写入）",
+    )))
 }
 
 /// 解析 PATCH body → 应用 → 写盘（路由层入口）。
@@ -315,6 +413,13 @@ pub fn handle_patch(
             json_response(StatusCode(200), &resp)
         }
         // 400 类错误统一映射。
+        Err(e) if e.error.code == "config_conflict" => {
+            tracing::warn!(
+                code = "config_conflict",
+                "设置写入冲突：外部修改插队，已拒绝写入"
+            );
+            error_response_from(StatusCode(409), e)
+        }
         Err(e)
             if e.error.code == "url_invalid"
                 || e.error.code == "invalid_env_name"

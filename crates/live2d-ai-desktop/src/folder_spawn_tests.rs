@@ -85,7 +85,11 @@ fn checked_process_starts_in_its_mod_dir_and_stop_kills_it() {
     let processes = FolderProcesses::new();
     let spec = desired(&tree, "demo", "run.sh");
     let report = processes.reconcile(std::slice::from_ref(&spec));
-    assert_eq!(report.started, vec!["demo".to_string()]);
+    assert_eq!(
+        report.started,
+        vec!["demo".to_string()],
+        "子进程未能启动：report={report:?}"
+    );
     assert!(report.failed.is_empty(), "{report:?}");
     assert!(wait_for(&tree.join("demo/ran")), "子进程必须真的跑起来");
     assert_eq!(
@@ -122,7 +126,12 @@ fn exited_child_can_start_again() {
     let spec = desired(&tree, "quick", "run.sh");
     let _ = processes.reconcile(std::slice::from_ref(&spec));
     assert!(wait_for(&tree.join("quick/runs")));
-    std::thread::sleep(Duration::from_millis(200));
+    // 等子进程**真的退出**再 reconcile（固定 200ms 在并行负载下不够，
+    // 会把「仍在跑」当成「已存在」，后续 5s 也等不到第二次启动）。
+    let exited = Instant::now() + Duration::from_secs(5);
+    while !processes.running_ids().is_empty() && Instant::now() < exited {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let _ = processes.reconcile(std::slice::from_ref(&spec));
     let deadline = Instant::now() + Duration::from_secs(5);
     while read(&tree.join("quick/runs")).lines().count() < 2 && Instant::now() < deadline {
@@ -229,7 +238,9 @@ fn stop_kills_the_whole_process_group() {
         .expect("pid");
     assert!(Path::new("/proc").join(pid.to_string()).exists());
     let _ = processes.reconcile(&[]);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // 并行负载下 kill+reap 可能超过 5s（本机全量门禁见过一次）；给足窗口，
+    // 仍用轮询而不是固定 sleep。
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Path::new("/proc").join(pid.to_string()).exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -291,4 +302,45 @@ fn spawn_failures_are_translated_to_actionable_chinese() {
         unknown.contains("9999"),
         "未识别错误码要保留原文: {unknown}"
     );
+}
+
+/// 高负载下 fork 可能返回 EAGAIN（并行全量门禁曾出现 spawn 失败）：
+/// 同一份命令对有界重试，最终成功；非瞬时错误不重试、原文透传。
+#[cfg(unix)]
+#[test]
+fn transient_spawn_failure_is_retried_and_then_succeeds() {
+    let tree = Tree::new("retry");
+    tree.write_exec("demo/run.sh", "#!/bin/sh\nexit 0\n");
+    let spec = desired(&tree, "demo", "run.sh");
+    let attempts = std::cell::Cell::new(0u32);
+    let out = super::spawn_one_with(&spec, |cmd| {
+        attempts.set(attempts.get() + 1);
+        if attempts.get() <= 2 {
+            Err(std::io::Error::from_raw_os_error(11)) // EAGAIN
+        } else {
+            cmd.spawn()
+        }
+    })
+    .expect("两次瞬时失败后必须成功");
+    assert_eq!(attempts.get(), 3, "必须真的重试到第 3 次");
+    drop(out);
+}
+
+/// 非瞬时错误（ENOENT）不得重试。
+#[cfg(unix)]
+#[test]
+fn permanent_spawn_failure_is_not_retried() {
+    let tree = Tree::new("noretry");
+    tree.write_exec("demo/run.sh", "#!/bin/sh\nexit 0\n");
+    let spec = desired(&tree, "demo", "run.sh");
+    let attempts = std::cell::Cell::new(0u32);
+    let err = match super::spawn_one_with(&spec, |_cmd| {
+        attempts.set(attempts.get() + 1);
+        Err(std::io::Error::from_raw_os_error(2)) // ENOENT
+    }) {
+        Ok(_) => panic!("永久错误必须失败"),
+        Err(e) => e,
+    };
+    assert_eq!(attempts.get(), 1, "ENOENT 不得重试");
+    assert!(err.contains("启动失败"), "{err}");
 }

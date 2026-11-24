@@ -157,6 +157,91 @@ fn own_config_submits_and_reports_status() {
     );
     assert_eq!(w.status().pending, 1);
     assert_eq!(w.status().confirmed_version, 0);
+    // 未注入账本的宿主：ledger() 明确返回 None（不伪造逐笔终态）。
+    assert_eq!(w.ledger(), None);
+}
+
+/// M1R4：逐笔终态账本的三态/过窗判定（集中 helper，Mod 不必自行解释）。
+#[test]
+fn own_config_ledger_classifies_every_seq() {
+    let ledger = OwnConfigLedger {
+        // 单在飞：pending=1 时唯一合法的「下一笔」= 21。
+        pending: 1,
+        settled_upto: 20,
+        recent: vec![
+            OwnConfigSettlement {
+                seq: 18,
+                error: Some("磁盘只读".to_string()),
+            },
+            OwnConfigSettlement {
+                seq: 19,
+                error: None,
+            },
+            OwnConfigSettlement {
+                seq: 20,
+                error: None,
+            },
+        ],
+    };
+    assert_eq!(
+        ledger.outcome(18),
+        OwnConfigOutcome::Failed("磁盘只读".to_string())
+    );
+    assert_eq!(ledger.outcome(19), OwnConfigOutcome::Succeeded);
+    // 21 == settled_upto+1 且 pending=1：在飞。
+    assert_eq!(ledger.outcome(21), OwnConfigOutcome::InFlight);
+    // 22 更远：从未受理 → 不可追溯。
+    assert_eq!(ledger.outcome(22), OwnConfigOutcome::Untraceable);
+    // 17 <= settled_upto 且已出窗：不可追溯（不得猜成功/失败）。
+    assert_eq!(ledger.outcome(17), OwnConfigOutcome::Untraceable);
+}
+
+/// M1R4R：`InFlight` 只在「pending==1 且 seq == settled_upto+1」成立；
+/// 未来更远的号与 pending=0 的未来号都不可追溯（不得虚报在飞）。
+#[test]
+fn own_config_ledger_reports_inflight_only_for_the_next_pending_seq() {
+    // 默认（从未提交、无在飞）。
+    let empty = OwnConfigLedger::default();
+    assert_eq!(empty.outcome(1), OwnConfigOutcome::Untraceable);
+
+    // pending=0、settled_upto=17：18 是未来号但未被受理。
+    let idle = OwnConfigLedger {
+        pending: 0,
+        settled_upto: 17,
+        recent: Vec::new(),
+    };
+    assert_eq!(idle.outcome(18), OwnConfigOutcome::Untraceable);
+
+    // pending=1、settled_upto=17：只有 18 是在飞；19 更远 → 不可追溯。
+    let busy = OwnConfigLedger {
+        pending: 1,
+        settled_upto: 17,
+        recent: Vec::new(),
+    };
+    assert_eq!(busy.outcome(18), OwnConfigOutcome::InFlight);
+    assert_eq!(busy.outcome(19), OwnConfigOutcome::Untraceable);
+    // 已落定但出窗 → 不可追溯。
+    assert_eq!(busy.outcome(16), OwnConfigOutcome::Untraceable);
+}
+
+#[test]
+fn own_config_ledger_is_injected_through_new_with_ledger() {
+    let w = ModOwnConfig::new_with_ledger(
+        "desk-pet",
+        |_, _| Some(1),
+        |_| OwnConfigStatus::default(),
+        |id| {
+            assert_eq!(id, "desk-pet");
+            OwnConfigLedger {
+                pending: 1,
+                settled_upto: 0,
+                recent: Vec::new(),
+            }
+        },
+    );
+    let ledger = w.ledger().expect("账本已注入");
+    assert_eq!(ledger.outcome(1), OwnConfigOutcome::InFlight);
+    assert_eq!(w.status(), OwnConfigStatus::default());
 }
 
 #[test]

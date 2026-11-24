@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use live2d_ai_mod_director::motion_bias::MotionBias;
 use live2d_ai_runtime::motion_rate::MotionRate;
-use live2d_ai_runtime::performance::{PerformanceRuntime, RuleFallback, assemble, rules};
+use live2d_ai_runtime::performance::{PerformanceRuntime, RuleFallback, rules};
 use live2d_ai_runtime::settings::PerformanceSettings;
 
 /// `mods.json` 路径 = `live2d-ai.toml` 同目录（与 `cli_entry::mods_path_for_web` 同口径）。
@@ -237,6 +237,15 @@ pub fn merge_director_motion_config(
 pub fn build_performance_runtime(
     performance: &PerformanceSettings,
 ) -> Option<Arc<PerformanceRuntime>> {
+    build_performance_runtime_with(performance, &live2d_ai_runtime::secrets::lookup)
+}
+
+/// 注入式装配（M1R4R）：热重载传**候选** .env 的 lookup，保证同一次 reload
+/// 里主 client 与 performance client 用同一代密钥。
+pub fn build_performance_runtime_with(
+    performance: &PerformanceSettings,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<Arc<PerformanceRuntime>> {
     // 2026-10-08：整段表演层是显式 opt-in（见文件头注）。缺省关 = 二路按句清洗。
     if !performance.enabled {
         return None;
@@ -247,7 +256,8 @@ pub fn build_performance_runtime(
     }
     let allow: Vec<String> = rules::accepted_preset_ids();
     let rule: RuleFallback = Arc::new(rules::rule_cues_for_text);
-    let setup = assemble(performance, allow, Some(rule));
+    let setup =
+        live2d_ai_runtime::performance::assemble_with(performance, allow, Some(rule), lookup);
     if let Some(note) = setup.note.as_deref() {
         tracing::warn!(note, "表演层接管了但没接上：每轮回退到确定性规则层");
     }

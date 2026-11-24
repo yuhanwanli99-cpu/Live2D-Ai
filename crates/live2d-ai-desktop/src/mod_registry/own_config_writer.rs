@@ -10,7 +10,7 @@
 //! 本模块把这条路径收编为**宿主侧单写者**：
 //!
 //! - Mod 经 `ModServices.own_config`（mod-system 能力）提交**字段 patch**；
-//! - patch 进**有界**队列（满 / 关闭 → `submit` 返回 `false`，不阻塞 UI 线程）；
+//! - patch 进**有界**队列（满 / 关闭 / 单在飞被拒 → `submit` 返回 `None`，不阻塞 UI 线程）；
 //! - 唯一的后台 writer 线程消费队列：锁 registry →
 //!   [`ModRegistry::reload_config`]（内含 `merge_mod_config` 按键合并 +
 //!   原子写盘，保留其它 Mod / enabled / 未知键）→ 更新 per-Mod 状态
@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, Weak};
 
-use live2d_ai_mod_system::{ModOwnConfig, OwnConfigStatus};
+use live2d_ai_mod_system::{ModOwnConfig, OwnConfigLedger, OwnConfigSettlement, OwnConfigStatus};
 
 use super::ModRegistry;
 
@@ -54,6 +54,9 @@ type PatchMsg = (&'static str, u64, serde_json::Value);
 /// 强持 registry，否则 registry ⇄ writer 成环，宿主拆除后线程永不退出。
 type RegistryHandle = Weak<Mutex<ModRegistry>>;
 
+/// 终态保留窗：每个 Mod 保留最近 K 笔已落定提交的终态（M1R4 迟读判定）。
+const SETTLEMENT_RETENTION: usize = 16;
+
 /// per-Mod 写回状态。
 #[derive(Default)]
 struct ModWriteState {
@@ -62,6 +65,10 @@ struct ModWriteState {
     next_seq: u64,
     confirmed_version: u64,
     last_error: Option<String>,
+    /// M1R4：最近 K 笔已落定提交的终态（旧 → 新），迟读判定依据。
+    settlements: std::collections::VecDeque<OwnConfigSettlement>,
+    /// M1R4：已落定（成功或失败）的最高提交序号。
+    settled_upto: u64,
 }
 
 /// 宿主侧 Own Config Writer 服务（单写者；经 [`super::HostChannels`] 注入）。
@@ -141,10 +148,14 @@ impl OwnConfigWriter {
         let tx = self.tx.clone();
         let shared = Arc::clone(&self.shared);
         let status_shared = Arc::clone(&self.shared);
-        ModOwnConfig::new(
+        let ledger_shared = Arc::clone(&self.shared);
+        // M1R4R：`status()` 保持 M1R3 的三字段布局；逐笔终态走**追加式**
+        // `ledger()`（不新增 pub 字段 → 不构成破改、不升 MOD_API_VERSION）。
+        ModOwnConfig::new_with_ledger(
             mod_id,
             move |id, patch| submit_via(&tx, &shared, id, patch),
             move |id| status_via(&status_shared, id),
+            move |id| ledger_via(&ledger_shared, id),
         )
     }
 }
@@ -152,9 +163,8 @@ impl OwnConfigWriter {
 /// [`OwnConfigWriter::for_mod`] 的提交内核（自由函数：闭包不持 writer Arc）。
 ///
 /// **M1R3 单在飞**：`pending > 0`（该 Mod 已有一笔未决）时直接拒绝
-///（`None`，不分配序号）。这使 `confirmed_version == seq` 成为**确定**的
-/// 成功判定（见 mod-system `OwnConfigStatus::confirmed_version` 的合同）：
-/// UI 等 `pending == 0` 再比较即可，不需要提交历史。
+///（`None`，不分配序号）。逐笔判定一律走 `OwnConfigLedger::outcome(seq)`
+///（M1R4R 追加式 API）；`confirmed_version` 只表示「最近一次成功」。
 fn submit_via(
     tx: &SyncSender<PatchMsg>,
     shared: &Arc<Mutex<BTreeMap<&'static str, ModWriteState>>>,
@@ -170,8 +180,8 @@ fn submit_via(
     }
     let seq = st.next_seq.wrapping_add(1);
     if tx.try_send((mod_id, seq, patch)).is_err() {
-        // 队列满/关闭：**不消耗序号**——被拒的提交没有进入任何队列，
-        // 若消耗序号会让后续成功提交「凭空跳号」。
+        // 队列满/关闭：**不消耗序号**——被拒的提交没有进入任何队列；
+        // 序号只在真正入队时分配（`submit` 返回的 None 即「未受理」）。
         tracing::warn!(target: "mod", mod_id, "own_config 队列满或已关闭：patch 被拒绝");
         return None;
     }
@@ -192,6 +202,23 @@ fn status_via(
             pending: st.pending,
             confirmed_version: st.confirmed_version,
             last_error: st.last_error.clone(),
+        })
+        .unwrap_or_default()
+}
+
+/// [`OwnConfigWriter::for_mod`] 的逐笔终态账本内核（M1R4R；与 `status_via`
+/// 同源、同一次锁内读，二者不会互相矛盾）。
+fn ledger_via(
+    shared: &Arc<Mutex<BTreeMap<&'static str, ModWriteState>>>,
+    mod_id: &'static str,
+) -> OwnConfigLedger {
+    let shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+    shared
+        .get(mod_id)
+        .map(|st| OwnConfigLedger {
+            pending: st.pending,
+            settled_upto: st.settled_upto,
+            recent: st.settlements.iter().cloned().collect(),
         })
         .unwrap_or_default()
 }
@@ -233,10 +260,22 @@ fn writer_loop(
         let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
         let st = shared.entry(mod_id).or_default();
         st.pending = st.pending.saturating_sub(1);
+        // M1R4：每笔落定都进**终态保留窗**（旧 → 新，超窗丢最旧）——
+        // 跨提交迟读的可判定依据：单在飞下「#1 失败 → #2 成功」会把
+        // confirmed_version 推到 2，仅凭 confirmed/last_error 无法回答
+        // 「seq 1 成功了吗」；保留窗让消费方按 seq 查到自己的终态。
+        st.settled_upto = seq;
+        st.settlements.push_back(OwnConfigSettlement {
+            seq,
+            error: result.as_ref().err().cloned(),
+        });
+        while st.settlements.len() > SETTLEMENT_RETENTION {
+            st.settlements.pop_front();
+        }
         match result {
             Ok(()) => {
-                // M1R2：确认的是**本次提交的序号**（见 `submit_via`），
-                // 不是成功次数——跳号即失败痕迹。
+                // `confirmed_version` = **最近一次成功**的提交序号（不是成功
+                // 次数，也不是逐笔判定依据；逐笔看账本）。
                 st.confirmed_version = seq;
                 st.last_error = None;
             }
@@ -328,6 +367,9 @@ pub(crate) fn submit_global(mod_id: &'static str, patch: serde_json::Value) -> G
     }
 }
 
+#[cfg(test)]
+#[path = "own_config_writer_tests_late_read.rs"]
+mod late_read_tests;
 #[cfg(test)]
 #[path = "own_config_writer_tests_lifecycle.rs"]
 mod lifecycle_tests;

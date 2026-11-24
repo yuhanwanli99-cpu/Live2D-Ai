@@ -55,28 +55,37 @@ fn snapshot_tracks_voice_epoch_and_identity() {
     let hub = Arc::new(FrontendEventHub::new());
     assert_eq!(hub.snapshot(), FrontendSnapshot::default());
 
-    hub.publish(FrontendEventKind::VoiceStarted, 5, None, None);
-    let snap = hub.snapshot();
-    assert!(snap.voice_active);
-    assert_eq!(snap.epoch, 5);
-    assert_eq!(snap.last_seq, 1);
-    assert_eq!(snap.session, None);
-    assert_eq!(snap.turn, None);
-
+    // 身份只由权威 UserLine 建立（M1R4R）。
     hub.publish(
-        FrontendEventKind::NewEpoch,
-        6,
+        FrontendEventKind::UserLine {
+            text: "你好".to_string(),
+        },
+        5,
+        Some("s-b".to_string()),
+        Some(9),
+    );
+    hub.publish(
+        FrontendEventKind::VoiceStarted,
+        5,
         Some("s-b".to_string()),
         Some(9),
     );
     let snap = hub.snapshot();
+    assert!(snap.voice_active);
+    assert_eq!(snap.epoch, 5);
+    assert_eq!(snap.session.as_deref(), Some("s-b"));
+    assert_eq!(snap.turn, Some(9));
+    assert_eq!(snap.last_seq, 2);
+
     // NewEpoch = 收口事实：即使消费者没取到这条事件，快照也说「不再发声」；
-    // 身份（session/turn）随最近一次发布携带，溢出 resync 不丢上下文。
+    // 身份（session/turn）不因 NewEpoch(None,None) 被清除。
+    hub.publish(FrontendEventKind::NewEpoch, 6, None, None);
+    let snap = hub.snapshot();
     assert!(!snap.voice_active);
     assert_eq!(snap.epoch, 6);
     assert_eq!(snap.session.as_deref(), Some("s-b"));
     assert_eq!(snap.turn, Some(9));
-    assert_eq!(snap.last_seq, 2);
+    assert_eq!(snap.last_seq, 3);
 }
 
 /// 溢出契约：丢最旧、给 Overflow 告知、快照可 resync——
@@ -86,8 +95,17 @@ fn overflow_reports_loss_and_snapshot_resyncs() {
     let hub = Arc::new(FrontendEventHub::new());
     let rx = hub.subscribe(2);
 
-    // 容量 2：第 3 条发布时第 1 条（VoiceStarted）被挤掉。
-    hub.publish(FrontendEventKind::VoiceStarted, 9, None, Some(1)); // seq 1, 丢失
+    // 先用 UserLine 建立权威身份，再制造溢出。
+    hub.publish(
+        FrontendEventKind::UserLine {
+            text: "问".to_string(),
+        },
+        9,
+        None,
+        Some(1),
+    );
+    // 容量 2：后续 4 条里最旧两条会被挤掉。
+    hub.publish(FrontendEventKind::VoiceStarted, 9, None, Some(1)); // seq 2, 丢失
     hub.publish(
         FrontendEventKind::Sentence {
             text: "句".to_string(),
@@ -99,17 +117,18 @@ fn overflow_reports_loss_and_snapshot_resyncs() {
     hub.publish(FrontendEventKind::VoiceEnded, 9, None, Some(1)); // seq 3
 
     let first = rx.try_recv().expect("先结算溢出");
-    assert_eq!(first, FrontendEventItem::Overflow { lost: 1 });
+    assert_eq!(first, FrontendEventItem::Overflow { lost: 2 });
 
-    // 剩下两条旧事件按序出队（消费者已被提醒它们可能不完整）。
-    let FrontendEventItem::Event(e2) = rx.try_recv().expect("seq2") else {
-        panic!("应为事件")
-    };
-    assert_eq!(e2.seq, 2);
+    // 剩下两条旧事件按序出队（消费者已被提醒它们可能不完整）：
+    // 丢的是 seq1（UserLine）与 seq2（VoiceStarted）。
     let FrontendEventItem::Event(e3) = rx.try_recv().expect("seq3") else {
         panic!("应为事件")
     };
-    assert_eq!(e3.kind, FrontendEventKind::VoiceEnded);
+    assert_eq!(e3.seq, 3);
+    let FrontendEventItem::Event(e4) = rx.try_recv().expect("seq4") else {
+        panic!("应为事件")
+    };
+    assert_eq!(e4.kind, FrontendEventKind::VoiceEnded);
 
     // 权威 resync：VoiceStarted 确实丢了，但快照说 voice_active=false，
     // 且身份（本轮 turn）仍可恢复。
@@ -123,7 +142,37 @@ fn overflow_reports_loss_and_snapshot_resyncs() {
 fn long_overflow_still_leaves_a_resyncable_snapshot() {
     let hub = Arc::new(FrontendEventHub::new());
     let rx = hub.subscribe(2);
-    for i in 0..50u64 {
+    // 先由 UserLine 建立真实 Playing（否则 VoiceStarted 不算开嗓，测试是伪阳性）。
+    hub.publish(
+        FrontendEventKind::UserLine {
+            text: "问".to_string(),
+        },
+        0,
+        None,
+        Some(0),
+    );
+    hub.publish(FrontendEventKind::VoiceStarted, 0, None, Some(0));
+    {
+        // 消费到 Playing，确认前置成立。
+        while let Some(item) = rx.try_recv() {
+            if let FrontendEventItem::Event(ev) = item
+                && ev.kind == FrontendEventKind::VoiceStarted
+            {
+                break;
+            }
+        }
+    }
+    assert!(rx.snapshot().voice_active, "前置：真实进入 Playing");
+    for i in 1..50u64 {
+        // 真实序列：每轮由 UserLine 推进 turn，再有 VoiceStarted/Ended。
+        hub.publish(
+            FrontendEventKind::UserLine {
+                text: format!("第 {i} 轮"),
+            },
+            i,
+            None,
+            Some(i),
+        );
         hub.publish(FrontendEventKind::VoiceStarted, i, None, Some(i));
         hub.publish(FrontendEventKind::VoiceEnded, i, None, Some(i));
     }
@@ -286,7 +335,15 @@ fn concurrent_publishes_keep_seq_total_and_snapshot_monotonic() {
 #[test]
 fn stale_epoch_event_never_reopens_playing_or_rewrites_identity() {
     let hub = Arc::new(FrontendEventHub::new());
-    // 当前代：epoch 5、s5、turn 9，正在播放。
+    // 当前代：epoch 5、s5、turn 9，正在播放（身份由 UserLine 建立）。
+    hub.publish(
+        FrontendEventKind::UserLine {
+            text: "问".to_string(),
+        },
+        5,
+        Some("s5".to_string()),
+        Some(9),
+    );
     hub.publish(
         FrontendEventKind::VoiceStarted,
         5,
@@ -336,6 +393,14 @@ fn stale_epoch_event_never_reopens_playing_or_rewrites_identity() {
 fn stale_turn_event_is_ignored_by_snapshot() {
     let hub = Arc::new(FrontendEventHub::new());
     hub.publish(
+        FrontendEventKind::UserLine {
+            text: "问".to_string(),
+        },
+        2,
+        Some("s2".to_string()),
+        Some(8),
+    );
+    hub.publish(
         FrontendEventKind::VoiceStarted,
         2,
         Some("s2".to_string()),
@@ -366,6 +431,9 @@ fn stale_turn_event_is_ignored_by_snapshot() {
 
 /// `session=None`（全局桶）与 `turn=None`（主链未携带）都**不得清除**快照
 /// 已知的身份绑定。
+///
+/// M1R4：**缺 turn 事件在 turn 已绑定后不再开嗓**（无法证明属于当前轮），
+/// 也不得改写 session——最后一段断言从 M1R3 的「生效」翻转为「无效」。
 #[test]
 fn anonymous_event_keeps_known_identity() {
     let hub = Arc::new(FrontendEventHub::new());
@@ -381,7 +449,8 @@ fn anonymous_event_keeps_known_identity() {
     assert_eq!(snap.session.as_deref(), Some("s1"));
     assert_eq!(snap.turn, Some(3));
 
-    // 全局桶事件（session=None）：生效但不清 session。
+    // 全局桶事件（session=None、turn=Some 且等于当前轮）：生效但不清
+    // session——turn 可证当前，允许开嗓。
     hub.publish(FrontendEventKind::VoiceStarted, 1, None, Some(3));
     let snap = hub.snapshot();
     assert!(snap.voice_active);
@@ -391,7 +460,7 @@ fn anonymous_event_keeps_known_identity() {
         "全局桶不得清除 session"
     );
 
-    // 无 turn 事件：生效但不清 turn。
+    // 无 turn 事件：收口事实仍采纳（宁可错收口），但不清 turn。
     hub.publish(
         FrontendEventKind::VoiceEnded,
         1,
@@ -402,10 +471,14 @@ fn anonymous_event_keeps_known_identity() {
     assert!(!snap.voice_active);
     assert_eq!(snap.turn, Some(3), "turn 缺失不得清除已知 turn");
 
-    // 完全匿名（None/None）同上。
+    // 完全匿名（None/None）：**缺 turn 且 turn 已绑定**——无法证明属于
+    // 当前轮（M1R4）：不得开嗓、不得改写身份。
     hub.publish(FrontendEventKind::VoiceStarted, 1, None, None);
     let snap = hub.snapshot();
-    assert!(snap.voice_active);
+    assert!(
+        !snap.voice_active,
+        "缺 turn 无法证明当前轮：不得开嗓（M1R4）"
+    );
     assert_eq!(snap.session.as_deref(), Some("s1"));
     assert_eq!(snap.turn, Some(3));
 }

@@ -261,7 +261,28 @@ fn spawn_error_hint(raw: Option<i32>) -> Option<&'static str> {
 /// 不加参数（执行单 §23）、不 chmod（执行单 §24）、不传 .env / 密钥环境变量
 /// （执行单 §25）。失败时返回一句可直接展示的原因。
 #[allow(unsafe_code)] // pre_exec 是 unsafe：子进程只做一次 prctl（见文件头）。
+/// 瞬时资源错误（并行测试/高负载下 fork 可能 EAGAIN）：有界重试一次以上。
+fn is_transient_spawn_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::OutOfMemory
+    ) {
+        return true;
+    }
+    matches!(err.raw_os_error(), Some(11) | Some(12)) // EAGAIN / ENOMEM
+}
+
 fn spawn_one(spec: &DesiredSpawn) -> Result<TrackedProcess, String> {
+    spawn_one_with(spec, |command| command.spawn())
+}
+
+/// [`spawn_one`] 的可注入版本：`spawner` 只负责 `Command::spawn`（测试可模拟
+/// 瞬时失败）。**同一份命令**最多尝试 3 次，仅对 EAGAIN/ENOMEM 重试。
+#[allow(unsafe_code)] // pre_exec 是 unsafe：子进程只做一次 prctl（见文件头）。
+fn spawn_one_with(
+    spec: &DesiredSpawn,
+    mut spawner: impl FnMut(&mut Command) -> std::io::Result<std::process::Child>,
+) -> Result<TrackedProcess, String> {
     if !spec.program.is_absolute() {
         return Err("程序路径不是绝对路径（清单预检之后磁盘被改动？）".to_string());
     }
@@ -295,7 +316,18 @@ fn spawn_one(spec: &DesiredSpawn) -> Result<TrackedProcess, String> {
         // W5/W6：挂起创建（attach 前不跑）+ 独占控制台进程组（CTRL_BREAK 目标）。
         command.creation_flags(CHILD_CREATION_FLAGS);
     }
-    let child = command.spawn().map_err(spawn_failure_message)?;
+    let mut attempt = 0;
+    let child = loop {
+        attempt += 1;
+        match spawner(&mut command) {
+            Ok(child) => break child,
+            Err(e) if attempt < 3 && is_transient_spawn_error(&e) => {
+                tracing::warn!(error = %e, attempt, "子进程启动瞬时失败：重试");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(spawn_failure_message(e)),
+        }
+    };
     #[cfg(windows)]
     {
         // W5：先 attach（子进程仍挂起，拉不起孙进程）→ 再 resume。assign 失败时

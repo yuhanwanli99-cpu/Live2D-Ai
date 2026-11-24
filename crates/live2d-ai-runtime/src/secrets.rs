@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, RwLock};
 
 /// `.env` 快照。`None` = 还没读过（首次查找时惰性加载）。
-static SNAPSHOT: LazyLock<RwLock<Option<BTreeMap<String, String>>>> =
+pub(crate) static SNAPSHOT: LazyLock<RwLock<Option<BTreeMap<String, String>>>> =
     LazyLock::new(|| RwLock::new(None));
 
 /// **锚定**的 `.env` 路径（0.7.0 P1.4 收口）。`None` = 未锚定 → 旧行为 `<cwd>/.env`。
@@ -134,7 +134,7 @@ pub fn reset_anchor_for_test() {
 ///   （宁可少一个变量，也不要让一行手写错的内容变成半截 key）。
 ///
 /// 后出现的同名键覆盖先出现的（与 shell `source` 一致）。
-pub fn parse(text: &str) -> BTreeMap<String, String> {
+pub(crate) fn parse(text: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
         let line = line.trim();
@@ -178,27 +178,28 @@ pub fn is_valid_key(key: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// 读取 `.env` 并替换快照，返回键数量。
-///
-/// 文件不存在 = 空快照（**不是错误**：本地首次启动就没有 `.env`）。
-/// 读失败（权限等）→ `Err`，快照保持不变（不把好数据换成空）。
+/// 读取 `.env` 并替换快照，返回键数量（不存在 = 空快照；读失败保持旧快照）。
 pub fn refresh_from_disk() -> Result<usize, String> {
     refresh_from(env_file_path())
 }
 
 fn refresh_from(path: impl AsRef<Path>) -> Result<usize, String> {
-    let path = path.as_ref();
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("读取 {} 失败: {e}", path.display())),
-    };
-    let map = parse(&text);
+    let map = crate::secrets_candidate::read_snapshot_from_path(path.as_ref())?;
     let n = map.len();
-    if let Ok(mut g) = SNAPSHOT.write() {
-        *g = Some(map);
-    }
+    crate::secrets_candidate::commit_snapshot(map);
     Ok(n)
+}
+
+pub use crate::secrets_candidate::{commit_snapshot, lookup_with, read_snapshot_from_disk};
+
+/// 当前快照副本（用于「写 key 后 reload 失败」的回滚：引擎仍旧代）。
+pub fn current_snapshot() -> BTreeMap<String, String> {
+    snapshot()
+}
+
+/// 用先前的副本替换快照（回滚；与 [`current_snapshot`] 配对）。
+pub fn restore_snapshot(map: BTreeMap<String, String>) {
+    commit_snapshot(map);
 }
 
 /// 当前快照（首次调用会惰性加载一次）。

@@ -18,6 +18,17 @@ use l2d::format::MocVersion;
 use l2d::model::LoadedModel;
 use l2d::renderer::{FIXED_DT_60HZ, OffscreenRenderer};
 
+/// 串行锁（2026-11-22）：本套件 5 个用例都加载真实 Bai 资产并做离屏渲染，
+/// 并行执行时在多轮全量门禁里出现过 SIGSEGV（单线程 5/5 稳定）。原生渲染
+/// 器/大纹理在测试进程内不是并发安全的——这里把本**套件**串行化（其它
+/// test binary 不受影响），并用多轮全量门禁验证稳定性。不得用 `--ignored`
+/// 掩盖。
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 仓库内 Bai 皮套清单路径（相对本 crate 的 CARGO_MANIFEST_DIR）。
 const BAI_MODEL3: &str = "../../assets/models/bai/runtime/bai.model3.json";
 
@@ -45,6 +56,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 #[test]
 fn bai_package_loads_with_header_runtime_version_consistency() {
+    let _guard = serial();
     let Some(model3) = bai_model3_path() else {
         println!("SKIP: 未找到 Bai 真实资产 `{BAI_MODEL3}`（门控跳过）");
         return;
@@ -106,6 +118,7 @@ fn bai_package_loads_with_header_runtime_version_consistency() {
 
 #[test]
 fn bai_renders_256px_with_deterministic_hash_and_toleranced_geometry() {
+    let _guard = serial();
     let Some(model3) = bai_model3_path() else {
         println!("SKIP: 未找到 Bai 真实资产 `{BAI_MODEL3}`（门控跳过）");
         return;
@@ -192,6 +205,7 @@ fn bai_renders_256px_with_deterministic_hash_and_toleranced_geometry() {
 /// 被悄悄拨回开——表现为眨眼停着、头的 ±3° 又回来。
 #[test]
 fn idle_switch_survives_model_reload() {
+    let _guard = serial();
     let Some(model3) = bai_model3_path() else {
         println!("SKIP: 未找到 Bai 真实资产 `{BAI_MODEL3}`（门控跳过）");
         return;
@@ -238,6 +252,7 @@ fn idle_switch_survives_model_reload() {
 /// 逐字相同 → 与 0.4.x 的精确写入逐值一致（行为不变）。
 #[test]
 fn binder_wires_standard_names_to_actual_bai_ids() {
+    let _guard = serial();
     let Some(model3) = bai_model3_path() else {
         println!("SKIP: 未找到 Bai 真实资产 `{BAI_MODEL3}`（门控跳过）");
         return;
@@ -299,6 +314,7 @@ fn binder_wires_standard_names_to_actual_bai_ids() {
 /// 到渲染核心的写参数入口。
 #[test]
 fn adapter_override_and_report_reach_the_core() {
+    let _guard = serial();
     let Some(model3) = bai_model3_path() else {
         println!("SKIP: 未找到 Bai 真实资产 `{BAI_MODEL3}`（门控跳过）");
         return;

@@ -30,6 +30,14 @@
 //! 默认不可用」的形式落地——不改任何既有 trait 语义、不破坏既有 Mod 的
 //! `create(services, config)` 调用，故**不升** `MOD_API_VERSION`；后续若发生
 //! 不兼容契约变化仍按仓库规则升版。
+//!
+//! M1R4（2026-11-22）保持同一纪律：Own Config 的逐笔终态以**追加式** API
+//! 提供（[`OwnConfigLedger`] / [`OwnConfigOutcome`] / `ModOwnConfig::ledger`
+//! / `ModOwnConfig::new_with_ledger`），`OwnConfigStatus` 的字段布局回到
+//! M1R3 的三字段——不新增 pub 字段、不破坏外部结构体字面量构造，因此本
+//! crate **仍不需要**升 `MOD_API_VERSION`。Frontend 的身份判定属于 M1 内
+//! 尚未对外发布的语义（唯一消费者 D 仓按 full SHA 锁定并同步更新），事件
+//! 类型 / 有界队列 / resync 等已公开形状未变。
 
 pub mod capabilities;
 pub mod descriptor;
@@ -47,7 +55,8 @@ pub mod topics;
 
 pub use capabilities::{
     ModAppLauncher, ModModelCatalog, ModOwnConfig, ModPlayback, ModSpeechRecognizer, ModelCatalog,
-    ModelCatalogEntry, OwnConfigStatus, PlaybackReading, SpeechAudio, SpeechError, SpeechRequest,
+    ModelCatalogEntry, OwnConfigLedger, OwnConfigOutcome, OwnConfigSettlement, OwnConfigStatus,
+    PlaybackReading, SpeechAudio, SpeechError, SpeechRequest,
 };
 pub use descriptor::{ModDescriptor, ModId};
 pub use error::ModError;

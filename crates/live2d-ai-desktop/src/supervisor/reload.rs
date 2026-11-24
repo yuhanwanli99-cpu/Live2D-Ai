@@ -14,7 +14,9 @@ use live2d_ai_runtime::{AppSettings, ConversationConfig, ConversationEngine, Ope
 use crate::app_event::AppEvent;
 
 use super::dialogue_history;
-use super::performance_wiring::{build_performance_runtime, load_motion_bias, load_motion_rate};
+use super::performance_wiring::{
+    build_performance_runtime_with, load_motion_bias, load_motion_rate,
+};
 use super::{Emit, PerformanceStatsSlot};
 
 /// 从磁盘最新配置构造新的 [`OpenAiClient`] + [`ConversationConfig`]（热重载核心）。
@@ -35,22 +37,38 @@ fn rebuild_engine_from_config(
         ConversationConfig,
         Option<Arc<PerformanceRuntime>>,
         Option<Arc<SentenceCleaner>>,
+        AppSettings,
     ),
     String,
 > {
-    // 1) 读盘 + 解析。
+    // 0) **先刷新 `.env` 密钥快照，再解析配置**（M1R4R）。
+    //
+    // 旧的调用顺序是「reload → 成功后才刷新快照」：引擎在 rebuild 时用
+    // `secrets::lookup` 读到的还是旧 key，随后 watcher 的 post_reload 把快照
+    // 换成新 key 并刷新桌宠桥——于是 supervisor（旧 key）与 HOST（新 key）
+    // 落在**不同代配置**上。现在密钥快照在引擎解析之前刷新：rebuild 与
+    // 其后的宿主刷新读的是同一份新快照；刷新失败直接判 reload 失败
+    // M1R4R：**候选密钥快照**——先用它解析，等 client 构造成功后才提交。
+    //
+    // 旧实现先 `refresh_from_disk()` 全局提交，再解析 TOML/URL/client：后续
+    // 任一步失败时引擎仍是旧配置，而 `secrets::lookup` 已是新 key（跨代）。
+    // 现在失败路径全局快照保持旧一代（旧引擎 + 旧 key）。
     let settings =
         AppSettings::load_from_path(config_path).map_err(|e| format!("读取/解析配置失败: {e}"))?;
-    // 2) 解析环境变量（用生产 lookup，与 chat 装配同语义）。
+    let candidate = live2d_ai_runtime::secrets::read_snapshot_from_disk()
+        .map_err(|e| format!("读取 .env 密钥失败: {e}"))?;
+    // 解析环境变量（候选快照 > 进程环境，与运行期 lookup 同序）。
     let resolved = settings
-        .resolve_with(live2d_ai_runtime::secrets::lookup)
+        .resolve_with(|name| live2d_ai_runtime::secrets::lookup_with(&candidate, name))
         .map_err(|e| format!("配置解析失败（URL/环境变量名）: {e}"))?;
-    // 3) 构造新 client。
+    // 构造新 client（最后一个可失败步骤）。
     let client = OpenAiClient::new(resolved.llm.clone(), resolved.tts.clone())
         .map_err(|e| format!("构建 LLM/TTS 客户端失败: {e}"))?;
     // 整段表演层（T8；2026-10-08 起显式 opt-in）：开关 = `[performance].enabled`，
     // 端点只读 `[performance]` 自己（导演 Mod 的二路端点已于 rc4 删除）。
-    let performance = build_performance_runtime(&resolved.performance);
+    let performance = build_performance_runtime_with(&resolved.performance, &|name| {
+        live2d_ai_runtime::secrets::lookup_with(&candidate, name)
+    });
     // 核心第二路按句清洗（**常驻**；单一 cue 写者）：端点/模型/密钥恒来自一路，
     // 表演倾向 / 动作频率只读 mods.json 的 `mods.director.config.{motion_bias,motion_rate}`
     // 两个既有键（缺省平常 / 不增不减）。
@@ -58,7 +76,15 @@ fn rebuild_engine_from_config(
     let motion_bias = load_motion_bias(config_path);
     let motion_rate = load_motion_rate(config_path);
     let cleaner = build_sentence_cleaner(&client, &motion_bias, motion_rate);
-    Ok((client, resolved.conversation, performance, cleaner))
+    // 所有可失败步骤都已通过：**此时才提交**候选快照。
+    live2d_ai_runtime::secrets::commit_snapshot(candidate);
+    Ok((
+        client,
+        resolved.conversation,
+        performance,
+        cleaner,
+        settings,
+    ))
 }
 
 /// 二路清洗装配（唯一装配点；启动与热重载共用）。
@@ -105,6 +131,7 @@ pub(crate) fn build_sentence_cleaner(
 ///
 /// `reload_pending: Some(&AtomicBool)` 时**消费**标志：成功读置 false；
 /// 读置 false 后**才**执行 rebuild（避免在 idle select 之外做无谓 IO）。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_reload(
     engine: &mut ConversationEngine,
     config_path: Option<&str>,
@@ -112,6 +139,8 @@ pub(super) fn apply_reload(
     performance_stats: &PerformanceStatsSlot,
     histories: &mut dialogue_history::DialogueHistories,
     emit: &Emit,
+    reload_coord: Option<&super::ReloadCoordinator>,
+    last_settings: Option<&Arc<std::sync::Mutex<Option<AppSettings>>>>,
 ) -> Result<(), String> {
     // 消费标志：仅在需要应用时才清。失败路径不重置——保留以便下次再试。
     let should_apply = reload_pending
@@ -120,12 +149,44 @@ pub(super) fn apply_reload(
     if !should_apply {
         return Ok(());
     }
+    // M1R4R：消费待处理代次（与上面的 swap 同期）。所有出口都必须 complete
+    // 该代次——等待者（PATCH / watcher）据此拿到确定结果。
+    let gen_id = reload_coord.and_then(super::ReloadCoordinator::claim);
+    let outcome = apply_reload_inner(
+        engine,
+        config_path,
+        performance_stats,
+        histories,
+        emit,
+        last_settings,
+    );
+    if let (Some(coord), Some(gen_id)) = (reload_coord, gen_id) {
+        // 成功时把**本代**解析结果一起按代记账（follow-up 只能取本代）。
+        let settings = if outcome.is_ok() {
+            last_settings.and_then(|slot| slot.lock().ok().and_then(|g| g.clone()))
+        } else {
+            None
+        };
+        coord.complete(gen_id, &outcome, settings);
+    }
+    outcome
+}
+
+/// [`apply_reload`] 的实际装配体（代次记账在外层，失败/成功都统一收口）。
+fn apply_reload_inner(
+    engine: &mut ConversationEngine,
+    config_path: Option<&str>,
+    performance_stats: &PerformanceStatsSlot,
+    histories: &mut dialogue_history::DialogueHistories,
+    emit: &Emit,
+    last_settings: Option<&Arc<std::sync::Mutex<Option<AppSettings>>>>,
+) -> Result<(), String> {
     let Some(path) = config_path else {
         tracing::debug!("Reload 收到但 config_path 未设置（web 模式 / 测试），no-op");
         return Ok(());
     };
     match rebuild_engine_from_config(path, emit) {
-        Ok((new_client, new_conversation, performance, cleaner)) => {
+        Ok((new_client, new_conversation, performance, cleaner, settings)) => {
             // 表演层 / 二路清洗与引擎同一份配置解析：热重载后说话人、cue 源、
             // 清洗模型一起换。
             let mut new_engine = ConversationEngine::new(new_client, new_conversation);
@@ -136,6 +197,14 @@ pub(super) fn apply_reload(
             histories.clear();
             if let Ok(mut slot) = performance_stats.lock() {
                 *slot = performance.map(|rt| rt.stats());
+            }
+            // M1R4R：把**本次成功装配的同一份解析结果**交给宿主快照使用
+            //（watcher 的 post_reload 不再二次读盘 → 不会出现 engine=A、
+            // StatusContext=B 的分代）。
+            if let Some(slot) = last_settings
+                && let Ok(mut g) = slot.lock()
+            {
+                *g = Some(settings);
             }
             tracing::info!(path, "热重载成功：已重建 LLM/TTS client（含表演层）");
             Ok(())

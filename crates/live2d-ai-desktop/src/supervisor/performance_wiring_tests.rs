@@ -378,3 +378,50 @@ fn load_reads_the_sibling_manifest_only() {
     assert_eq!(load_motion_bias(&toml_path), MotionBias::Eager);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// M1R4R：performance 的 `api_key_env` 必须走**注入的候选 lookup**，
+/// 不能读全局旧快照（否则单次 reload 会出现主 client=new、performance=old）。
+#[test]
+fn performance_uses_the_injected_lookup_not_the_global_snapshot() {
+    let _guard = crate::test_globals::lock();
+    let dir = std::env::temp_dir().join(format!("l2d-perf-lookup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let env_file = dir.join(".env");
+    let before = live2d_ai_runtime::secrets::anchored_env_file();
+    live2d_ai_runtime::secrets::anchor_env_file(&env_file).unwrap();
+    std::fs::write(&env_file, "L2D_PERF_KEY=old\n").unwrap();
+    live2d_ai_runtime::secrets::refresh_from_disk().unwrap();
+
+    let perf = PerformanceSettings {
+        enabled: true,
+        base_url: "http://127.0.0.1:1/v1".to_string(),
+        model: "m".to_string(),
+        api_key_env: Some("L2D_PERF_KEY".to_string()),
+        ..PerformanceSettings::default()
+    };
+
+    // 全局快照有 key → 生产构造能拿到。
+    let global = build_performance_runtime(&perf).expect("enabled");
+    assert!(global.api_key_configured(), "全局快照有 key");
+
+    // 注入候选 lookup（返回 None）：必须用它，不得回落到全局快照。
+    let injected = build_performance_runtime_with(&perf, &|_| None).expect("enabled");
+    assert!(
+        !injected.api_key_configured(),
+        "performance 必须使用注入的候选 lookup（全局旧 key 不得泄漏进来）"
+    );
+
+    match before {
+        Some(p) => {
+            let _ = live2d_ai_runtime::secrets::anchor_env_file(&p);
+        }
+        None => {
+            let _ = live2d_ai_runtime::secrets::anchor_env_file(
+                std::env::temp_dir().join("l2d-m1r4r-restored.env"),
+            );
+        }
+    }
+    let _ = live2d_ai_runtime::secrets::refresh_from_disk();
+    let _ = std::fs::remove_dir_all(&dir);
+}

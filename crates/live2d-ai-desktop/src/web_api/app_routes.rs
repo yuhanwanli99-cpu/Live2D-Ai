@@ -195,6 +195,18 @@ impl StatusContext {
     ///
     /// 与 PATCH 路径共用同一套口径（换快照 + `dev_mode` 跟随），避免两条更新
     /// 路径各写一份而漂移。
+    /// 安装**热重载成功时那份解析结果**（M1R4R：不再二次读盘）。
+    ///
+    /// 与 [`Self::refresh_from_disk`] 的差别：这里没有解析失败的可能，也不
+    /// 会读到「reload 之后用户又保存了一次」的更新内容——engine 与
+    /// StatusContext 因此永远是同一代。
+    pub fn install_from_reload(&self, updated: AppSettings) {
+        if updated.dev_mode != self.dev_mode() {
+            self.set_dev_mode(updated.dev_mode);
+        }
+        self.swap_settings(updated);
+    }
+
     pub fn refresh_from_disk(&self, config_path: &str) -> Result<(), String> {
         let updated = match AppSettings::load_from_path(config_path) {
             Ok(u) => u,

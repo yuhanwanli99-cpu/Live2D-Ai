@@ -275,7 +275,7 @@ fn submit_without_attach_still_queues_then_flushes() {
 }
 
 /// M1R2：`confirmed_version` 是**提交序号**而非成功次数——一次失败 + 一次
-/// 成功后，confirmed 跳到成功那笔的序号（跳号 = 失败痕迹），且失败那笔
+/// 成功后，`confirmed_version` = 最近一次成功的序号，且失败那笔
 /// 用**相等判定**能查出「未确认」。
 ///
 /// 失败模式：manifest 目录先设只读（#1 落盘必败），再解除只读（#2 成功）
@@ -308,10 +308,14 @@ fn confirmed_version_is_submission_sequence_with_gap_on_failure() {
         assert!(std::time::Instant::now() < deadline, "未在限期内报错");
         std::thread::sleep(Duration::from_millis(5));
     }
-    // 失败笔不推进确认：confirmed(0) != failed_seq(1) → 「#1 未落盘」。
+    // 失败笔不推进确认：confirmed_version 仍是 0；逐笔终态看账本。
     assert_ne!(cap.status().confirmed_version, failed_seq);
+    assert!(matches!(
+        cap.ledger().map(|l| l.outcome(failed_seq)),
+        Some(live2d_ai_mod_system::OwnConfigOutcome::Failed(_))
+    ));
 
-    // 解除只读 → #2 成功 → confirmed 跳到 2（跳号 = #1 失败痕迹）。
+    // 解除只读 → #2 成功 → confirmed_version = 2（最近一次成功）。
     std::fs::set_permissions(&ro, perms).unwrap();
     let ok_seq = cap.submit(serde_json::json!({"b": 2})).unwrap();
     assert_eq!(ok_seq, 2, "序号在入队时分配，不因失败重置/跳空");
@@ -319,13 +323,13 @@ fn confirmed_version_is_submission_sequence_with_gap_on_failure() {
     let st = cap.status();
     assert_eq!(st.confirmed_version, 2);
     assert_eq!(st.last_error, None);
-    // 相等判定口径：#2 == confirmed（已确认）；#1 != confirmed（未落盘）。
+    // 逐笔口径：#2 成功、#1 失败，两者都在账本里可查。
 }
 
-/// M1R2：被拒的提交**不消耗序号**——否则后续成功提交凭空跳号，被误读成
-/// 「中间有一笔失败落盘」。单在飞（M1R3）下队列满需要 64 个**不同** Mod
-/// 各一笔；第 65 笔（新 Mod）被拒（None）→ attach 消化 → 被拒的 Mod 下次
-/// 提交拿到 Some(1)，没有幻影跳号。
+/// M1R2：被拒的提交**不消耗序号**——序号只在真正入队时分配。
+/// 单在飞（M1R3）下队列满需要 64 个**不同** Mod 各一笔；第 65 笔（新 Mod）
+/// 被拒（None）→ attach 消化 → 被拒的 Mod 下次提交拿到 Some(1)，没有
+/// 幻影序号。
 #[test]
 fn rejected_submission_consumes_no_sequence_number() {
     let registry = registry_with_test_mod(serde_json::json!({}));
@@ -374,9 +378,10 @@ fn rejected_submission_consumes_no_sequence_number() {
 }
 
 /// 简易临时目录（tempfile 不在依赖里；复用 std + 唯一后缀）。
-struct TempDir(std::path::PathBuf);
+pub(super) struct TempDir(std::path::PathBuf);
+
 impl TempDir {
-    fn path(&self) -> &std::path::Path {
+    pub(super) fn path(&self) -> &std::path::Path {
         &self.0
     }
 }
@@ -386,7 +391,7 @@ impl Drop for TempDir {
     }
 }
 
-fn tempfile_dir() -> TempDir {
+pub(super) fn tempfile_dir() -> TempDir {
     let base = std::env::temp_dir().join(format!(
         "own-config-writer-{}-{:x}",
         std::process::id(),

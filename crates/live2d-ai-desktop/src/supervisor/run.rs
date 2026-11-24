@@ -22,8 +22,8 @@ use super::performance_wiring::{build_performance_runtime, load_motion_bias, loa
 use super::reload::{apply_reload, build_sentence_cleaner};
 use super::turn;
 use super::{
-    ActionFinishedFact, ControlCommand, Emit, ModEventSink, PerformanceStatsSlot, ReloadAck,
-    SayRequest, SupervisorConfig, root_apply,
+    ActionFinishedFact, ControlCommand, Emit, ModEventSink, PerformanceStatsSlot,
+    ReloadCoordinator, SayRequest, SupervisorConfig, root_apply,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -38,8 +38,9 @@ pub(super) async fn run_forever(
     mod_events: Option<ModEventSink>,
     session_scopes: SessionScopeStore,
     performance_stats: PerformanceStatsSlot,
-    // S-001（2026-10-16）：reload 结果的回话槽（谁真执行了 reload，谁回话）。
-    reload_ack: Arc<std::sync::Mutex<Option<ReloadAck>>>,
+    // S-001（2026-10-16）立、M1R4R 换代次：谁真执行了 reload，谁 complete 该代次。
+    reload_coord: Arc<ReloadCoordinator>,
+    last_settings: Arc<std::sync::Mutex<Option<live2d_ai_runtime::AppSettings>>>,
     // 3.0 队首第一片（2026-10-17）：一轮在飞标志（外部文本忙时合并用）。
     turn_in_flight: Arc<std::sync::atomic::AtomicBool>,
     // 2026-11-16（热槽记忆 M2/M3）：主链热槽（与 handle 共用同一个句柄）。
@@ -112,15 +113,16 @@ pub(super) async fn run_forever(
                     // 热重载：仅在空闲态（`run_one_turn` 不在飞）处理；
                     // 失败保留旧 client 继续运行，旧 engine 不会被破坏。
                     // S-001：结果回给等待中的 HTTP 请求（没有等待者就 no-op）。
-                    let outcome = apply_reload(
+                    let _outcome = apply_reload(
                         &mut engine,
                         config_path.as_deref(),
                         Some(reload_pending.as_ref()),
                         &performance_stats,
                         &mut histories,
                         &emit,
+                        Some(&reload_coord),
+                        Some(&last_settings),
                     );
-                    super::reply_reload(&reload_ack, &outcome);
                 }
             },
             fact = finish_rx.recv() => {
@@ -360,15 +362,16 @@ pub(super) async fn run_forever(
                     // 它会吞掉恰好落在收尾边界的 Quit，导致应用不退出）。
                     // S-001：在飞期间积压的 Reload 在这里落地——同样回话
                     // （请求可能还在等；超时走了的 try_send 失败即丢弃）。
-                    let outcome = apply_reload(
+                    let _outcome = apply_reload(
                         &mut engine,
                         config_path.as_deref(),
                         Some(reload_pending.as_ref()),
                         &performance_stats,
                         &mut histories,
                         &emit,
+                        Some(&reload_coord),
+                        Some(&last_settings),
                     );
-                    super::reply_reload(&reload_ack, &outcome);
                 }
                 None => quitting = true,
             },

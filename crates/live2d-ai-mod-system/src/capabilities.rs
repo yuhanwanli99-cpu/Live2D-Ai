@@ -222,6 +222,75 @@ impl ModModelCatalog {
 
 // -------------------------------------------------------------- OwnConfig
 
+/// 一笔**已落定**提交的终态（M1R4：跨提交迟读的可判定依据）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnConfigSettlement {
+    /// 提交序号（[`ModOwnConfig::submit`] 返回的那个）。
+    pub seq: u64,
+    /// `None` = 落盘成功；`Some(err)` = 失败原因。
+    pub error: Option<String>,
+}
+
+/// 一笔提交的**终态判定**（M1R4：集中 helper，Mod 不必自行解释字段）。
+///
+/// `InFlight` 只在单在飞合同下唯一合法的「下一笔」上成立；未来更远的号
+/// 从未被受理，归入 `Untraceable`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnConfigOutcome {
+    /// 已落盘成功。
+    Succeeded,
+    /// 已落定失败（附宿主给出的原因）。
+    Failed(String),
+    /// 尚未落定（在飞；单在飞下 `pending == 1`）。
+    InFlight,
+    /// **结果不可追溯**：包括已落定但出了保留窗的旧号，也包括未来号 /
+    /// 从未受理的号（`pending==0` 时的任何未来号、pending 时隔着更远的号）。
+    /// 消费方应回读当前配置自校，不得猜测成功或失败。
+    Untraceable,
+}
+
+/// 逐笔提交终态账本（M1R4：**追加式** API——不改 [`OwnConfigStatus`] 的
+/// 既有布局，故不需要破改升版）。
+///
+/// 为什么不能只看 [`OwnConfigStatus`]：`confirmed_version` 是「最近一次
+/// **成功**落盘的序号」，在「#1 失败 → #2 成功」之后等于 2，仅凭
+/// `confirmed_version=2 / pending=0 / last_error=None` 无法回答「#1 成功
+/// 了吗」（它与「#1 成功 #2 成功」的终态完全一致）。本账本按 seq 保留
+/// 最近 K 笔（宿主实现 K = 16）终态，让迟读**可判定**。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OwnConfigLedger {
+    /// 已入队、尚未落定的 patch 数（单在飞：0 或 1）。
+    pub pending: u32,
+    /// 已落定（成功**或**失败）的最高提交序号。
+    pub settled_upto: u64,
+    /// 最近 K 笔已落定提交的终态（按落定顺序，旧 → 新）。
+    pub recent: Vec<OwnConfigSettlement>,
+}
+
+impl OwnConfigLedger {
+    /// 按提交序号判定终态（**唯一推荐入口**）：
+    ///
+    /// - 在 `recent` 内 → 该行即终态；
+    /// - `pending == 1 && seq == settled_upto + 1` → **在飞**（单在飞合同下
+    ///   唯一合法的「下一笔」）；
+    /// - 其余 → **不可追溯**：包括已出窗的历史号，也包括 `pending == 0`
+    ///   时的任何未来号（从未受理——`submit` 当时已返回 `None`）以及
+    ///   pending 时隔着更远的号（不可能被受理）。不得把它们虚报成在飞。
+    pub fn outcome(&self, seq: u64) -> OwnConfigOutcome {
+        if let Some(row) = self.recent.iter().find(|s| s.seq == seq) {
+            return match &row.error {
+                None => OwnConfigOutcome::Succeeded,
+                Some(e) => OwnConfigOutcome::Failed(e.clone()),
+            };
+        }
+        if self.pending == 1 && seq == self.settled_upto + 1 {
+            OwnConfigOutcome::InFlight
+        } else {
+            OwnConfigOutcome::Untraceable
+        }
+    }
+}
+
 /// Own Config Writer 的可观测状态（「实时显示」与「最终确认」可区分）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OwnConfigStatus {
@@ -229,13 +298,15 @@ pub struct OwnConfigStatus {
     ///
     /// M1R3 起**单在飞**：每个 Mod 同时最多一笔未决提交，取值只可能是
     /// 0 或 1——`pending == 1` 时新 `submit` 会被拒绝（UI 应合并字段或等
-    /// 这笔落定）。这保证了 `confirmed_version` 的判定是**确定**的。
+    /// 这笔落定）。
     pub pending: u32,
-    /// 最近一次**成功落盘**的提交序号（M1R3：单在飞合同下的确定语义：
-    /// 「我提交的 seq 是否成功」= 等 `pending == 0` 后比较
-    /// `confirmed_version == seq`——相等即成功；不等即失败（`last_error`
-    /// 有原因）。旧「多笔在飞 + 跳号推断」合同废弃：它无法区分
-    /// 「#1 成功 #2 成功」与「#1 失败 #2 成功」两种终态。
+    /// 最近一次**成功落盘**的提交序号（0 = 从未成功）。
+    ///
+    /// 只描述「最近一次成功」，**不是**逐笔提交的判定依据：「#1 失败 →
+    /// #2 成功」会把它推到 2，仅凭本字段无法回答「seq 1 成功了吗」。
+    /// 逐笔终态一律用 [`ModOwnConfig::ledger`] 的
+    /// [`OwnConfigLedger::outcome`]（`confirmed_version` 不得当作提交 ID
+    /// 序列或成功次数）。
     pub confirmed_version: u64,
     /// 最近一次失败原因（`None` = 无失败 / 无记录）。
     ///
@@ -251,7 +322,7 @@ pub struct OwnConfigStatus {
 /// 原子写盘并同步 registry 内存。**不得**写 `live2d-ai.toml`（那是
 /// [`crate::services::ModSettingsApplier`] 的地盘）。
 ///
-/// `submit` 只做入队（有界；满 / 通道关闭返回 `false`）——**不**在 UI 线程
+/// `submit` 只做入队（有界；满 / 通道关闭 / 单在飞被拒 → 返回 `None`）——**不**在 UI 线程
 /// 同步等 registry 锁；结果经 [`Self::status`] 异步观测。
 #[derive(Clone)]
 pub struct ModOwnConfig {
@@ -261,6 +332,9 @@ pub struct ModOwnConfig {
     #[allow(clippy::type_complexity)]
     submit_fn: Option<Arc<dyn Fn(&'static str, serde_json::Value) -> Option<u64> + Send + Sync>>,
     status_fn: Option<Arc<dyn Fn(&'static str) -> OwnConfigStatus + Send + Sync>>,
+    /// M1R4：逐笔终态账本（**追加式**能力——未注入时 `ledger()` 返回
+    /// `None`，既有 [`Self::status`] 行为不变）。
+    ledger_fn: Option<Arc<dyn Fn(&'static str) -> OwnConfigLedger + Send + Sync>>,
 }
 
 impl ModOwnConfig {
@@ -270,10 +344,14 @@ impl ModOwnConfig {
             mod_id: None,
             submit_fn: None,
             status_fn: None,
+            ledger_fn: None,
         }
     }
 
     /// 由宿主注入（绑定 mod_id；见宿主侧 OwnConfigWriter 的 `for_mod`）。
+    ///
+    /// 不注入账本（[`Self::ledger`] 返回 `None`）——既有调用点与既有行为
+    /// 逐字不变。需要逐笔终态判定的宿主用 [`Self::new_with_ledger`]。
     pub fn new(
         mod_id: &'static str,
         submit_fn: impl Fn(&'static str, serde_json::Value) -> Option<u64> + Send + Sync + 'static,
@@ -283,6 +361,22 @@ impl ModOwnConfig {
             mod_id: Some(mod_id),
             submit_fn: Some(Arc::new(submit_fn)),
             status_fn: Some(Arc::new(status_fn)),
+            ledger_fn: None,
+        }
+    }
+
+    /// 同 [`Self::new`]，额外注入逐笔终态账本（M1R4，追加式 API）。
+    pub fn new_with_ledger(
+        mod_id: &'static str,
+        submit_fn: impl Fn(&'static str, serde_json::Value) -> Option<u64> + Send + Sync + 'static,
+        status_fn: impl Fn(&'static str) -> OwnConfigStatus + Send + Sync + 'static,
+        ledger_fn: impl Fn(&'static str) -> OwnConfigLedger + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            mod_id: Some(mod_id),
+            submit_fn: Some(Arc::new(submit_fn)),
+            status_fn: Some(Arc::new(status_fn)),
+            ledger_fn: Some(Arc::new(ledger_fn)),
         }
     }
 
@@ -296,11 +390,17 @@ impl ModOwnConfig {
     /// **单在飞合同**（M1R3）：每个 Mod 同时最多一笔未决提交——`status()`
     /// 的 `pending > 0` 时本调用返回 `None`（被拒，UI 应合并字段后重提，
     /// 或等这笔落定）。成功入队返回 `Some(seq)`（per-Mod 提交序号，从 1
-    /// 起；被拒不分配序号）。**确定性判定**：等 `pending == 0` 后比较
-    /// `status().confirmed_version == seq`——相等即已落盘，不等即本笔失败
-    ///（`last_error` 有原因）。
+    /// 起；被拒不分配序号）。
     ///
-    /// 入队不等于落盘；结果经 [`Self::status`] 异步观测。
+    /// **逐笔终态判定（M1R4，唯一正确口径）**：用 [`Self::ledger`] 的
+    /// [`OwnConfigLedger::outcome(seq)`]——在账本内返回成功 / 失败原因；
+    /// `pending==1 && seq==settled_upto+1` 才是在飞；其余未落定的号（含
+    /// pending=0 的未来号）与出窗号都是不可追溯（回读配置自校）。
+    /// **不要**再用「`confirmed_version == seq` 即成功」推断：该字段只是
+    /// 「最近一次成功」的序号，跨提交时无法区分「#1 失败 #2 成功」与
+    /// 「#1 成功 #2 成功」。
+    ///
+    /// 入队不等于落盘；结果经 [`Self::status`] / [`Self::ledger`] 异步观测。
     pub fn submit(&self, patch: serde_json::Value) -> Option<u64> {
         let (Some(id), Some(f)) = (self.mod_id, &self.submit_fn) else {
             return None;
@@ -308,12 +408,23 @@ impl ModOwnConfig {
         f(id, patch)
     }
 
-    /// 当前写回状态（pending / 确认版本 / 最近失败）。
+    /// 当前写回状态（pending / 最近成功序号 / 最近失败）。
+    ///
+    /// 逐笔终态不要从这里推断——用 [`Self::ledger`]。
     pub fn status(&self) -> OwnConfigStatus {
         let (Some(id), Some(f)) = (self.mod_id, &self.status_fn) else {
             return OwnConfigStatus::default();
         };
         f(id)
+    }
+
+    /// 逐笔提交终态账本；`None` = 宿主未提供该能力（此时只能看
+    /// [`Self::status`] 的「最近一次」信息，不得推断历史提交的终态）。
+    pub fn ledger(&self) -> Option<OwnConfigLedger> {
+        let (Some(id), Some(f)) = (self.mod_id, &self.ledger_fn) else {
+            return None;
+        };
+        Some(f(id))
     }
 }
 

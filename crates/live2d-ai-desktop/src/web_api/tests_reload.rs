@@ -267,7 +267,8 @@ fn config_watch_without_supervisor_broadcasts_one_error_frame() {
         bc,
     );
     // false = 本次事件时槽位里没有 supervisor（首跑窗口 / 动态装配之前）。
-    hook(false);
+    // M1R4R：钩子返回真实结果——坏 toml 必须如实报 Err（调用方据此不刷桥）。
+    assert!(hook(None).is_err(), "解析失败必须如实返回 Err");
 
     let raw = rx
         .try_recv()
@@ -317,13 +318,95 @@ fn config_watch_with_supervisor_does_not_broadcast() {
         tmp.to_string_lossy().into_owned(),
         bc,
     );
-    // true = 本次事件时槽位里有 supervisor（apply_reload 那条出口存在）。
-    hook(true);
+    // Some(handle) = 本次事件时槽位里有 supervisor（apply_reload 那条出口存在）。
+    // 用真实句柄：钩子只读 `last_reloaded_settings()`（此处为 None）→ 走读盘
+    // 失败分支，且 `had_supervisor` 为真，因此不广播。
+    let client = live2d_ai_runtime::OpenAiClient::new(
+        live2d_ai_runtime::LlmConfig::new("http://127.0.0.1:1/v1", "m"),
+        live2d_ai_runtime::TtsConfig::new("http://127.0.0.1:2/v1", "alloy"),
+    )
+    .expect("client");
+    let sup: std::sync::Arc<crate::supervisor::SupervisorHandle> =
+        std::sync::Arc::new(crate::supervisor::spawn_supervisor(
+            crate::supervisor::SupervisorConfig {
+                client,
+                conversation: live2d_ai_runtime::ConversationConfig::new("人设"),
+                capabilities: live2d_ai_core::ModelCapabilities::all(),
+                audio: None,
+                config_path: None,
+                mod_events: None,
+            },
+            |_ev| {},
+        ));
+    assert!(hook(Some(&sup)).is_err(), "解析失败必须如实返回 Err");
+    drop(sup);
     assert!(
         rx.try_recv().is_err(),
         "有 supervisor 时钩子不得广播（否则与 apply_reload 的帧重复）"
     );
 
+    let _ = std::fs::remove_file(&tmp);
+}
+
+/// M1R4R：reload 之后用户**又保存了一次**时，post_reload 必须安装
+/// **引擎刚用上的那一代**（同源），而不是再次读盘拿到更新内容——否则会
+/// 出现 engine=A、StatusContext=B。
+#[test]
+fn post_reload_installs_the_reloaded_generation_not_newer_disk() {
+    let mut on_disk = AppSettings::default();
+    on_disk.persona.system_prompt = "A".to_string();
+    on_disk.llm.base_url = "http://127.0.0.1:1/v1".to_string();
+    on_disk.llm.model = "test-model".to_string();
+    on_disk.tts.base_url = "http://127.0.0.1:2/v1".to_string();
+    on_disk.tts.voice = "alloy".to_string();
+    let tmp = write_tmp_config("post_same_source", &on_disk.to_toml_string());
+
+    let ctx = ServerContext::new(
+        AppSettings::default(),
+        tmp.to_string_lossy().into_owned(),
+        None,
+    );
+    let client = live2d_ai_runtime::OpenAiClient::new(
+        live2d_ai_runtime::LlmConfig::new("http://127.0.0.1:1/v1", "m"),
+        live2d_ai_runtime::TtsConfig::new("http://127.0.0.1:2/v1", "alloy"),
+    )
+    .expect("client");
+    let sup: std::sync::Arc<crate::supervisor::SupervisorHandle> =
+        std::sync::Arc::new(crate::supervisor::spawn_supervisor(
+            crate::supervisor::SupervisorConfig {
+                client,
+                conversation: live2d_ai_runtime::ConversationConfig::new("人设"),
+                capabilities: live2d_ai_core::ModelCapabilities::all(),
+                audio: None,
+                config_path: Some(tmp.to_string_lossy().into_owned()),
+                mod_events: None,
+            },
+            |_ev| {},
+        ));
+
+    // 引擎装配 A。
+    assert!(matches!(
+        sup.reload_reported(std::time::Duration::from_secs(5)),
+        Some(Ok(()))
+    ));
+    // reload 之后又保存 B（模拟第二次保存落在 post 之前）。
+    let mut newer = on_disk.clone();
+    newer.persona.system_prompt = "B".to_string();
+    std::fs::write(&tmp, newer.to_toml_string()).unwrap();
+
+    let (bc, _rx) = broadcaster_with_rx();
+    let hook = super::cli_entry::config_watch_post_reload(
+        Arc::clone(&ctx.status_ctx),
+        tmp.to_string_lossy().into_owned(),
+        bc,
+    );
+    assert!(hook(Some(&sup)).is_ok());
+    assert_eq!(
+        ctx.status_ctx.settings_snapshot().persona.system_prompt,
+        "A",
+        "必须安装引擎那一代（A），不得二次读盘拿到 B"
+    );
+    drop(sup);
     let _ = std::fs::remove_file(&tmp);
 }
 
@@ -347,7 +430,7 @@ fn config_watch_with_valid_toml_broadcasts_nothing() {
         tmp.to_string_lossy().into_owned(),
         bc,
     );
-    hook(false);
+    assert!(hook(None).is_ok(), "合法 toml 的快照刷新必须成功");
 
     assert!(rx.try_recv().is_err(), "合法 toml 不得广播任何帧");
     assert_eq!(
