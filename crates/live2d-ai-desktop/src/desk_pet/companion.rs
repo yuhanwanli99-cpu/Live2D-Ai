@@ -19,6 +19,8 @@ use super::win32::{GetDpiForSystem, GetDpiForWindow, Hwnd};
 
 pub struct Companion {
     events: mpsc::Receiver<PetEvent>,
+    /// D3（2026-11-25）：前端事实流订阅。窗开着才有订阅（没人订阅 = 不积累队列）。
+    frontend: Option<live2d_ai_mod_system::FrontendEventReceiver>,
     bubble: BubbleState,
     cache: TextCache,
     /// 用户句自己的文字栅格缓存，与 AI 句分开。
@@ -32,6 +34,7 @@ impl Companion {
     pub fn new(pet_hwnd: Hwnd) -> Self {
         Self {
             events: bridge::open_events(),
+            frontend: bridge::subscribe_frontend(),
             bubble: BubbleState::default(),
             cache: TextCache::new(),
             user_cache: TextCache::new(),
@@ -43,7 +46,20 @@ impl Companion {
     pub fn tick(&mut self, frame: &mut RgbaFrame) {
         let now = Instant::now();
 
-        // 1) 抽干 supervisor 送来的事实（顺序即发送顺序）。
+        // 0) D3：抽干前端事实流（hub 通道），转成气泡事实。
+        if let Some(rx) = &self.frontend {
+            while let Some(item) = rx.try_recv() {
+                match item {
+                    live2d_ai_mod_system::FrontendEventItem::Event(ev) => {
+                        bridge::publish_frontend_event(&ev);
+                    }
+                    // 溢出：本轮气泡允许丢（它只是展示面），按快照 resync 即可。
+                    live2d_ai_mod_system::FrontendEventItem::Overflow { .. } => {}
+                }
+            }
+        }
+
+        // 1) 抽干送进本线程的事实（顺序即发送顺序）。
         while let Ok(event) = self.events.try_recv() {
             match event {
                 PetEvent::Sentence(text) => {

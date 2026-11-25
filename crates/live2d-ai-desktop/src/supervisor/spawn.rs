@@ -120,9 +120,12 @@ fn spawn_supervisor_impl(
     let mod_events_for_emit = config.mod_events.clone();
     let emit: Emit = Arc::new(move |ev: AppEvent| {
         emit(ev.clone());
-        // 桌宠气泡只订阅「已交给合成的这一句 / 开始出声 / 出声结束」；
-        // 宠物窗没开时 publish 是 no-op（通道根本没分配）。
-        crate::desk_pet::bridge::publish_from_app_event(&ev);
+        // **桌宠不再从这里接线**（D3，2026-11-25）：核心 emit 闭包只允许
+        // 「对外 emit + Mod 事件桥」两个扇出点。桌宠气泡所需的事实由
+        // `desk_pet::bridge` 自己订阅 `FrontendEventHub` 获得——那条通道是
+        // 通用前端能力（`live2d-ai-mod-system` 的 `FrontendEvents`），不是为
+        // 某个 Mod 在核心里开的专用口子。往这里插回一行 `desk_pet::` 会让
+        // `supervisor/tests_emit_fanout.rs` 的扇出计数变红。
         if let Some(f) = &mod_events_for_emit
             && let Some((topic, payload)) = project_conversation_to_mod(&ev)
         {
@@ -188,3 +191,9 @@ fn spawn_supervisor_impl(
         hot_recall,
     }
 }
+
+// D3（2026-11-25）：本文件的 emit 扇出点护栏。
+// 挂在这里而不是 `supervisor.rs`——后者已顶死「源码 ≤500 行」硬线。
+#[cfg(test)]
+#[path = "tests_emit_fanout.rs"]
+mod tests_emit_fanout;

@@ -223,6 +223,10 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
         std::sync::Arc::new(move |text: String| sup.say(text)) as crate::desk_pet::bridge::SayFn
     });
     crate::desk_pet::bridge::install_host(pet_say, asr_key_for_pet);
+    // D3（2026-11-25）：窗侧改成订阅通用前端事件 hub（`FrontendEvents`），
+    // 不再由 supervisor 的 `emit` 闭包直连 `desk_pet::bridge`。注入点留在
+    // 宿主装配层——核心 `emit` 只允许「对外 emit + Mod 事件桥」两个扇出点。
+    crate::desk_pet::bridge::install_frontend_hub(std::sync::Arc::clone(&ctx.frontend_events_hub));
 
     // 3) 装配 ModRegistry（节点 E5，2026-08-30）：用静态编译的
     //    AVAILABLE_MOD_FACTORIES + manifest 配置；start_all() 启动 enabled Mod。

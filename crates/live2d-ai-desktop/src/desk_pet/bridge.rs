@@ -11,9 +11,12 @@
 //!   的现成函数，不打自己的 `/api/v1/voice/asr`。
 //! - **不新起播放器**：出声仍是桌面进程里那一路 cpal；这里只转发
 //!   「这句开始 / 这句结束」两个事实给气泡。
-//! - 只订阅四类 `AppEvent`：已交给合成的那一句（`TextDelta`，来源
-//!   `EngineEvent::SentenceVoiced`）、`VoiceStarted`、`VoiceEnded`、
-//!   `NewEpoch`（`/stop` 打断时也推进 epoch，用来立刻撤掉气泡）。
+//! - 只订阅四类**前端事实**：`Sentence`（= 已交给合成的那一句，来源
+//!   `TextDelta`/`EngineEvent::SentenceVoiced`）、`UserLine`、`VoiceStarted`、
+//!   `VoiceEnded` / `NewEpoch`（`/stop` 打断时也推进 epoch，用来立刻撤掉气泡）。
+//! - **D3（2026-11-25）**：这些事实从 `FrontendEventHub` 订阅获得，不再由
+//!   核心 `emit` 闭包直接调本模块。核心只允许「对外 emit + Mod 事件桥」
+//!   两个扇出点；窗侧走通用前端能力，与其它 Mod 同一条通路。
 
 // 非 Windows：宿主出口与窗线程通道都不装配，纯映射函数仍供单测使用。
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -21,8 +24,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
-use crate::app_event::{AppEvent, ConversationUiEvent};
+// D3（2026-11-25）：窗侧不再直接读 `AppEvent`（宿主的对话事件枚举）——
+// 改吃通用前端能力 `FrontendEvents` 的事实流，依赖方向只剩「Mod → 契约层」。
 use crate::audio::MouthSnapshot;
+use live2d_ai_mod_system::{FrontendEventHub, FrontendEventReceiver};
 
 /// 进程内「说一句话」的出口（启动期注入，等于 `SupervisorHandle::say`）。
 pub type SayFn = Arc<dyn Fn(String) -> bool + Send + Sync>;
@@ -60,6 +65,30 @@ static EVENT_TX: Mutex<Option<mpsc::Sender<PetEvent>>> = Mutex::new(None);
 static PLAYING: AtomicBool = AtomicBool::new(false);
 /// 当前 cpal facade 的实际输出快照；浏览器 / 无声卡时必须为 None。
 static MOUTH_SNAPSHOT: Mutex<Option<MouthSnapshot>> = Mutex::new(None);
+/// 宿主注入的通用前端事件 hub（D3，2026-11-25）。
+///
+/// 窗侧从它订阅事实流，**不再**由 supervisor 的 `emit` 闭包直连本模块。
+/// 与 [`HOST`] 同款：可替换，最新一次生效（动态装配/热重载后会重装）。
+static FRONTEND_HUB: Mutex<Option<Arc<FrontendEventHub>>> = Mutex::new(None);
+
+/// 宿主注入前端事件 hub（`cli_entry` 装配时调；可重复，最新一次生效）。
+pub fn install_frontend_hub(hub: Arc<FrontendEventHub>) {
+    match FRONTEND_HUB.lock() {
+        Ok(mut g) => *g = Some(hub),
+        Err(poisoned) => *poisoned.into_inner() = Some(hub),
+    }
+}
+
+/// 窗线程订阅前端事件：返回可轮询的接收端（窗没开就没人订阅 = 不积累队列）。
+///
+/// 容量取 256：气泡只关心最近若干句；溢出后 `FrontendEventItem::Overflow`
+/// 会如实告知，调用方按快照 resync（与 `FrontendEvents` 契约一致）。
+pub fn subscribe_frontend() -> Option<FrontendEventReceiver> {
+    FRONTEND_HUB
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|hub| hub.subscribe(256)))
+}
 
 /// 宿主注入（见 `web_api::cli_entry::run_web_mode` 与
 /// `web_api::supervisor_slot::ensure_after_patch`）。**可重复调用：最新一次
@@ -136,29 +165,31 @@ pub fn update_renderer(
     renderer.update(l2d::renderer::FIXED_DT_60HZ)
 }
 
-/// `AppEvent` → `PetEvent` 的纯映射（单测钉住；不碰全局状态）。
-#[must_use]
-pub fn map_app_event(event: &AppEvent) -> Option<PetEvent> {
-    let AppEvent::Conversation(inner) = event else {
-        return None;
-    };
-    match inner {
-        // SentenceVoiced 的 text 就是「已经交给合成的那一句」的上屏文本。
-        ConversationUiEvent::TextDelta { text, .. } => Some(PetEvent::Sentence(text.clone())),
-        // 2026-11-17 纠正版：用户句要进「输入消息」气泡与简易会话框。
-        ConversationUiEvent::UserLine { text, .. } => Some(PetEvent::UserLine(text.clone())),
-        ConversationUiEvent::VoiceStarted { .. } => Some(PetEvent::VoiceStarted),
-        ConversationUiEvent::VoiceEnded { .. } | ConversationUiEvent::NewEpoch { .. } => {
-            Some(PetEvent::VoiceEnded)
-        }
-        // 思考 / cue / 失败兜底都不进这扇窗。
-        _ => None,
+/// `FrontendEvent`（hub 通道）→ 宠物窗事实。
+///
+/// **D3（2026-11-25）起窗只吃这条路**：核心 `emit` 闭包不再直接调本模块
+///（那里只允许「对外 emit + Mod 事件桥」两个扇出点）。窗代码消费的是
+/// 通用前端能力 `FrontendEvents`，与其它 Mod 同一条通路。
+///
+/// 语义：`Sentence` 来自已交给合成的那一句、`UserLine` 来自本轮用户输入、
+/// `VoiceStarted` 来自开嗓；`VoiceEnded`/`NewEpoch` 都收口成 `VoiceEnded`
+///（`/stop` 打断也要撤气泡）。思考 / cue / 失败兜底都不进这扇窗。
+pub fn map_frontend_event(event: &live2d_ai_mod_system::FrontendEvent) -> Option<PetEvent> {
+    use live2d_ai_mod_system::FrontendEventKind;
+    match &event.kind {
+        FrontendEventKind::Sentence { text } => Some(PetEvent::Sentence(text.clone())),
+        FrontendEventKind::UserLine { text } => Some(PetEvent::UserLine(text.clone())),
+        FrontendEventKind::VoiceStarted => Some(PetEvent::VoiceStarted),
+        FrontendEventKind::VoiceEnded | FrontendEventKind::NewEpoch => Some(PetEvent::VoiceEnded),
     }
 }
 
-/// supervisor 的 `emit` 闭包每次发射后调一次；窗没开时是 no-op。
-pub fn publish_from_app_event(event: &AppEvent) {
-    let Some(mapped) = map_app_event(event) else {
+/// 把一条前端事件投给「已经开着的宠物窗」；窗没开时是 no-op。
+///
+/// 由窗线程自己的订阅泵调用（见 `companion.rs`），**不再**由 supervisor 的
+/// `emit` 闭包调用。
+pub fn publish_frontend_event(event: &live2d_ai_mod_system::FrontendEvent) {
+    let Some(mapped) = map_frontend_event(event) else {
         return;
     };
     match &mapped {
@@ -200,62 +231,49 @@ pub fn close_events() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use live2d_ai_mod_system::{FrontendEvent, FrontendEventKind};
 
-    fn delta(text: &str) -> AppEvent {
-        AppEvent::Conversation(ConversationUiEvent::TextDelta {
+    fn fact(kind: FrontendEventKind) -> FrontendEvent {
+        FrontendEvent {
+            seq: 1,
             epoch: 7,
-            ts_ms: 1,
-            sentence_seq: 2,
-            text: text.to_string(),
-        })
+            session: None,
+            turn: None,
+            kind,
+        }
     }
 
     #[test]
     fn only_the_voiced_sentence_and_voice_edges_reach_the_pet_window() {
         assert_eq!(
-            map_app_event(&delta("今天想聊点什么")),
+            map_frontend_event(&fact(FrontendEventKind::Sentence {
+                text: "今天想聊点什么".to_string()
+            })),
             Some(PetEvent::Sentence("今天想聊点什么".to_string()))
         );
         assert_eq!(
-            map_app_event(&AppEvent::Conversation(ConversationUiEvent::VoiceStarted {
-                epoch: 7
-            })),
+            map_frontend_event(&fact(FrontendEventKind::VoiceStarted)),
             Some(PetEvent::VoiceStarted)
         );
         assert_eq!(
-            map_app_event(&AppEvent::Conversation(ConversationUiEvent::VoiceEnded {
-                epoch: 7
-            })),
+            map_frontend_event(&fact(FrontendEventKind::VoiceEnded)),
             Some(PetEvent::VoiceEnded)
         );
         // /stop 推进 epoch；用它兜住「播到一半被打断」也要撤气泡。
         assert_eq!(
-            map_app_event(&AppEvent::Conversation(ConversationUiEvent::NewEpoch {
-                epoch: 8
-            })),
+            map_frontend_event(&fact(FrontendEventKind::NewEpoch)),
             Some(PetEvent::VoiceEnded)
         );
     }
 
     #[test]
-    fn user_line_feeds_the_input_bubble_but_reasoning_stays_out() {
-        let reasoning = AppEvent::Conversation(ConversationUiEvent::ReasoningDelta {
-            epoch: 7,
-            ts_ms: 1,
-            text: "内心独白".to_string(),
-        });
-        let user = AppEvent::Conversation(ConversationUiEvent::UserLine {
-            epoch: 7,
-            text: "用户说的".to_string(),
-            session: None,
-            turn: None,
-        });
+    fn user_line_feeds_the_input_bubble() {
         assert_eq!(
-            map_app_event(&user),
+            map_frontend_event(&fact(FrontendEventKind::UserLine {
+                text: "用户说的".to_string()
+            })),
             Some(PetEvent::UserLine("用户说的".to_string()))
         );
-        assert_eq!(map_app_event(&reasoning), None);
-        assert_eq!(map_app_event(&AppEvent::ShutdownReady), None);
     }
 
     /// 窗没开时 `publish` 不得 panic（这条通道本身也不该被分配）。
