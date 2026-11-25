@@ -381,7 +381,6 @@ fn user_line_emits_exactly_one_input_line_event() {
         7,
         "弹幕消息：吾***：（其实我今天也刷着来着）",
         Some("session-a"),
-        Some(1),
     );
 
     let events = collector.lock().expect("poison");

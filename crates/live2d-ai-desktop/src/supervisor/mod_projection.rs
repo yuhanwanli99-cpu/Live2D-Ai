@@ -69,24 +69,34 @@ pub(crate) struct FrontendFact {
 }
 
 /// 前端事件身份跟踪态（emit 包装方持有；`UserLine` 刷新，见模块头注）。
+///
+/// **D4（2026-11-25）**：`turn` 不再从主链事件读，而是本结构自己数。
+/// 理由——原实现为让前端拿到轮次身份，给主链事件枚举 `ConversationUiEvent::
+/// UserLine` 加了 `turn` 字段并透到 WS 帧 `turn_id`，而该字段在 Flutter 侧
+/// 实测 **0 处消费**。身份是**投影层**的事，不该改写主链事实。
+///
+/// 计数语义：每次 `UserLine` 自增一次，从 1 起——与 supervisor 的
+/// `TurnStarted` 计数同源同值（都是「本轮是第几轮」），但**互不依赖**。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct FrontendIdentity {
     pub turn: Option<u64>,
     pub session: Option<String>,
+    /// 已完成绑定的轮数（`UserLine` 到达时 +1，成为新 `turn`）。
+    pub turns_seen: u64,
 }
 
 pub(crate) fn project_conversation_to_frontend(ev: &AppEvent) -> Option<FrontendFact> {
     match ev {
+        // D4：`UserLine` 只给会话；**轮次由投影层自增**（见 `publish_frontend_event`）。
         AppEvent::Conversation(ConversationUiEvent::UserLine {
             epoch,
             text,
             session,
-            turn,
         }) => Some(FrontendFact {
             kind: FrontendEventKind::UserLine { text: text.clone() },
             epoch: *epoch,
             session: session.clone(),
-            turn: *turn,
+            turn: None,
         }),
         // TextDelta = 「该句语音已合成完毕、即将交给播放」的整句正文——
         // 对前端来说这就是一句 Sentence（文字与声音同拍）。
@@ -138,10 +148,12 @@ pub(crate) fn publish_frontend_event(
     };
     let mut id = identity.lock().unwrap_or_else(|e| e.into_inner());
     if matches!(fact.kind, FrontendEventKind::UserLine { .. }) {
-        *id = FrontendIdentity {
-            turn: fact.turn,
-            session: fact.session.clone(),
-        };
+        // D4：轮次在这里自增（不再从主链事件读）。`turns_seen` 跨轮保留，
+        // 所以切会话后仍单调，不会与旧轮的 turn 撞号。
+        id.turns_seen = id.turns_seen.saturating_add(1);
+        fact.turn = Some(id.turns_seen);
+        id.turn = fact.turn;
+        id.session = fact.session.clone();
     } else {
         fact.session = id.session.clone();
         fact.turn = id.turn;
@@ -220,13 +232,41 @@ mod tests_mod_projections {
             epoch: 4,
             text: "喂".to_string(),
             session: Some("s-9".to_string()),
-            turn: Some(12),
         });
         let fact = project_conversation_to_frontend(&ev).unwrap();
         assert_eq!(kind_str(&fact.kind), "user_line");
         assert_eq!(fact.epoch, 4);
         assert_eq!(fact.session.as_deref(), Some("s-9"));
-        assert_eq!(fact.turn, Some(12));
+        // D4（2026-11-25）：投影层**不**从事件读 turn——事件上没有这个字段了。
+        // 轮次由 `publish_frontend_event` 自增生成（见下一条断言）。
+        assert_eq!(fact.turn, None, "UserLine 不再携带轮次序号");
+    }
+
+    /// D4：轮次由投影层自增，**与主链事件无关**；跨轮单调、从 1 起。
+    #[test]
+    fn frontend_turn_is_generated_by_projection_not_by_the_event() {
+        let hub = std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::new());
+        let rx = hub.subscribe(16);
+        let identity = std::sync::Mutex::new(FrontendIdentity::default());
+        for text in ["第一轮", "第二轮", "第三轮"] {
+            let ev = AppEvent::Conversation(ConversationUiEvent::UserLine {
+                epoch: 1,
+                text: text.to_string(),
+                session: None,
+            });
+            publish_frontend_event(&hub, &ev, &identity);
+        }
+        let mut turns = Vec::new();
+        while let Some(item) = rx.try_recv() {
+            if let live2d_ai_mod_system::FrontendEventItem::Event(e) = item {
+                turns.push(e.turn);
+            }
+        }
+        assert_eq!(
+            turns,
+            vec![Some(1), Some(2), Some(3)],
+            "每次 UserLine 自增一次，从 1 起"
+        );
     }
 
     #[test]
@@ -309,7 +349,6 @@ mod tests_mod_projections {
                 epoch: 1,
                 text: "你好".to_string(),
                 session: Some("s-1".to_string()),
-                turn: Some(5),
             }),
             AppEvent::Conversation(ConversationUiEvent::VoiceStarted { epoch: 1 }),
             AppEvent::Conversation(ConversationUiEvent::VoiceEnded { epoch: 1 }),
@@ -321,7 +360,8 @@ mod tests_mod_projections {
         // 快照携带最近一次发布的身份（溢出 resync 不丢上下文）。
         let snap = hub.snapshot();
         assert_eq!(snap.session.as_deref(), Some("s-1"));
-        assert_eq!(snap.turn, Some(5));
+        // D4：turn 由投影层自增，首轮 = 1（不再从事件读 5）。
+        assert_eq!(snap.turn, Some(1));
 
         // 事件逐一携带身份：UserLine 自带；Voice 边沿由 identity 补齐。
         let items: Vec<_> = {
@@ -338,7 +378,8 @@ mod tests_mod_projections {
         };
         assert_eq!(ev0.kind.as_str(), "user_line");
         assert_eq!(ev0.session.as_deref(), Some("s-1"));
-        assert_eq!(ev0.turn, Some(5));
+        // D4：首轮 turn = 1（投影层自增，不再由事件携带）。
+        assert_eq!(ev0.turn, Some(1));
         let ev1 = match &items[1] {
             live2d_ai_mod_system::FrontendEventItem::Event(e) => e,
             _ => panic!("应为事件"),
@@ -349,7 +390,8 @@ mod tests_mod_projections {
             Some("s-1"),
             "VoiceStarted 必须带上 UserLine 锚定的会话身份"
         );
-        assert_eq!(ev1.turn, Some(5), "VoiceStarted 必须带上轮次身份");
+        // D4：VoiceStarted 由 identity 补齐轮次身份；首轮 = 1。
+        assert_eq!(ev1.turn, Some(1), "VoiceStarted 必须带上轮次身份");
     }
 
     /// 新一轮 UserLine 覆盖身份：旧轮事件不再混进新会话的标签。
@@ -363,7 +405,6 @@ mod tests_mod_projections {
                     epoch: 1,
                     text: "A 轮".to_string(),
                     session: Some("session-a".to_string()),
-                    turn: Some(1),
                 },
                 "user_line",
             ),
@@ -374,7 +415,6 @@ mod tests_mod_projections {
                     epoch: 2,
                     text: "B 轮".to_string(),
                     session: Some("session-b".to_string()),
-                    turn: Some(2),
                 },
                 "user_line",
             ),
