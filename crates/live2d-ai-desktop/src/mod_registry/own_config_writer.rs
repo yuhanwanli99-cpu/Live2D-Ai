@@ -336,6 +336,12 @@ pub(crate) fn uninstall_global() {
 /// 单测 / 非 web 上下文的合法状态（调用方可回退直写）；后者是**必须报错
 /// 的故障**——回退到非原子直写等于重新引入双写者（UI 线程读改写整份
 /// mods.json，与后台 writer 互相回滚）。
+///
+/// **S6（2026-11-25）起只有测试用**：它原本唯一的两个生产调用方是
+/// `desk_pet/manifest.rs` 的 `save_config` / `save_skin`（宿主为桌宠保存
+/// 配置）。桌宠搬进 Mod 后走通用能力 `ModOwnConfig`，这里就没人调了。
+/// 语义仍有价值（单写者的回归覆盖），故保留定义、门禁到测试。
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GlobalSubmit {
     /// 全局 writer 未安装（单测 / 非 web 上下文 / 宿主已拆除）：调用方可
@@ -349,6 +355,9 @@ pub(crate) enum GlobalSubmit {
 }
 
 /// 经全局单写者提交一份字段 patch（三分态见 [`GlobalSubmit`]）。
+///
+/// **S6 起只有测试用**（见 [`GlobalSubmit`] 的说明）。
+#[cfg(test)]
 pub(crate) fn submit_global(mod_id: &'static str, patch: serde_json::Value) -> GlobalSubmit {
     let writer = GLOBAL_WRITER
         .lock()

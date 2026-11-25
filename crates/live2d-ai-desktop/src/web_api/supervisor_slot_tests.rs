@@ -374,7 +374,7 @@ fn followup_stops_without_side_effects_after_shutdown() {
         let h = Arc::clone(&sup);
         status.set_performance_source(Box::new(move || h.performance_stats()));
     }
-    refresh_pet_host(&sup, &live2d_ai_runtime::AppSettings::default());
+    refresh_host_bridges(&sup, &live2d_ai_runtime::AppSettings::default());
 
     let gen_id = sup.register_reload_waiter_for_test();
     // stop 已置位（生产：begin_shutdown 在回收前调用）。

@@ -306,106 +306,37 @@ fn default_command_is_web_only_for_windows() {
     assert_eq!(parse_args(&args(&[])), Ok(Command::Info));
 }
 
-// ===== 0.4.3 rc.1：--desk-pet（隐含 --web；仅 Windows） =====
+// ===== S6（2026-11-25）：`--desk-pet` 已删除 =====
+//
+// 迁移前这里有 7 条测试，全部围绕 `Command::DeskPet` 变体与 `desk_pet_supported`
+// 纯函数。D1 迁移把窗搬进 Mod 后，`--desk-pet` **不再是产品能力**（它是「窗还
+// 住在宿主里」那段过渡期的未规范化入口），那 7 条测试的断言对象一起消失了。
+//
+// 但「删掉一个开关」本身需要被钉住：否则日后有人图省事把它加回来，会同时
+// 复活「宿主为单个 Mod 开专用启动参数」这条耦合。
 
-/// 纯函数两侧语义：Windows 上 `--desk-pet` = DeskPet，且**隐含** web（缺省端口）。
+/// `--desk-pet` 现在必须是**未知参数**（而不是悄悄接受、什么都不做）。
+///
+/// 逐字断言这条比「测试不存在」有价值：它明确表达了「这个开关已被有意移除」。
 #[test]
-fn desk_pet_implies_web_on_windows_with_default_port() {
-    assert_eq!(
-        parse_args_for("windows", &args(&["--desk-pet"])),
-        Ok(Command::DeskPet {
-            port: 18080,
-            dev_mode: false,
-        })
-    );
-}
-
-/// 与 `--http-port` / `--dev-mode` 可组合；显式 `--web` 不改变结果（顺序无关）。
-#[test]
-fn desk_pet_composes_with_http_port_dev_mode_and_web() {
-    assert_eq!(
-        parse_args_for(
-            "windows",
-            &args(&["--desk-pet", "--http-port", "19000", "--dev-mode"])
-        ),
-        Ok(Command::DeskPet {
-            port: 19000,
-            dev_mode: true,
-        })
-    );
-    assert_eq!(
-        parse_args_for("windows", &args(&["--desk-pet", "--web"])),
-        Ok(Command::DeskPet {
-            port: 18080,
-            dev_mode: false,
-        })
-    );
-    assert_eq!(
-        parse_args_for("windows", &args(&["--web", "--desk-pet", "--dev-mode"])),
-        Ok(Command::DeskPet {
-            port: 18080,
-            dev_mode: true,
-        })
-    );
-}
-
-/// 非 Windows：**用法错误**（退出码 2 那条路），中文含「仅 Windows」并说明当前
-/// 目标；消息**不是** "__help__"（否则 main.rs 会按 help 返回 0）。
-#[test]
-fn desk_pet_is_rejected_on_non_windows() {
-    for os in ["linux", "macos"] {
+fn desk_pet_flag_is_now_an_unknown_argument() {
+    for os in ["windows", "linux", "macos"] {
         let err = parse_args_for(os, &args(&["--desk-pet"]))
-            .expect_err("非 Windows 的 --desk-pet 必须是用法错误");
+            .expect_err("--desk-pet 已删除，任何目标都必须报未知参数");
         assert!(
-            err.message.contains("仅 Windows"),
-            "{os} 的错误消息必须含「仅 Windows」，实际: {}",
+            err.message.contains("未知参数"),
+            "{os} 应报未知参数，实际: {}",
             err.message
         );
         assert!(
-            err.message.contains(os),
-            "{os} 的错误应说明当前目标，实际: {}",
+            err.message.contains("--desk-pet"),
+            "错误消息应点名该参数，实际: {}",
             err.message
-        );
-        assert_ne!(
-            err.message, "__help__",
-            "必须是用法错误（退出码 2），不是 help（退出码 0）"
         );
     }
 }
 
-/// 真机锁（Linux / macOS）：不注入 OS，直接走 `parse_args`（读
-/// `std::env::consts::OS`）也必须被拒绝——证明 wrapper 真把目标 OS 传下去了。
-#[cfg(not(windows))]
-#[test]
-fn desk_pet_is_rejected_by_parse_args_on_this_host() {
-    let err =
-        parse_args(&args(&["--desk-pet"])).expect_err("本机（非 Windows）必须拒绝 --desk-pet");
-    assert!(err.message.contains("仅 Windows"), "{}", err.message);
-    assert_ne!(err.message, "__help__");
-}
-
-/// `desk_pet_supported` 只认 Windows（macOS / Linux 都 false）。
-#[test]
-fn desk_pet_supported_is_windows_only() {
-    assert!(super::desk_pet_supported("windows"));
-    assert!(!super::desk_pet_supported("linux"));
-    assert!(!super::desk_pet_supported("macos"));
-}
-
-/// `--desk-pet` 隐含 `--web` ⇒ 与 `--audio-smoke` 仍走现有互斥错误
-/// （互斥检查在「非 Windows 拒绝」之前；两种顺序都拒绝）。
-#[test]
-fn desk_pet_is_mutually_exclusive_with_audio_smoke() {
-    let err = parse_args_for("windows", &args(&["--desk-pet", "--audio-smoke"]))
-        .expect_err("--desk-pet 与 --audio-smoke 必须互斥");
-    assert!(err.message.contains("互斥"), "{}", err.message);
-    assert!(
-        parse_args_for("linux", &args(&["--audio-smoke", "--desk-pet"])).is_err(),
-        "顺序无关：非 Windows 上同样先命中互斥"
-    );
-}
-
-/// Windows 双击（无参数）仍是 Web 18080，**不开**宠物窗（0.4.3 不改缺省命令）。
+/// 缺省命令不受影响：Windows 双击仍是 `--web` 18080（窗不再由命令行开）。
 #[test]
 fn default_command_on_windows_stays_web_not_desk_pet() {
     assert_eq!(
@@ -424,19 +355,33 @@ fn default_command_on_windows_stays_web_not_desk_pet() {
     );
 }
 
-/// 用法文本必须出现 `--desk-pet`，并写明仅 Windows / 非 Windows 退出码 2。
+/// USAGE 不得再**推销** `--desk-pet`——但要能说明它已删除。
+///
+/// 判据不是「正文不含这七个字符」。说明「已经删了、改走启动器页」本身
+/// 有价值（用户按旧文档敲过这条命令，需要知道为什么现在不灵了）。所以
+/// 判据是：它**不出现在「选项:」那一节**，也就是不再被列为可用开关。
 #[test]
-fn usage_mentions_desk_pet() {
+fn usage_no_longer_advertises_desk_pet_as_an_option() {
+    let usage = super::USAGE;
+    let Some(options_start) = usage.find("选项:") else {
+        panic!("USAGE 必须有「选项:」小节");
+    };
+    let Some(notes_start) = usage.find("说明:") else {
+        panic!("USAGE 必须有「说明:」小节");
+    };
     assert!(
-        super::USAGE.contains("--desk-pet"),
-        "USAGE 必须说明 --desk-pet"
+        options_start < notes_start,
+        "USAGE 小节顺序：选项 在 说明 之前"
     );
+    let options = &usage[options_start..notes_start];
     assert!(
-        super::USAGE.contains("仅 Windows"),
-        "USAGE 必须写明仅 Windows"
+        !options.contains("--desk-pet"),
+        "「选项:」小节不得再把 --desk-pet 列为可用开关（删了却还列着比不删更糟）"
     );
+    // 说明里允许（且应该）保留「已删除」这一句，让按旧文档来的人有答案。
+    let notes = &usage[notes_start..];
     assert!(
-        super::USAGE.contains("退出码 2"),
-        "USAGE 必须写明非 Windows 退出码 2"
+        notes.contains("--desk-pet") && notes.contains("删除"),
+        "「说明:」小节应告诉用户 --desk-pet 已删除、改走启动器页"
     );
 }

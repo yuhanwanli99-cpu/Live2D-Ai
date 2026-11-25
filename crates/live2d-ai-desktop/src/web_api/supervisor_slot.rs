@@ -136,7 +136,7 @@ impl SupervisorSlot {
                         .last_reloaded_settings()
                         .unwrap_or_else(|| status_ctx.settings_snapshot());
                     status_ctx.install_from_reload(installed.clone());
-                    refresh_pet_host(&existing, &installed);
+                    refresh_host_bridges(&existing, &installed);
                     ApplyStatus::Applied
                 }
                 Some(Err(e)) => {
@@ -193,7 +193,7 @@ impl SupervisorSlot {
                 }
                 // M1R2：旧桌宠桥晚绑定收口——动态装配成功后**重装** pet
                 // host（启动时无配置 → 桥里是启动期的 `None`，到此被替换）。
-                refresh_pet_host(&handle, &status_ctx.settings_snapshot());
+                refresh_host_bridges(&handle, &status_ctx.settings_snapshot());
                 self.set(handle);
                 ApplyStatus::Applied
             }
@@ -296,7 +296,7 @@ fn spawn_settlement_followup(
                             if let Some(settings) = handle.reload_settings_for(gen_id) {
                                 // 安装前再确认 stop 未置位（Weak 之外还要显式状态）。
                                 status_ctx.install_from_reload(settings.clone());
-                                refresh_pet_host(&handle, &settings);
+                                refresh_host_bridges(&handle, &settings);
                                 #[cfg(test)]
                                 FOLLOWUP_SETTLED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                 tracing::info!(
@@ -358,28 +358,32 @@ fn h_end(handle: &Arc<SupervisorHandle>, gen_id: u64) {
     handle.end_settlement_followup(gen_id);
 }
 
-pub(crate) fn refresh_pet_host(
-    sup: &Arc<SupervisorHandle>,
-    settings: &live2d_ai_runtime::AppSettings,
+/// reload 收口时的宿主侧副作用（**S6 起不再有桌宠桥**）。
+///
+/// 迁移前这里叫 `refresh_pet_host`，正文是给桌面窗的桥重装 say 出口与 ASR
+/// 密钥。桌宠搬走后桥不存在了，但**这个调用点仍然有意义**：它标记「本次
+/// reload 的 Status 快照已收口到本代」，是 `FOLLOWUP_SETTLED` 与技术日志的
+/// 落点。所以保留调用点、去掉桌宠正文，而不是把整条收口逻辑删掉。
+///
+/// `settings` 参数保留：调用方手里正好有「引擎刚用上的那一份」，日后若有
+/// 其它晚绑定消费者要用，不必回去重读磁盘。
+pub(crate) fn refresh_host_bridges(
+    _sup: &Arc<SupervisorHandle>,
+    _settings: &live2d_ai_runtime::AppSettings,
 ) {
-    let sup_for_pet = Arc::clone(sup);
-    crate::desk_pet::bridge::install_host(
-        Some(
-            std::sync::Arc::new(move |text: String| sup_for_pet.say(text))
-                as crate::desk_pet::bridge::SayFn,
-        ),
-        crate::web_api::voice_asr::asr_key(settings),
-    );
+    // S6：原 `crate::desk_pet::bridge::install_host(...)` 已删除。
+    // Mod 能力经 `HostChannels` 晚绑定现取，不再需要「reload 后重装某个
+    // 具体 Mod 的桥」这一步——那是桌宠独有耦合的残留。
 }
 
-/// M1R3：file-watcher 用的宿主刷新钩子（`cli_entry` 装配；内部走
-/// [`refresh_pet_host`]）——外部修改配置触发的 reload 成功后刷新桌宠桥。
-pub(crate) fn pet_host_refresh_hook(
+/// file-watcher 用的宿主刷新钩子（`cli_entry` 装配；内部走
+/// [`refresh_host_bridges`]）——外部修改配置触发的 reload 成功后收口。
+pub(crate) fn host_refresh_hook(
     status_ctx: &Arc<StatusContext>,
 ) -> crate::web_api::file_watcher::HostRefreshHook {
     let status_ctx = Arc::clone(status_ctx);
     Box::new(move |sup: &Arc<SupervisorHandle>| {
-        refresh_pet_host(sup, &status_ctx.settings_snapshot());
+        refresh_host_bridges(sup, &status_ctx.settings_snapshot());
     })
 }
 

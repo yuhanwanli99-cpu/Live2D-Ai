@@ -244,10 +244,25 @@ mod tts_mode;
 // `merge_mod_config` 的既有调用点（`supervisor` / `web_api`）路径不变。
 pub use self::events::{merge_mod_config, mod_event_sink};
 pub use self::own_config_writer::OwnConfigWriter;
-// M1R：全局单写者安装点与旧 desk_pet 保存路径的入队入口（crate 内）。
-#[cfg(test)]
-pub(crate) use self::own_config_writer::uninstall_global;
-pub(crate) use self::own_config_writer::{GlobalSubmit, install_global, submit_global};
+// M1R：全局单写者安装点（crate 内）。
+//
+// **S6（2026-11-25）收窄**：`submit_global` / `GlobalSubmit` / `uninstall_global`
+// 原本还供「旧 desk_pet 保存路径」入队用——那是 `desk_pet/manifest.rs` 里
+// 直接调 `crate::mod_registry::submit_global(...)` 的那条路。桌宠搬进 Mod 后，
+// 它改用通用能力 `ModOwnConfig`（宿主注入的闭包），于是这三个符号在
+// **生产代码里已无调用方**，只剩测试还用。
+//
+// 所以它们降级为 `#[cfg(test)]` 而非删除：那些测试验的是**单写者本身**的
+// 语义（队列满拒绝、未安装回退、卸载后复位），与桌宠无关，删掉会丢覆盖。
+// 保留的入口不再被生产路径使用，这一点已在 clippy 的 dead-code 报告里核实。
+// `install_global` 是本模块唯一的**生产**入口：`cli_entry` 启动时装配全局单写者。
+pub(crate) use self::own_config_writer::install_global;
+//
+// **S6（2026-11-25）**：`submit_global` / `GlobalSubmit` / `uninstall_global`
+// 不再从这里重导出——它们在生产代码里已无调用方（旧 `desk_pet/manifest.rs`
+// 是唯一用户，桌宠改用通用能力 `ModOwnConfig` 后消失）。相关回归测试住在
+// `own_config_writer_tests_lifecycle.rs`，经 `use super::*;` 直接取，不需要
+// 这层重导出。
 
 #[cfg(test)]
 mod tests_host;

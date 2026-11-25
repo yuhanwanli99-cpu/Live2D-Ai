@@ -97,9 +97,10 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
         AppSettings::default()
     };
 
-    // 宠物窗按住说话：`[asr]` 钥匙在启动期解析一次（`.env` 快照上面刚刷新）。
-    // 没配钥匙时窗上的气泡会写明原因，且绝不会打上游。
-    let asr_key_for_pet = crate::web_api::voice_asr::asr_key(&settings);
+    // S6（2026-11-25）：原来这里把 `[asr]` 钥匙解析成 `asr_key_for_pet` 交给
+    // 桌面窗。现在桌宠是普通 Mod，它拿的是 `ModSpeechRecognizer` 能力句柄
+    // （见下方 `ModServices.with_speech(...)`），密钥明文**不再出宿主**。
+    // 因此这个变量已删除——少一个能泄漏密钥的中间站。
 
     // W7：dev_mode 优先级 = CLI flag > settings 文件 > 默认 false。
     // 用 `Option<bool>` 透传到 `StatusContext::new`：CLI 为 true 时强制覆盖；
@@ -215,18 +216,18 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
         None
     };
 
-    // 桌宠窗的唯一进程内出口：复用同一个 supervisor 句柄的 `say`，不新开
-    // HTTP 回路、不新起播放器（出声仍是桌面进程里已有的 cpal）。窗没开时
-    // `bridge` 不分配事件通道，也不会去抢麦克风。
-    let pet_say: Option<crate::desk_pet::bridge::SayFn> = supervisor_opt.as_ref().map(|sup| {
-        let sup = std::sync::Arc::clone(sup);
-        std::sync::Arc::new(move |text: String| sup.say(text)) as crate::desk_pet::bridge::SayFn
-    });
-    crate::desk_pet::bridge::install_host(pet_say, asr_key_for_pet);
-    // D3（2026-11-25）：窗侧改成订阅通用前端事件 hub（`FrontendEvents`），
-    // 不再由 supervisor 的 `emit` 闭包直连 `desk_pet::bridge`。注入点留在
-    // 宿主装配层——核心 `emit` 只允许「对外 emit + Mod 事件桥」两个扇出点。
-    crate::desk_pet::bridge::install_frontend_hub(std::sync::Arc::clone(&ctx.frontend_events_hub));
+    // S6（2026-11-25）：原来这里有 3 处 `crate::desk_pet::bridge::*` 注入
+    //（say 出口、ASR 密钥、前端事件 hub）。全部删除——
+    //
+    // 桌宠现在是普通 Mod，它要的能力**经 `HostChannels` 晚绑定注入**（见下方
+    // `web_host_channels` 与其下的 `ModServices.with_*` 七项）。这带来两个
+    // 实质区别，不是单纯搬家：
+    //
+    // 1. **密钥不再经过宿主的一个专用变量**：以前 `asr_key_for_pet` 把明文
+    //    解析出来传给桌面窗；现在宿主只注入 `ModSpeechRecognizer` 这个能力
+    //    闭包，密钥留在它的实现里，Mod 侧问的是「能用吗」而不是「密钥是什么」。
+    // 2. **晚绑定语义免费获得**：PATCH 动态装配 supervisor 后，Mod 下次取能力
+    //    就拿到新句柄（`HostChannels` 现取），不必再为窗单独维护一套重装路径。
 
     // 3) 装配 ModRegistry（节点 E5，2026-08-30）：用静态编译的
     //    AVAILABLE_MOD_FACTORIES + manifest 配置；start_all() 启动 enabled Mod。
@@ -306,7 +307,7 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
         );
         // M1R3：外部修改触发的 reload 成功路径上，同步刷新旧桌宠桥缓存的
         // pet_say / ASR key（与 PATCH 两条路径共用 refresh_pet_host）。
-        let host_refresh = crate::web_api::supervisor_slot::pet_host_refresh_hook(&ctx.status_ctx);
+        let host_refresh = crate::web_api::supervisor_slot::host_refresh_hook(&ctx.status_ctx);
         match crate::web_api::file_watcher::FileWatcher::watch_config(
             &config_path,
             supervisor_source,
@@ -570,21 +571,21 @@ pub(crate) fn build_web_supervisor(
     let audio: Option<Box<dyn crate::audio::PcmProducer>> = if server_audio {
         match AudioOutputFacade::open_default(resolved.tts.spec, Duration::from_millis(200)) {
             Ok(facade) => {
+                // S6：`desk_pet::bridge::install_mouth_snapshot` 已删除。
+                // 快照现在只喂通用的 `ModPlayback` 能力——任何 Mod 都能读，
+                // 而不是只有桌宠能从宿主的一个专用全局变量里摸到。
                 let snapshot = facade.mouth_snapshot();
-                crate::desk_pet::bridge::install_mouth_snapshot(Some(snapshot.clone()));
                 playback = crate::web_api::mod_capabilities::playback_from_mouth_snapshot(snapshot);
                 println!("[web] LIVE2D_AI_WEB_AUDIO=server —— 服务端 cpal 输出已开启");
                 Some(Box::new(facade))
             }
             Err(e) => {
-                crate::desk_pet::bridge::install_mouth_snapshot(None);
                 playback = crate::web_api::mod_capabilities::playback_silent();
                 warn!("web audio 打开失败（按 dry-run 继续）: {e}");
                 None
             }
         }
     } else {
-        crate::desk_pet::bridge::install_mouth_snapshot(None);
         playback = crate::web_api::mod_capabilities::playback_from_browser_gate(playback_gate);
         println!(
             "[web] 音频单源=browser —— 服务端不开 cpal；PCM 经 WS 交给浏览器播放，口型由浏览器 RMS 驱动"

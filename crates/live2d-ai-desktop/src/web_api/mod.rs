@@ -184,12 +184,12 @@ pub mod file_watcher;
 /// 契约类型在 mod-system；这里只做实现拼装，`cli_entry` 注入 HostChannels。
 pub(crate) mod mod_capabilities;
 
-/// 「先进网页，再切桌宠」：`POST /api/v1/desk-pet/mode`。
-/// 走 `dispatch` 内（不作前置路由），与 `/api/v1/chat` 共用同一套 Origin 校验，
-/// 也不会动 `tests_mod.rs` 里 `respond_and_log(` 的源码计数断言。
-pub mod desk_pet_mode;
-#[cfg(test)]
-mod desk_pet_mode_tests;
+// S6（2026-11-25）：`POST /api/v1/desk-pet/mode` 这条**专用路由**已删除。
+//
+// 它是「核心为单个 Mod 开专用口子」的典型：路径里写死 `desk-pet`，handler 直
+// 接调 `crate::desk_pet::mode::apply`。现在「网页 ↔ 桌宠」切换走通用通道
+// `POST /api/v1/mods/desk-pet`（`action=command`、`command=mode`），
+// 与其它 Mod 的动作走同一条路——核心不再认识任何一个具体 Mod 的名字。
 
 /// 路由 ID（method+path 解析结果）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,8 +210,7 @@ pub enum RouteId {
     ChatPost,
     /// `POST /api/v1/chat/stop`（W2 任务）
     ChatStop,
-    /// `POST /api/v1/desk-pet/mode`（2026-11-17 产品路径：网页 ↔ 桌宠）。
-    DeskPetMode,
+
     /// `POST /api/v1/playback`（0.3.14：浏览器播放忙上报；body `{"busy":bool}`）。
     /// 只映射 POST；其它 method 不命中，按既有口径落 `NotImplemented`。
     Playback,
@@ -246,7 +245,6 @@ impl RouteId {
             Self::SettingsTestTts => "settings.test_tts",
             Self::ChatPost => "chat.post",
             Self::ChatStop => "chat.stop",
-            Self::DeskPetMode => "desk_pet.mode",
             Self::Playback => "playback",
             Self::LogsGet => "logs.get",
             Self::LogsLevels => "logs.levels",
@@ -308,10 +306,6 @@ pub fn match_route(method: &Method, path: &str) -> RouteId {
         RouteId::ChatPost
     } else if path == "/api/v1/chat/stop" {
         RouteId::ChatStop
-    } else if path == desk_pet_mode::DESK_PET_MODE_PATH {
-        // method 校验放 handler 内（与 /api/v1/chat 同款）：非 POST 返 405，
-        // 不落到 NotImplemented 误报 501。
-        RouteId::DeskPetMode
     } else if path == "/api/v1/playback" && *method == Method::Post {
         // 0.3.14：浏览器播放忙上报。**只映射 POST**——其它 method 不命中，
         // 按既有口径落回 `NotImplemented`（与 `settings/test/*` 等 POST-only
@@ -670,13 +664,10 @@ pub fn start_server(ctx: ServerContext, port: u16) -> std::io::Result<tiny_http:
     // 0.4.0 rc.1：Windows 包在监听成功后自开启动器页（只有生产 --web 会 arm）。
     #[cfg(windows)]
     crate::browser::open_launcher_after_listen(actual_port);
-    // 0.4.3 rc.2：`--desk-pet` 的宠物窗——**bind 成功且已打印「已监听」之后**才开
-    // （只有生产 `--desk-pet` 进程会 arm）。非 Windows 是空实现；窗口失败只记
-    // `tracing::error!`，HTTP 服务继续、退出码不变。**真实窗口未验**。
-    crate::desk_pet::start_if_armed();
-    // 「回到网页」要用真实绑定端口拼 /app/ 地址；窗线程拿不到 ctx，故存一份。
-    // M1R：同样用**实际**端口（请求 0 时内核分配的真实值）。
-    crate::desk_pet::set_http_port(actual_port);
+    // S6（2026-11-25）：`desk_pet::start_if_armed()` 与 `set_http_port()` 已删除。
+    // 桌宠窗现在由 Mod 侧的 `ModRuntime::start` 拉起；窗要的端口经通用能力
+    // `HostReadiness` 拿到（`ctx.readiness_signal.publish(actual_port)` 就在上面），
+    // 不再是「宿主为某个 Mod 存一个专用全局变量」。
 
     // **D-P0B**：把监听端口注入 ctx.security；`allow_no_origin` 走环境变量
     // `LIVE2D_AI_ALLOW_NO_ORIGIN`（caller 已在 ctx 里设的 flag 保留）。

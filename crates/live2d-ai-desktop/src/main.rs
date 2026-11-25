@@ -45,9 +45,15 @@ mod cli;
 /// APPDATA → LOCALAPPDATA，只读目录跳过；**永不返回相对路径**）。纯函数 + 单测。
 mod config_paths;
 /// 0.4.3 rc.2：桌宠 demo（`--desk-pet`）的分层窗。本模块平台无关（纯函数 + 单测）；
+/// **S6（2026-11-25，D1 迁移收口）**：桌宠窗已整体搬进 Mod 仓库
+/// `/home/skystar/live2d-ai-mod-desk-pet`，宿主侧 `desk_pet/` 模块删除，
+/// 连带 `--desk-pet` 命令行分支。开窗改由 `ModRuntime::start` 负责——即
+/// 「宿主启用本 Mod」这一条正常入口。下面的注释保留迁移前的说明。
+///
 /// 真正的 Win32 代码在 `desk_pet/window.rs` 与 `desk_pet/win32.rs`，只
 /// `#[cfg(windows)]` 编译。**真实窗口未验**。
-mod desk_pet;
+// S6（2026-11-25）：`mod desk_pet;` 已删除——桌宠窗整体搬进 Mod 仓库，
+// 开窗由 `live2d-ai-mod-desk-pet` 的 `ModRuntime::start` 负责。
 /// 0.4.7 rc.1（W8）：双击失败可见（Windows 失败退出补 MessageBoxW；非 Windows
 /// no-op）。对话框正文是纯函数，Linux 单测覆盖。
 mod failure_dialog;
@@ -214,26 +220,11 @@ fn main() -> ExitCode {
             // 浏览器（测试 / 库调用不 arm；Linux 仍由 `scripts/ignite.sh` 打开）。
             #[cfg(windows)]
             browser::arm();
-            // rc.2：挂载了 desk-pet（工厂表里有）且 manifest enabled 为真时，
-            // `--web` 也在监听成功后开窗；缺省工厂 0 → 不 arm，行为不变。
-            #[cfg(windows)]
-            desk_pet::arm_from_startup(false);
+            // S6：`desk_pet::arm_from_startup(false)` 已删除。桌宠窗的开窗条件
+            // 现在只有一条：**宿主启用了 `desk-pet` 这个 Mod**（`ModRuntime::start`
+            // 里拉窗线程）。`--web` 不再需要为某个具体 Mod 做特殊判断。
             let code = web_api::cli_entry::run_web_mode(port, dev_mode);
             // 0.4.7 rc.1（W8）：失败且是交互双击才弹 MessageBoxW；其它平台 no-op。
-            ExitCode::from(failure_dialog::show_on_failure(code))
-        }
-        cli::Command::DeskPet { port, dev_mode } => {
-            // 0.4.3 rc.2：`--desk-pet` 隐含 `--web`——服务照常起（监听失败就不开窗，
-            // 见 `web_api::start_server` 里 bind 成功之后的 start_if_armed），旁边
-            // 再开一扇只画皮套的分层窗。非 Windows 的 `--desk-pet` 在 cli 层就被拒
-            // （退出码 2），走不到这里；`desk_pet` 本身平台无关，arm 与线程启动都
-            // 在模块内按 `cfg(windows)` 分叉。
-            #[cfg(windows)]
-            browser::arm();
-            // rc.2：命令行入口也要读 `mods.desk-pet.config`（命令行优先于 enabled）。
-            #[cfg(windows)]
-            desk_pet::arm_from_startup(true);
-            let code = web_api::cli_entry::run_web_mode(port, dev_mode);
             ExitCode::from(failure_dialog::show_on_failure(code))
         }
     }
