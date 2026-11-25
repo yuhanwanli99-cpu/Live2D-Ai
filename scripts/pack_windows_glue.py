@@ -47,8 +47,11 @@ MOD_NAMES = [
     # 0.6.0：Windows 专属（Windows 原生 CosyVoice3 sidecar 守护），
     # 不依赖 WSL2；权重 / 参考音色不进包（用户自备，见 tools/cosyvoice3/README.md）。
     "cosyvoice3-tts",
-    # 2026-11-16（rc.4）：第 6 个 Mod。id `desk-pet`，只持配置与可观测状态；
-    # 宿主窗仍在 desktop 的 desk_pet/。出厂停用，开窗仍走命令行 --desk-pet。
+    # 2026-11-16（rc.4）：第 6 个 Mod，id `desk-pet`。
+    # **2026-11-25（S7，D1 迁移收口）**：整扇 Win32 透传窗已搬进本 Mod 仓库，
+    # 宿主 `desk_pet/` 与 `--desk-pet` 命令行一并删除。开窗入口只剩
+    # 「启用 desk-pet」——启动器页点进去，或（OBS 场景）用本包附带的
+    # `start-desk-pet-obs.cmd`。出厂仍**停用**（迁移不改变出厂态）。
     "desk-pet",
 ]
 ORDER = MOD_NAMES
@@ -73,8 +76,12 @@ PINNED = {
     "a2a": "e878b3905d82c8eb1f5af5780588714f31bbc0f1",
     # 0.6.0：crate + sidecar/ 安装脚本（Windows 原生启动器，不含权重）
     "cosyvoice3-tts": "1a05bf47e880ceebbf5899c0394b0827a0ce2cd6",
-    # 2026-11-16（rc.4）：desk-pet rc.1 收口提交（40 位；rc.1 已钉死）
-    "desk-pet": "e52549b94896e4f6c93de63349f9624fc70ded87",
+    # 2026-11-25（S7，D1 迁移收口）：desk-pet 从「配置面 Mod」变成「整扇窗的
+    # Mod」——Win32 绑定、OffscreenRenderer、气泡、会话框、按住说话全部搬进
+    # 该仓库。这个 SHA 的 crate 依赖 `l2d` + `cpal`（Cargo.lock 14 → 327 包），
+    # 导出的包体因此明显变大；出厂 `enabled:false` 不变。
+    # 迁移前钉的是 rc.1 的 e52549b9…（只持配置与可观测状态）。
+    "desk-pet": "e459e461b421f098dc7c487ccd99a05bb56f8f85",
 }
 
 # 包根 mods.json（出厂态，2 空格缩进）：只有 external-input 启用；
@@ -96,7 +103,9 @@ PACKAGE_README = """进入本目录后双击 live2d-ai-desktop.exe。它听 127.
 不要用 WSL 里的 mods.json、.env、live2d-ai.toml 覆盖本目录。
 出厂只启用 external-input。local-tts-melo 没有 Windows 可执行文件，保持关闭。
 六个 Mod 已经编进 exe，不是旁边的 dll；desk-pet 是较大的独立可选 Mod，不是核心。
-desk-pet 出厂停用；桌宠窗仍用命令行 --desk-pet 打开，桌宠直播专项不阻塞核心 RC。
+desk-pet 出厂停用；要开桌宠窗，在启动器页启用它，或双击本目录的
+start-desk-pet-obs.cmd（它会先起宿主再启用 desk-pet，并按绿幕配置）。
+桌宠直播专项不阻塞核心 RC。
 cosyvoice3-tts 是 Windows 专属（不依赖 WSL2），出厂停用；用户自备 CosyVoice3 权重与
 参考音色后，按 tools/cosyvoice3/README.md 装 sidecar，再在设置里启用。权重/参考音色不进本包。
 本包 [tts] 已指向 127.0.0.1:8011：先跑 tools/cosyvoice3/setup.ps1，再跑
@@ -114,6 +123,21 @@ DeepSeek-chan 模型与 PSD 不随主仓、不随包分发（含本 Windows zip�
 用户原 zip 保持不动，本包不读取、不复制、不重打包其中内容。
 """
 
+# OBS 桌宠启动器（UTF-8 / CRLF）。
+#
+# **S7（2026-11-25）重写**：原脚本跑 `live2d-ai-desktop.exe --desk-pet`——那条
+# 命令行在 S6 已删除，照原样发出去就是「双击 → 未知参数 → 立刻退出」。窗现在
+# 由 Mod 自己开，所以脚本改成两步：**先起宿主，再让宿主启用 desk-pet**。
+#
+# 为什么走 HTTP 而不是直接改 mods.json：
+#   1. 改文件等于绕开宿主的唯一写者（`ModRegistry.persist_manifest`），与他并发的
+#      读改写会互相回滚、丢未知键；
+#   2. `POST /api/v1/mods/desk-pet`（`action=enable`）本来就是「启用一个 Mod」的
+#      正规入口，与启动器页点「进入」走同一条路；
+#   3. 不需要 PowerShell / jq / python——包里不假设用户装了任何东西。
+#
+# 用 `curl.exe`：Windows 10 1803+ 自带。等待最多 30 秒（1 秒一次），覆盖宿主
+# bind 到能应答的那几百毫秒。
 DESK_PET_OBS_LAUNCHER = (
     "@echo off\r\n"
     "setlocal\r\n"
@@ -121,8 +145,35 @@ DESK_PET_OBS_LAUNCHER = (
     "set \"LIVE2D_AI_WEB_AUDIO=server\"\r\n"
     "set \"LIVE2D_AI_DESK_PET_CHROMA=green\"\r\n"
     "set \"LIVE2D_AI_WS_AUDIO=\"\r\n"
-    "\"%~dp0live2d-ai-desktop.exe\" --desk-pet --http-port 18080\r\n"
-    "endlocal\r\n"
+    "set \"TRIES=0\"\r\n"
+    "start \"live2d-ai\" /b \"%~dp0live2d-ai-desktop.exe\" --http-port 18080\r\n"
+    ":wait_host\r\n"
+    "curl.exe -s -o nul -f http://127.0.0.1:18080/api/v1/app/status\r\n"
+    "if not errorlevel 1 goto enable_pet\r\n"
+    "set /a TRIES+=1\r\n"
+    "if %TRIES% GEQ 30 goto host_timeout\r\n"
+    "timeout /t 1 /nobreak >nul\r\n"
+    "goto wait_host\r\n"
+    ":enable_pet\r\n"
+    "curl.exe -s -o nul -f -X POST \"http://127.0.0.1:18080/api/v1/mods/desk-pet\" -H \"Content-Type: application/json\" -d \"{\\\"action\\\":\\\"enable\\\"}\"\r\n"
+    "if errorlevel 1 goto enable_failed\r\n"
+    "echo desk-pet 已启用（OBS 绿幕）。窗口应在几秒内出现。\r\n"
+    "echo 用 OBS Window Capture 捕获它，Chroma Key 填 #00FF00。\r\n"
+    "echo.\r\n"
+    "echo 关掉桌宠：在网页端设置里停用 desk-pet，或在任务管理器结束 live2d-ai-desktop.exe。\r\n"
+    "echo 本窗口可以关掉，宿主会继续在后台运行。\r\n"
+    "pause\r\n"
+    "exit /b 0\r\n"
+    ":enable_failed\r\n"
+    "echo [错误] 宿主已启动，但启用 desk-pet 失败。\r\n"
+    "echo        请打开 http://127.0.0.1:18080/ ，在启动器页启用桌宠。\r\n"
+    "pause\r\n"
+    "exit /b 1\r\n"
+    ":host_timeout\r\n"
+    "echo [错误] 等了 30 秒宿主仍未应答 http://127.0.0.1:18080 。\r\n"
+    "echo        常见原因：端口被占用、或上一次的进程还没退出。\r\n"
+    "pause\r\n"
+    "exit /b 1\r\n"
 )
 
 PACKAGE_VERSION = "0.7.0-rc.1"

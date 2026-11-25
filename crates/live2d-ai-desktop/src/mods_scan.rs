@@ -46,6 +46,13 @@ const RESERVED_IDS: &[&str] = &[
     "wallpaper",
     "pet-desktop",
     "local-tts",
+    // **D8（2026-11-25）**：`desk-pet` 是编译期编进二进制、且带**整扇 Win32 窗**
+    // 的 Mod。绝不能被「文件夹扫描」当成外部 Mod 装进来——那会得到一个
+    // 只有配置与状态、开不出窗的同名假 Mod（而且它抢的正是真 desk-pet 的 id）。
+    //
+    // 注意与 `pet-desktop` 的区别：那是 2026-09 封存并已删除的旧桌宠 Mod
+    //（见 docs/architecture/ARCHIVED-mods.md），两者是不同的东西。
+    "desk-pet",
 ];
 
 /// 顶层允许的键（其余一律「未知键」→ 不可用）。
