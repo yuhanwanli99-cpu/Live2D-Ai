@@ -461,6 +461,41 @@ def patch_tree(wtree: Path, mods: list) -> int:
         cli = cli[: match.start()] + new_test + cli[match.end():]
     write_text(cli_path, cli)
 
+    # --- desk-pet 契约依赖并回 sibling path（只改导出到临时树的这一份 manifest）
+    #
+    # desk-pet 的 Cargo.toml 用全 SHA 的 git 依赖钉 live2d-ai-mod-system 与 l2d
+    # （file:///home/skystar/Live2D-Ai-companion @ 3a92b002；M1R 的独立绑定，Mod 仓
+    # 自己的 manifest 保持不动）。临时树里宿主用的是 path 版同名 crate，两份同名
+    # crate 会让 &DeskPetFactory 转不成宿主的 &dyn ModFactory（E0277）。发布包要的是
+    # 「一份二进制里只有一份契约」，所以这里把导出后的这两条并回 sibling path；
+    # 其余 git 依赖不碰。
+    if "desk-pet" in mods:
+        manifest = wtree.parent / INFO["desk-pet"][0] / "Cargo.toml"
+        if not manifest.is_file():
+            die("找不到导出的 desk-pet manifest：" + str(manifest))
+        manifest_text = read_text(manifest)
+        desk_pet_paths = {
+            "live2d-ai-mod-system": "../Live2D-Ai/crates/live2d-ai-mod-system",
+            "l2d": "../Live2D-Ai/crates/l2d",
+        }
+        for dep_name, rel_path in desk_pet_paths.items():
+            resolved = (manifest.parent / rel_path).resolve()
+            if not (resolved / "Cargo.toml").is_file():
+                die("desk-pet 的 " + dep_name + " 路径不对：" + str(resolved)
+                    + " 下没有 Cargo.toml")
+            dep_re = re.compile(
+                r"(?m)^" + re.escape(dep_name)
+                + r"\s*=\s*\{[^}\n]*git\s*=\s*\"file:///home/skystar/Live2D-Ai-companion\""
+                + r"[^}\n]*\}\s*$")
+            found = dep_re.search(manifest_text)
+            if not found:
+                die("desk-pet manifest 里找不到 git 依赖锚点：" + dep_name)
+            manifest_text = (manifest_text[:found.start()]
+                             + dep_name + ' = { path = "' + rel_path + '" }'
+                             + manifest_text[found.end():])
+        write_text(manifest, manifest_text)
+        note("desk-pet 契约依赖并回临时树 path：live2d-ai-mod-system / l2d")
+
     note("glue 完成：链入 " + str(count) + " 个 Mod（工厂数 " + str(count) + "）")
     return count
 
