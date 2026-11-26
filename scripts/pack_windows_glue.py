@@ -132,8 +132,9 @@ DeepSeek-chan 模型与 PSD 不随主仓、不随包分发（含本 Windows zip�
 # 为什么走 HTTP 而不是直接改 mods.json：
 #   1. 改文件等于绕开宿主的唯一写者（`ModRegistry.persist_manifest`），与他并发的
 #      读改写会互相回滚、丢未知键；
-#   2. `POST /api/v1/mods/desk-pet`（`action=enable`）本来就是「启用一个 Mod」的
-#      正规入口，与启动器页点「进入」走同一条路；
+#   2. `POST /api/v1/mods/desk-pet/enable`（无正文、带 loopback Origin）本来就是
+#      「启用一个 Mod」的正规入口，与启动器页点「进入」走同一条路；旧的
+#      `POST /api/v1/mods/desk-pet`（正文 action=enable）在 S6 已冻结，回 501。
 #   3. 不需要 PowerShell / jq / python——包里不假设用户装了任何东西。
 #
 # 用 `curl.exe`：Windows 10 1803+ 自带。等待最多 30 秒（1 秒一次），覆盖宿主
@@ -155,7 +156,7 @@ DESK_PET_OBS_LAUNCHER = (
     "timeout /t 1 /nobreak >nul\r\n"
     "goto wait_host\r\n"
     ":enable_pet\r\n"
-    "curl.exe -s -o nul -f -X POST \"http://127.0.0.1:18080/api/v1/mods/desk-pet\" -H \"Content-Type: application/json\" -d \"{\\\"action\\\":\\\"enable\\\"}\"\r\n"
+    "curl.exe -s -f -X POST \"http://127.0.0.1:18080/api/v1/mods/desk-pet/enable\" -H \"Origin: http://127.0.0.1:18080\"\r\n"
     "if errorlevel 1 goto enable_failed\r\n"
     "echo desk-pet 已启用（OBS 绿幕）。窗口应在几秒内出现。\r\n"
     "echo 用 OBS Window Capture 捕获它，Chroma Key 填 #00FF00。\r\n"
