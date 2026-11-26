@@ -146,6 +146,7 @@ DESK_PET_OBS_LAUNCHER = (
     "set \"LIVE2D_AI_WEB_AUDIO=server\"\r\n"
     "set \"LIVE2D_AI_DESK_PET_CHROMA=green\"\r\n"
     "set \"LIVE2D_AI_WS_AUDIO=\"\r\n"
+    "set \"LIVE2D_AI_NO_BROWSER=1\"\r\n"
     "set \"TRIES=0\"\r\n"
     "start \"live2d-ai\" /b \"%~dp0live2d-ai-desktop.exe\" --http-port 18080\r\n"
     ":wait_host\r\n"
