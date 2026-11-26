@@ -81,7 +81,7 @@ PINNED = {
     # 该仓库。这个 SHA 的 crate 依赖 `l2d` + `cpal`（Cargo.lock 14 → 327 包），
     # 导出的包体因此明显变大；出厂 `enabled:false` 不变。
     # 迁移前钉的是 rc.1 的 e52549b9…（只持配置与可观测状态）。
-    "desk-pet": "e459e461b421f098dc7c487ccd99a05bb56f8f85",
+    "desk-pet": "46c8c4b8c011d7a20f534d9578da34d29221086a",
 }
 
 # 包根 mods.json（出厂态，2 空格缩进）：只有 external-input 启用；
