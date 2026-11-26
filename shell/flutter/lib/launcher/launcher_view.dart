@@ -54,6 +54,7 @@ class _LauncherAppState extends State<LauncherApp> {
         snapshot: widget.controller.snapshot,
         onStart: widget.controller.start,
         onStop: widget.controller.stop,
+        onOpenSession: widget.controller.openSession,
       ),
     );
   }
@@ -64,12 +65,14 @@ class LauncherView extends StatelessWidget {
     required this.snapshot,
     required this.onStart,
     required this.onStop,
+    this.onOpenSession,
     super.key,
   });
 
   final LauncherSnapshot snapshot;
   final Future<void> Function() onStart;
   final Future<void> Function() onStop;
+  final Future<void> Function()? onOpenSession;
 
   @override
   Widget build(BuildContext context) {
@@ -116,6 +119,14 @@ class LauncherView extends StatelessWidget {
                           unawaited(onStop());
                         },
                         child: const Text('停止'),
+                      ),
+                    if (snapshot.phase == LauncherPhase.ready &&
+                        onOpenSession != null)
+                      FilledButton(
+                        onPressed: () {
+                          unawaited(onOpenSession!());
+                        },
+                        child: const Text('打开会话'),
                       ),
                   ],
                 ),

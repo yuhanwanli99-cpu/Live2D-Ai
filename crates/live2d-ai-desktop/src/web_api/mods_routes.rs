@@ -34,7 +34,7 @@
 //!   未知 id → 404 `{"error":{"code":"not_found","message":...}}`。
 
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tiny_http::{Header, Method, Response, StatusCode};
 
@@ -687,6 +687,19 @@ fn discovered_select_with_root(
         selected.push(id.to_string());
     }
 
+    // schema 2 包的安装和卸载走宿主进程里的同一套函数，不另开加载器。
+    let mods_root = roots
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("mods"));
+    if let Some(source) = parsed.get("install").and_then(|value| value.as_str()) {
+        let _ = crate::mod_external::install_package(&mods_root, Path::new(source));
+    }
+    if let Some(id) = parsed.get("uninstall").and_then(|value| value.as_str()) {
+        crate::mod_external::stop_installed(id);
+        let _ = crate::mod_external::uninstall_package(&mods_root, id);
+    }
+
     // 勾选先落盘：失败 409 且**不启动任何进程**（执行单 §30）。
     let (rows, selectable, changed) = {
         let registry = lock_registry(ctx);
@@ -710,17 +723,26 @@ fn discovered_select_with_root(
     let report = ctx
         .folder_processes
         .reconcile(&desired_spawns(&rows, &selected));
-    let failed: Vec<serde_json::Value> = report
+    let (ext_started, ext_stopped, ext_failed) =
+        crate::mod_external::reconcile_protocol(&rows, &selected);
+    let mut started = report.started;
+    started.extend(ext_started);
+    let mut stopped = report.stopped;
+    stopped.extend(ext_stopped);
+    let mut failed: Vec<serde_json::Value> = report
         .failed
         .iter()
         .map(|failure| serde_json::json!({"id": &failure.id, "reason": &failure.reason}))
         .collect();
+    for (id, reason) in ext_failed {
+        failed.push(serde_json::json!({"id": id, "reason": reason}));
+    }
     let body = serde_json::json!({
         "ok": true,
         "changed": changed,
         "selectable": selectable.len(),
-        "started": report.started,
-        "stopped": report.stopped,
+        "started": started,
+        "stopped": stopped,
         "failed": failed,
     })
     .to_string();
@@ -737,6 +759,7 @@ fn desired_spawns(
 ) -> Vec<crate::folder_spawn::DesiredSpawn> {
     rows.iter()
         .filter(|row| row.selectable)
+        .filter(|row| row.protocol.is_empty())
         .filter(|row| selected.iter().any(|id| id == &row.id))
         .filter(|row| row.launch_mode.as_deref() == Some("with_app"))
         .filter_map(|row| {

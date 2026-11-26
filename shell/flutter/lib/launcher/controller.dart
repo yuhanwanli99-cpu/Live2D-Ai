@@ -23,6 +23,7 @@ class LauncherController {
     this.port = defaultHostPort,
     this.readyTimeout = hostReadyTimeout,
     this.pause = _defaultPause,
+    this.openSession,
     DateTime Function()? now,
   }) : now = now ?? DateTime.now;
 
@@ -34,6 +35,7 @@ class LauncherController {
   final int port;
   final Duration readyTimeout;
   final Future<void> Function() pause;
+  final Future<void> Function()? openSession;
   final DateTime Function() now;
 
   LauncherSnapshot snapshot = const LauncherSnapshot.notRunning();

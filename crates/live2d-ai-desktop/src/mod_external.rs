@@ -3,6 +3,7 @@
 //! 扫描仍只读清单。进程创建成功只表示「启动中」；stdout 出现单独一行
 //! `READY` 之后才是就绪。`FAIL ...` 或进程退出都是可见失败。
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -114,6 +115,82 @@ fn copy_dir(src: &Path, dest: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// 宿主进程里已经握手成功的 schema 2 进程。正式二进制从发现接口调用这里。
+fn running_table() -> &'static Mutex<HashMap<String, ExternalProc>> {
+    static TABLE: std::sync::OnceLock<Mutex<HashMap<String, ExternalProc>>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 勾选里的 schema 2 包：创建进程后要见到 `READY` 才记入已启动。
+///
+/// 不再勾选的、本进程起过的那些包在这里结束。schema 1 不进这张表。
+pub fn reconcile_protocol(
+    rows: &[DiscoveredMod],
+    selected: &[String],
+) -> (Vec<String>, Vec<String>, Vec<(String, String)>) {
+    let mut started = Vec::new();
+    let mut stopped = Vec::new();
+    let mut failed = Vec::new();
+    let wanted: Vec<&DiscoveredMod> = rows
+        .iter()
+        .filter(|row| {
+            row.selectable
+                && !row.protocol.is_empty()
+                && row.launch_mode.as_deref() == Some("with_app")
+                && selected.iter().any(|id| id == &row.id)
+        })
+        .collect();
+    let wanted_ids: Vec<String> = wanted.iter().map(|row| row.id.clone()).collect();
+    let running = running_ids();
+    for id in &running {
+        if !wanted_ids.iter().any(|wanted_id| wanted_id == id) && stop_installed(id) {
+            stopped.push(id.clone());
+        }
+    }
+    for row in wanted {
+        if running_ids().iter().any(|id| id == &row.id) {
+            continue;
+        }
+        let Some(program) = row.program.as_ref() else {
+            continue;
+        };
+        match start_ready(&row.id, program, &row.dir) {
+            Ok(()) => started.push(row.id.clone()),
+            Err(err) => failed.push((row.id.clone(), err)),
+        }
+    }
+    (started, stopped, failed)
+}
+
+pub fn running_ids() -> Vec<String> {
+    running_table()
+        .lock()
+        .map(|guard| guard.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+pub fn stop_installed(id: &str) -> bool {
+    running_table()
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.remove(id))
+        .is_some()
+}
+
+fn start_ready(id: &str, program: &Path, dir: &Path) -> Result<(), String> {
+    let mut proc = ExternalProc::spawn(program, dir)?;
+    match proc.wait_ready(Duration::from_secs(5)) {
+        Handshake::Ready => {
+            if let Ok(mut guard) = running_table().lock() {
+                guard.insert(id.to_string(), proc);
+            }
+            Ok(())
+        }
+        Handshake::Failed(message) => Err(message),
+        Handshake::Starting => Err("时限内没有 READY".to_string()),
+    }
 }
 
 /// 握手结果。`Starting` 表示进程已创建但还没有 `READY`。
@@ -377,6 +454,30 @@ mod tests {
         assert_eq!(version_of(&mods).as_deref(), Some("1"));
         uninstall_package(&mods, "desk-pet").unwrap();
         assert!(version_of(&mods).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shipped_reconcile_waits_for_ready_then_stop_removes_it() {
+        let root = std::env::temp_dir().join(format!("l2d-recon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("mods").join("sample-tool");
+        write_exec(&dir.join("run.sh"), "#!/bin/sh\necho READY\nsleep 30\n");
+        fs::write(
+            dir.join("mod.toml"),
+            "schema = 2\nid = \"sample-tool\"\nname = \"sample\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"run.sh\"\nprotocol = \"1\"\n",
+        )
+        .unwrap();
+        let rows = scan(&root.join("mods"), &[]);
+        let (started, _, failed) = reconcile_protocol(&rows, &["sample-tool".to_string()]);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(started, vec!["sample-tool".to_string()]);
+        assert!(running_ids().iter().any(|id| id == "sample-tool"));
+        let (started_again, stopped, failed) = reconcile_protocol(&rows, &[]);
+        assert!(started_again.is_empty(), "{started_again:?}");
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(stopped, vec!["sample-tool".to_string()]);
+        assert!(!running_ids().iter().any(|id| id == "sample-tool"));
         let _ = fs::remove_dir_all(&root);
     }
 }

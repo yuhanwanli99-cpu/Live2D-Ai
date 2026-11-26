@@ -54,8 +54,34 @@ void main() {
       ),
     );
     expect(find.text('停止'), findsOneWidget);
+    expect(find.text('打开会话'), findsNothing);
     expect(find.text('启动'), findsNothing);
     expect(find.text('关闭本窗口不会停止宿主。'), findsOneWidget);
+  });
+
+  testWidgets('就绪时打开会话走启动器给出的入口', (WidgetTester tester) async {
+    var opened = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(),
+        home: LauncherView(
+          snapshot: const LauncherSnapshot(
+            phase: LauncherPhase.ready,
+            pid: 4,
+            port: 18080,
+            message: '宿主已就绪',
+          ),
+          onStart: () async {},
+          onStop: () async {},
+          onOpenSession: () async {
+            opened += 1;
+          },
+        ),
+      ),
+    );
+    await tester.tap(find.text('打开会话'));
+    await tester.pump();
+    expect(opened, 1);
   });
 }
 

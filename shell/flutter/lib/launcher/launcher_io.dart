@@ -29,7 +29,17 @@ LauncherController buildDesktopController() {
     occupants: LoopbackOccupantLookup(),
     store: store,
     locator: locator,
+    openSession: DesktopSessionOpener().open,
   );
+}
+
+/// 启动器打开的原生会话：同一份 exe，加上 `--session`。
+class DesktopSessionOpener {
+  Future<void> open() {
+    return Process.start(Platform.resolvedExecutable, const <String>[
+      '--session',
+    ], mode: ProcessStartMode.detached);
+  }
 }
 
 /// 宿主 exe 与启动器放在同一目录。
