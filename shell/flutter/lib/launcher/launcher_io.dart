@@ -23,22 +23,44 @@ LauncherController buildDesktopController() {
   final InstanceStore store = dir == null
       ? UnavailableInstanceStore()
       : FileInstanceStore(File(instanceFilePath(dir)));
-  return LauncherController(
+  late final LauncherController holder;
+  holder = LauncherController(
     processes: DesktopHostProcess(),
     ready: HttpReadyProbe(),
     occupants: LoopbackOccupantLookup(),
     store: store,
     locator: locator,
-    openSession: DesktopSessionOpener().open,
+    openSession: () {
+      final int? port = holder.snapshot.port;
+      return DesktopSessionOpener().open(port);
+    },
   );
+  return holder;
 }
 
-/// 启动器打开的原生会话：同一份 exe，加上 `--session`。
+/// 启动器打开的原生会话：同一份 exe，加上 `--session` 和宿主端口。
 class DesktopSessionOpener {
-  Future<void> open() {
-    return Process.start(Platform.resolvedExecutable, const <String>[
-      '--session',
-    ], mode: ProcessStartMode.detached);
+  static List<String> arguments(int? port) {
+    final List<String> args = <String>['--session'];
+    if (port != null) {
+      args.add('--port');
+      args.add('$port');
+    }
+    return args;
+  }
+
+  Future<void> open(int? port) {
+    final Map<String, String> env = Map<String, String>.from(Platform.environment);
+    env['LIVE2D_AI_SESSION'] = '1';
+    if (port != null) {
+      env['LIVE2D_AI_PORT'] = '$port';
+    }
+    return Process.start(
+      Platform.resolvedExecutable,
+      arguments(port),
+      environment: env,
+      mode: ProcessStartMode.detached,
+    );
   }
 }
 

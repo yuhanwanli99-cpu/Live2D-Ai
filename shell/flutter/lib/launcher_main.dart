@@ -5,6 +5,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -12,6 +13,7 @@ import 'package:flutter/rendering.dart';
 
 import 'launcher/launcher_io.dart';
 import 'launcher/launcher_view.dart';
+import 'launcher/session_client.dart';
 import 'launcher/session_view.dart';
 
 /// 句柄活着，语义树才不会被收回。自动化和读屏都靠它找到「启动」。
@@ -23,8 +25,13 @@ void main() {
   if (_semanticsKeepAlive == null) {
     return;
   }
-  if (Platform.executableArguments.contains('--session')) {
-    runApp(const SessionApp());
+  final List<String> args = Platform.executableArguments;
+  final bool sessionMode =
+      args.contains('--session') || Platform.environment['LIVE2D_AI_SESSION'] == '1';
+  if (sessionMode) {
+    final SessionController session = _sessionFromArgs(args);
+    runApp(SessionApp(controller: session));
+    unawaited(_runSession(session, args));
     return;
   }
   final controller = buildDesktopController();
@@ -32,3 +39,56 @@ void main() {
   // 先出窗口（初始是未运行），再读记录。有存活宿主才接回。
   unawaited(controller.refresh());
 }
+
+SessionController _sessionFromArgs(List<String> args) {
+  final Map<String, String> env = Platform.environment;
+  return SessionController(
+    port: _argInt(args, '--port') ?? int.tryParse(env['LIVE2D_AI_PORT'] ?? '') ?? 18080,
+    llmBase: _arg(args, '--llm') ?? env['LIVE2D_AI_LLM'],
+    ttsBase: _arg(args, '--tts') ?? env['LIVE2D_AI_TTS'],
+  );
+}
+
+Future<void> _runSession(SessionController session, List<String> args) async {
+  final String? out = _arg(args, '--out') ?? Platform.environment['LIVE2D_AI_OUT'];
+  try {
+    await session.saveSetting();
+    await session.connectEvents();
+    final String? say = _arg(args, '--say') ?? Platform.environment['LIVE2D_AI_SAY'];
+    if (say != null) {
+      await session.say(say);
+      await session.waitForClock(const Duration(seconds: 20));
+      await session.say('再说一句');
+      await session.waitForClock(const Duration(seconds: 20));
+    }
+    if (out != null) {
+      await File(out).writeAsString(_sessionResult(session, null));
+    }
+  } catch (error) {
+    if (out != null) {
+      await File(out).writeAsString(_sessionResult(session, '$error'));
+    }
+  }
+}
+
+String _sessionResult(SessionController session, String? error) {
+  return jsonEncode(<String, Object?>{
+    'settingSaved': session.settingSaved,
+    'assistant': session.assistant,
+    'textSeq': session.textSeq,
+    'audioSeq': session.audioSeq,
+    'petEnabled': session.petEnabled,
+    'calls': session.calls,
+    'error': error,
+  });
+}
+
+String? _arg(List<String> args, String name) {
+  final int index = args.indexOf(name);
+  if (index < 0 || index + 1 >= args.length) {
+    return null;
+  }
+  return args[index + 1];
+}
+
+int? _argInt(List<String> args, String name) => int.tryParse(_arg(args, name) ?? '');
