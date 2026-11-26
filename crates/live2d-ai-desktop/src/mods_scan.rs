@@ -46,16 +46,9 @@ const RESERVED_IDS: &[&str] = &[
     "wallpaper",
     "pet-desktop",
     "local-tts",
-    // **D8（2026-11-25）**：`desk-pet` 是编译期编进二进制、且带**整扇 Win32 窗**
-    // 的 Mod。绝不能被「文件夹扫描」当成外部 Mod 装进来——那会得到一个
-    // 只有配置与状态、开不出窗的同名假 Mod（而且它抢的正是真 desk-pet 的 id）。
-    //
-    // 注意与 `pet-desktop` 的区别：那是 2026-09 封存并已删除的旧桌宠 Mod
-    //（见 docs/architecture/ARCHIVED-mods.md），两者是不同的东西。
-    "desk-pet",
 ];
 
-/// 顶层允许的键（其余一律「未知键」→ 不可用）。
+/// 顶层允许的键（其余一律「未知键」→ 不可用）。schema 1 只用这一组。
 const TOP_KEYS: &[&str] = &[
     "schema",
     "id",
@@ -66,6 +59,22 @@ const TOP_KEYS: &[&str] = &[
     "description",
     "entry",
     "launch",
+];
+
+/// schema 2 在 schema 1 的键上增加协议与依赖。依赖是字符串，不是数组
+/// （清单解析器不认数组）。多个依赖用逗号分开：`helper@1, other@2`。
+const SCHEMA2_KEYS: &[&str] = &[
+    "schema",
+    "id",
+    "name",
+    "version",
+    "api_version",
+    "kind",
+    "description",
+    "entry",
+    "launch",
+    "depends",
+    "protocol",
 ];
 
 /// `[launch]` 表允许的键。
@@ -94,6 +103,10 @@ pub struct DiscoveredMod {
     pub dir: PathBuf,
     /// `process` → `with_app`；`launcher` → 清单 mode；不可用行 = `None`。
     pub launch_mode: Option<String>,
+    /// schema 2 的依赖声明，形如 `id` 或 `id@version`。schema 1 为空。
+    pub depends: Vec<String>,
+    /// schema 2 的协议串。schema 1 为空。
+    pub protocol: String,
 }
 
 impl DiscoveredMod {
@@ -113,6 +126,8 @@ impl DiscoveredMod {
             program: None,
             dir: dir.to_path_buf(),
             launch_mode: None,
+            depends: Vec::new(),
+            protocol: String::new(),
         }
     }
 }
@@ -227,10 +242,13 @@ pub fn scan(root: &Path, registered: &[&str]) -> Vec<DiscoveredMod> {
                 program: Some(info.program),
                 dir: dir.clone(),
                 launch_mode: Some(info.launch_mode),
+                depends: info.depends,
+                protocol: info.protocol,
             }),
             Err(reason) => out.push(DiscoveredMod::invalid(&dir_name, &dir, reason)),
         }
     }
+    crate::mod_external::apply_dependency_gates(&mut out);
     out
 }
 
@@ -259,6 +277,8 @@ struct ModInfo {
     program: PathBuf,
     /// process 恒为 with_app；launcher 取清单 mode。
     launch_mode: String,
+    depends: Vec<String>,
+    protocol: String,
 }
 
 /// 字段校验（执行单 §3 的字段表 + §2 的禁止项）。`Err` = 一句短原因。
@@ -268,8 +288,15 @@ fn validate(
     doc: &Document,
     registered: &[&str],
 ) -> Result<ModInfo, String> {
+    let schema = match doc.top.get("schema") {
+        Some(toml_lite::Value::Int(1)) => 1,
+        Some(toml_lite::Value::Int(2)) => 2,
+        Some(_) => return Err("`schema` 必须是整数 1 或 2".to_string()),
+        None => return Err("缺少 `schema`".to_string()),
+    };
+    let allowed: &[&str] = if schema == 2 { SCHEMA2_KEYS } else { TOP_KEYS };
     for key in doc.top.keys() {
-        if !TOP_KEYS.contains(&key.as_str()) {
+        if !allowed.contains(&key.as_str()) {
             return Err(format!("未知键 `{key}`"));
         }
     }
@@ -280,12 +307,20 @@ fn validate(
             }
         }
     }
-
-    match doc.top.get("schema") {
-        Some(toml_lite::Value::Int(1)) => {}
-        Some(_) => return Err("`schema` 必须是整数 1".to_string()),
-        None => return Err("缺少 `schema`".to_string()),
-    }
+    let (depends, protocol) = if schema == 2 {
+        let protocol = match doc.top.get("protocol").and_then(toml_lite::Value::as_str) {
+            Some(value) if !value.is_empty() => value.to_string(),
+            _ => return Err("schema 2 需要非空字符串 `protocol`".to_string()),
+        };
+        let depends = match doc.top.get("depends") {
+            None => Vec::new(),
+            Some(toml_lite::Value::Str(raw)) => parse_depends(raw)?,
+            Some(_) => return Err("`depends` 必须是字符串".to_string()),
+        };
+        (depends, protocol)
+    } else {
+        (Vec::new(), String::new())
+    };
 
     let id = match doc.top.get("id").and_then(toml_lite::Value::as_str) {
         Some(id) => id,
@@ -390,11 +425,41 @@ fn validate(
         kind,
         program,
         launch_mode,
+        depends,
+        protocol,
     })
 }
 
+/// `depends = "helper@1, other"` → `["helper@1", "other"]`。
+fn parse_depends(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    if raw.trim().is_empty() {
+        return Ok(out);
+    }
+    for part in raw.split(',') {
+        let item = part.trim();
+        if item.is_empty() {
+            return Err("`depends` 里有空项".to_string());
+        }
+        let (id, version) = match item.split_once('@') {
+            Some((id, version)) => (id, Some(version)),
+            None => (item, None),
+        };
+        if !valid_id(id) {
+            return Err(format!("`depends` 的 id `{id}` 不合法"));
+        }
+        if let Some(version) = version {
+            if version.is_empty() || version.chars().any(|c| c.is_whitespace()) {
+                return Err(format!("`depends` 的版本 `{item}` 不合法"));
+            }
+        }
+        out.push(item.to_string());
+    }
+    Ok(out)
+}
+
 /// `^[a-z][a-z0-9-]{0,63}$`（整串为 ASCII）。
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     let Some(first) = bytes.first() else {
         return false;

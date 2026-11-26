@@ -175,9 +175,42 @@ fn dispatch_capabilities_returns_200() {
 
 #[test]
 fn dispatch_status_returns_200_unconfigured() {
-    let ctx = ctx_with(AppSettings::default());
+    let mut ctx = ctx_with(AppSettings::default());
+    ctx.security.port = 18081;
     let resp = dispatch(&ctx, &Method::Get, "/api/v1/app/status", "");
     assert_eq!(resp.status_code().0, 200);
+    let body = body_to_string(resp);
+    assert!(
+        body.contains("\"version\":\"0.7.0-rc.1\""),
+        "status 必须带服务版本，实际 = {body}"
+    );
+    assert!(
+        body.contains("\"listen_port\":18081"),
+        "status 必须带这次监听端口，实际 = {body}"
+    );
+    assert!(
+        body.contains("\"uptime_s\""),
+        "status 仍是原就绪正文，实际 = {body}"
+    );
+}
+
+#[test]
+fn one_setting_survives_save() {
+    let ctx = ctx_with(AppSettings::default());
+    let saved = dispatch(
+        &ctx,
+        &Method::Patch,
+        "/api/v1/settings",
+        r#"{"dev_mode":true}"#,
+    );
+    assert_eq!(saved.status_code().0, 200);
+    let resp = dispatch(&ctx, &Method::Get, "/api/v1/settings", "");
+    assert_eq!(resp.status_code().0, 200);
+    let body = body_to_string(resp);
+    assert!(
+        body.contains("\"dev_mode\":true"),
+        "保存后的设置应还能读到，实际 = {body}"
+    );
 }
 
 #[test]

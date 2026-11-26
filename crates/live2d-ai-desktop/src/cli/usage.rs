@@ -47,7 +47,10 @@ live2d-ai-desktop — Live2D-Ai PC 桌面应用（Web 主路径 + 声卡冒烟�
     随「原生壳岛」移出构建：`--window-smoke` / `--model-smoke` / `--smoke-frames` /
     `--smoke-timeout-secs` / `--pet-mode` / `--chat` / `--config` / `--benchmark*`
     一律**不再支持**（恢复条件见 docs/architecture/ARCHIVED-native-shell.md）；
-    交互式桌面体验一律走 `--web` + Flutter `/app/`（./scripts/ignite.sh）。
+    Linux 开发点火仍是 `./scripts/ignite.sh`（脚本可以自己打开浏览器，那不是宿主行为）。
+  - Windows 无参与 `--web` 在监听成功后不再打开浏览器。无窗是常规启动，
+    没有跳过打开浏览器的开关。用户双击的是 Flutter 启动器，由它拉起本程序。
+    `GET /` 仍是网页回退，不是双击入口。
   - `--desk-pet` 也已**删除**（S6，2026-11-25）：桌宠窗整体搬进 Mod 仓库，
     开窗入口改为「在启动器页启用 desk-pet Mod」。它从来不是产品能力，只是
     「窗还住在宿主里」那段过渡期的未规范化入口。

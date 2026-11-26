@@ -5,6 +5,8 @@
 
 ## 0. 本机工作线（2026-11-18）
 
+2026-11-27：实现线在 `launcher/m1-native`（工作树 `/mnt/d/live2dai/build/m1-launcher`）。双击入口是 Flutter 启动器 `live2d-ai-launcher.exe`。宿主 `--web` 监听成功不再打开浏览器。`desk-pet` 不再是保留 ID，可按 schema 2 进程包装上。下面这一段仍是 2026-11-18 当时的事实。
+
 两条线不要合成一条。`origin/main` = `911ed58` 是公开仓库（工厂 0，人设/记忆/语音识别各在公开 Mod 仓库）；本机产品线是 worktree `/home/skystar/Live2D-Ai-companion`（`pet/companion`），未 push、未并 `main`，桌宠都做在这里。`/home/skystar/Live2D-Ai` 检出 `pet/desk-pet-host`（`5c8395a`），只有桌宠窗，既不是本机产品线也不是 `origin/main`。`git worktree list` 现为 4 棵（`Live2D-Ai` / `-closeout` / `-companion` / `-docs047`；后两棵是本机收口与文档线）；`origin/main` 在合并前仍按 §8 的旧七仓表理解，不要把 §0 推到 GitHub。
 
 与 `origin/main` 的边界：工厂仍 **0**、无动态加载器；打包清单 6 个（`external-input`、`local-tts`、`local-engine`、`a2a`、`cosyvoice3-tts`、`desk-pet`，不含 `persona`/`memory`/`voice-input`，三者留盘不挂回）；说话用主链（**出厂不设人设**：用户没写 `system_prompt` 就是空串，另有钉住的事、热卡、最近对话，热卡没向量时为空）；识别与出声分档见 §7（`/voice/transcript` 是 410 `voice_retired`）；桌宠由 `/app/` 角标切换开窗、右键六组，`pet-desktop` 仍禁止挂回，Windows 启动器无 Mod 预加载。

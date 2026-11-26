@@ -196,7 +196,7 @@ pub fn parse_args_for(os: &str, args: &[String]) -> Result<Command, CliError> {
 ///
 /// `os` 取 `std::env::consts::OS` 的值（`"windows"` / `"linux"` / `"macos"`）。
 /// 抽成纯函数是为了在 Linux 上钉住两侧语义（Linux 上没有 Windows 实机）：
-/// Windows → `Web { port: 18080 }`（随后由 `browser` 模块自开启动器页）；
+/// Windows → `Web { port: 18080 }`（无窗；监听成功不再打开浏览器）；
 /// 其它 → `Info`（Linux 点火仍由 `scripts/ignite.sh` 显式带 `--web`）。
 pub fn default_command(os: &str, dev_mode: bool) -> Command {
     if os == "windows" {

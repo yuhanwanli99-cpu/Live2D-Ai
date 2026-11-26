@@ -278,7 +278,7 @@ fn flags_are_order_independent_and_combinable() {
 // ===== 0.4.0 rc.1：Windows 包「双击即用」的缺省命令 =====
 
 /// 纯函数（按 `std::env::consts::OS` 的字符串）钉住两侧语义：
-/// Windows → Web 18080（随后自开浏览器）；其它目标 → Info。
+/// Windows → Web 18080（无窗，不因此打开浏览器）；其它目标 → Info。
 #[test]
 fn default_command_is_web_only_for_windows() {
     assert_eq!(
@@ -302,8 +302,16 @@ fn default_command_is_web_only_for_windows() {
         18080,
         "包里写死的是 127.0.0.1:18080"
     );
-    // 本机（Linux）无参数仍是 Info：`parse_args` 的缺省分支读同一常量。
-    assert_eq!(parse_args(&args(&[])), Ok(Command::Info));
+    // 不读本机 OS：Windows 无参是 Web，其它目标无参是 Info。
+    assert_eq!(parse_args_for("linux", &args(&[])), Ok(Command::Info));
+    assert_eq!(parse_args_for("macos", &args(&[])), Ok(Command::Info));
+    assert_eq!(
+        parse_args_for("windows", &args(&[])),
+        Ok(Command::Web {
+            port: super::DEFAULT_HTTP_PORT,
+            dev_mode: false,
+        })
+    );
 }
 
 // ===== S6（2026-11-25）：`--desk-pet` 已删除 =====
@@ -336,7 +344,9 @@ fn desk_pet_flag_is_now_an_unknown_argument() {
     }
 }
 
-/// 缺省命令不受影响：Windows 双击仍是 `--web` 18080（窗不再由命令行开）。
+/// 缺省命令不受影响：Windows 无参仍是 `--web` 18080。
+///
+/// 双击入口已经换成 Flutter 启动器。宿主这条命令只听端口，不开浏览器。
 #[test]
 fn default_command_on_windows_stays_web_not_desk_pet() {
     assert_eq!(
@@ -352,6 +362,10 @@ fn default_command_on_windows_stays_web_not_desk_pet() {
             port: 18080,
             dev_mode: false,
         })
+    );
+    assert!(
+        !crate::host_layout::opens_browser_on_listen(),
+        "Windows 无参等价于 --web，但监听成功不再打开浏览器"
     );
 }
 
