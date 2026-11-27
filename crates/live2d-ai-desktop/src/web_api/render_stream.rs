@@ -47,6 +47,28 @@ use l2d::renderer::{FIXED_DT_60HZ, OffscreenRenderer};
 
 /// WS 路径（is_ws_path 与请求循环共用同一常量）。
 pub const WS_PATH: &str = "/ws/render";
+/// 只读诊断端点（GET；loopback；不需要 Origin）。
+pub const STATE_PATH: &str = "/api/v1/render/state";
+
+/// cpal 回调发布的实时口型电平（f32 bits）。**独立静态量**：不初始化 hub、
+/// 不分配、不加锁——音频回调线程里只做一次 relaxed store。
+static PUBLISHED_MOUTH_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// 音频回调侧发布口型电平（0..1；NaN/负值/超界钳位）。渲染流未启动也安全。
+pub fn publish_mouth(value: f32) {
+    let clamped = if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    PUBLISHED_MOUTH_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// 已发布的口型电平（0..1）。
+pub fn published_mouth() -> f32 {
+    f32::from_bits(PUBLISHED_MOUTH_BITS.load(Ordering::Relaxed))
+}
+
 /// 帧头 magic：ASCII L2DR。
 pub const FRAME_MAGIC: [u8; 4] = *b"L2DR";
 /// 帧头长度（含 4 字节保留字段）。
@@ -168,6 +190,11 @@ impl RenderHub {
         (self.width, self.height)
     }
 
+    /// 已广播帧数（= 最后一次分配的 seq；诊断端点用）。
+    pub fn frame_count(&self) -> u32 {
+        self.seq.load(Ordering::Relaxed)
+    }
+
     /// 当前订阅者数。
     pub fn subscriber_count(&self) -> usize {
         self.subscribers
@@ -176,7 +203,9 @@ impl RenderHub {
             .unwrap_or_else(|e| e.into_inner().len())
     }
 
-    /// 口型电平（0..1）。
+    /// 口型电平（0..1）。诊断/单测读取用；渲染循环读的是
+    /// [publish_mouth] 发布的音频真值（本方法只是镜像，供测试断言）。
+    #[allow(dead_code)]
     pub fn mouth(&self) -> f32 {
         f32::from_bits(self.mouth_bits.load(Ordering::Relaxed))
     }
@@ -319,8 +348,10 @@ fn render_loop(hub: &Arc<RenderHub>) {
         if hub.subscriber_count() == 0 {
             return;
         }
-        // 口型：客户端 JSON → ParamMouthOpenY（0..1 直接映射）。
-        let mouth = hub.mouth();
+        // 口型：宿主播放时钟（cpal 回调发布的 RMS 电平）→ ParamMouthOpenY。
+        // 渲染流自己不再持有口型来源（客户端 JSON 读侧未接，见 spawn_connection）。
+        let mouth = published_mouth();
+        hub.set_mouth(mouth);
         let _ = renderer.core().set_parameter(MOUTH_PARAM, mouth);
         if let Err(err) = renderer.update(FIXED_DT_60HZ) {
             hub.broadcast_error(format!("模型步进失败：{err}"));
@@ -356,6 +387,22 @@ fn render_loop(hub: &Arc<RenderHub>) {
             next_frame = now;
         }
     }
+}
+
+/// 只读诊断 JSON：{frames, subscribers, width, height, mouth}。
+///
+/// frames = 已广播帧数（seq 终值）；mouth = 最近一次 cpal 发布的口型电平。
+pub fn render_state_json() -> String {
+    let hub = hub();
+    let (width, height) = hub.size();
+    serde_json::json!({
+        "frames": hub.frame_count(),
+        "subscribers": hub.subscriber_count(),
+        "width": width,
+        "height": height,
+        "mouth": published_mouth(),
+    })
+    .to_string()
 }
 
 /// 渲染模型的绝对路径：cwd 相对路径（打包树 assets/models/...）。
@@ -486,6 +533,27 @@ mod tests {
         assert_eq!(parse_client_message(r#"{"type":"hello"}"#), None);
         assert_eq!(parse_client_message("not json"), None);
         assert_eq!(parse_client_message(r#"{"type":"mouth"}"#), None);
+    }
+
+    #[test]
+    fn publish_mouth_clamps_and_state_numbers_are_consistent() {
+        publish_mouth(0.5);
+        assert!((published_mouth() - 0.5).abs() < f32::EPSILON);
+        publish_mouth(-1.0);
+        assert_eq!(published_mouth(), 0.0);
+        publish_mouth(9.0);
+        assert_eq!(published_mouth(), 1.0);
+        publish_mouth(f32::NAN);
+        assert_eq!(published_mouth(), 0.0);
+        publish_mouth(0.42);
+        let state: serde_json::Value =
+            serde_json::from_str(&render_state_json()).expect("state JSON 应可解析");
+        assert_eq!(state["width"].as_u64(), Some(u64::from(hub().size().0)));
+        assert_eq!(state["height"].as_u64(), Some(u64::from(hub().size().1)));
+        assert!(state["frames"].is_u64());
+        assert!(state["subscribers"].is_u64());
+        let mouth = state["mouth"].as_f64().expect("mouth 应为数字");
+        assert!((mouth - 0.42).abs() < 1e-6, "mouth={mouth}");
     }
 
     #[test]

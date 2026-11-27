@@ -302,7 +302,8 @@ fn dispatch_chat_wrong_method_returns_405() {
 /// 判据是 mod.rs **生产段**里的调用形状，不是「提到过这个名字」：注释先剥掉
 /// （本仓习惯把「为什么」写进注释，不剥会被自己的说明文字判红）。
 ///
-/// - respond_and_log( 恰好 **10** 次 = 1 处定义 + 9 处调用（API 前置路由
+/// - respond_and_log( 恰好 **11** 次 = 1 处定义 + 10 处调用（2026-11-27 C9 新增
+///   GET /api/v1/render/state 只读诊断一处；API 前置路由
 ///   chat draft / chat session / external chat / voice transcript / voice asr / mods +
 ///   WS Origin 拒绝 + WS 方法/路径错 + A2A 一处：2026-10-19 起两条 A2A 路径
 ///   都是未挂载存根、循环内直接 respond，不再派生 POST 工作线程 —— 原
@@ -326,8 +327,8 @@ fn pre_dispatch_responses_go_through_respond_and_log() {
     let calls = code.matches("respond_and_log(").count();
     let direct = code.matches("request.respond(").count();
     assert!(
-        calls == 10,
-        "respond_and_log 的调用形状变了：期望 10（1 定义 + 9 调用）；新增一条前置路由就把它一起改大 —— 直接 request.respond 会让响应绕过 dispatch 的分级日志（F-0001-01）。当前={calls}"
+        calls == 11,
+        "respond_and_log 的调用形状变了：期望 11（1 定义 + 10 调用；含 C9 render.state）；新增一条前置路由就把它一起改大 —— 直接 request.respond 会让响应绕过 dispatch 的分级日志（F-0001-01）。当前={calls}"
     );
     assert!(
         direct == 4,

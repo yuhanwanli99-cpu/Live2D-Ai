@@ -394,6 +394,9 @@ fn render_block(
     // RMS 只对最终写给声卡的值计算（含补零与打断静音）→ 口型不抢跑。
     let level = meter.push(out);
     shared.mouth_bits.store(level.to_bits(), Ordering::Release);
+    // C9（M2）：同一电平发布给桌面渲染流（/ws/render 口型）。
+    // 独立原子量、无分配/无锁，渲染流未启动时同样安全（只写一个 static）。
+    crate::web_api::render_stream::publish_mouth(level);
 }
 
 /// 构造一对脱离声卡的（生产者、消费者），供无设备环境的确定性单测使用。

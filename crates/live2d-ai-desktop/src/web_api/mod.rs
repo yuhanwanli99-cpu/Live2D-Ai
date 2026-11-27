@@ -775,6 +775,22 @@ pub fn run_request_loop(server: tiny_http::Server, ctx: ServerContext) {
             }
             continue;
         }
+        // C9（M2）：只读诊断端点——桌面帧流与口型电平的轮询取证。
+        // 只读 GET、无副作用、无 Origin 要求；监听本身已限定 loopback。
+        if method == Method::Get && path == crate::web_api::render_stream::STATE_PATH {
+            let body = crate::web_api::render_stream::render_state_json();
+            let resp = Response::from_string(body).with_header(
+                tiny_http::Header::from_bytes(
+                    &b"Content-Type"[..],
+                    &b"application/json; charset=utf-8"[..],
+                )
+                .expect("Content-Type header"),
+            );
+            // 走统一出口（分级日志），与其它前置路由同一套解释；
+            // 也保持 tests_mod 的「直接 request.respond 计数」断言不变。
+            respond_and_log(request, &method, &path, "render.state", resp);
+            continue;
+        }
         // 节点 E E2：Web 静态资产（/models/* 模型资产 + /render* WASM 渲染页）。
         // 先于 dispatch 处理（纯读盘静态，非 API；GET 无 body 不 consume）。
         if let Some(resp) = crate::web_api::wasm_assets::handle_assets(&method, &path) {
