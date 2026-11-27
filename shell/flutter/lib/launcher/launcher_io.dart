@@ -7,6 +7,7 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 
 import 'config_dir.dart';
+import 'function_packages.dart';
 import 'controller.dart';
 import 'host_port.dart';
 import 'instance_record.dart';
@@ -33,6 +34,19 @@ LauncherController buildDesktopController() {
     openSession: () {
       final int? port = holder.snapshot.port;
       return DesktopSessionOpener().open(port);
+    },
+    installPackages: () async {
+      final String? dir = FunctionPackageInstaller.exeDir();
+      if (dir == null) return '找不到启动器所在目录';
+      final FunctionPackageInstaller installer = FunctionPackageInstaller(
+        port: holder.snapshot.port ?? defaultHostPort,
+        baseDir: dir,
+      );
+      try {
+        return (await installer.installAll()).message;
+      } finally {
+        installer.close();
+      }
     },
   );
   return holder;

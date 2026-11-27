@@ -995,3 +995,79 @@ fn director_config_get_normalizes_missing_and_unknown_values() {
     let _ = std::fs::remove_dir_all(&dir);
     drop(supervisor);
 }
+
+#[cfg(unix)]
+#[test]
+fn install_missing_directory_returns_400_not_silent_ok() {
+    let (root, manifest) = spawn_tree("install-missing");
+    let mods_root = root.join("mods");
+    let ctx = ctx_with_manifest_path(&manifest);
+    let missing = root.join("does-not-exist");
+    let body = format!(
+        r#"{{"enabled":[],"install":{}}}"#,
+        serde_json::to_string(&missing.display().to_string()).expect("json")
+    );
+    let (status, json) = post_select(&ctx, &mods_root, &body);
+    assert_eq!(status, 400, "不存在的安装目录不能 200: {json}");
+    assert_eq!(json["error"]["code"], "install_failed", "{json}");
+    assert_eq!(
+        post_select(&ctx, &mods_root, r#"{"enabled":[],"uninstall":"nope"}"#).0,
+        400
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn external_process_death_is_reaped_and_next_enable_restarts() {
+    let (root, manifest) = spawn_tree("restart");
+    let mods_root = root.join("mods");
+    let id = format!("restart-mod-{}", std::process::id());
+    let mod_dir = mods_root.join(&id);
+    std::fs::create_dir_all(&mod_dir).expect("mod 目录");
+    std::fs::write(
+        mod_dir.join("mod.toml"),
+        format!(
+            "schema = 2\nid = \"{id}\"\nname = \"restart\"\nversion = \"0.1.0\"\n\
+             api_version = 1\nkind = \"process\"\nentry = \"run.sh\"\nprotocol = \"t/1\"\n"
+        ),
+    )
+    .expect("清单");
+    write_exec(
+        &mod_dir.join("run.sh"),
+        "#!/bin/sh\necho $$ > pid\necho READY\nsleep 30\n",
+    );
+    let ctx = ctx_with_manifest_path(&manifest);
+    let body = format!(r#"{{"enabled":["{id}"]}}"#);
+    let (status, json) = post_select(&ctx, &mods_root, &body);
+    assert_eq!(status, 200, "{json}");
+    assert_eq!(json["started"], serde_json::json!([id]), "{json}");
+    let pid_file = mod_dir.join("pid");
+    assert!(wait_for(&pid_file), "进程必须启动并写 pid");
+    let first_pid: u32 = std::fs::read_to_string(&pid_file)
+        .expect("pid")
+        .trim()
+        .parse()
+        .expect("pid number");
+    let _ = std::process::Command::new("kill")
+        .arg("-9")
+        .arg(first_pid.to_string())
+        .status();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let (status, json) = post_select(&ctx, &mods_root, &body);
+    assert_eq!(status, 200, "{json}");
+    assert_eq!(
+        json["started"],
+        serde_json::json!([id]),
+        "退出后再次启用必须重新拉起: {json}"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let second_pid: u32 = std::fs::read_to_string(&pid_file)
+        .expect("new pid")
+        .trim()
+        .parse()
+        .expect("pid number");
+    assert_ne!(first_pid, second_pid, "必须是新进程");
+    let _ = post_select(&ctx, &mods_root, r#"{"enabled":[]}"#);
+    let _ = std::fs::remove_dir_all(&root);
+}

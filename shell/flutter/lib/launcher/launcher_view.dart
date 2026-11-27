@@ -55,6 +55,8 @@ class _LauncherAppState extends State<LauncherApp> {
         onStart: widget.controller.start,
         onStop: widget.controller.stop,
         onOpenSession: widget.controller.openSession,
+        onInstallPackages: widget.controller.installFunctionPackages,
+        installNotice: widget.controller.installNotice,
       ),
     );
   }
@@ -66,6 +68,8 @@ class LauncherView extends StatelessWidget {
     required this.onStart,
     required this.onStop,
     this.onOpenSession,
+    this.onInstallPackages,
+    this.installNotice,
     super.key,
   });
 
@@ -73,6 +77,8 @@ class LauncherView extends StatelessWidget {
   final Future<void> Function() onStart;
   final Future<void> Function() onStop;
   final Future<void> Function()? onOpenSession;
+  final Future<void> Function()? onInstallPackages;
+  final String? installNotice;
 
   @override
   Widget build(BuildContext context) {
@@ -128,8 +134,20 @@ class LauncherView extends StatelessWidget {
                         },
                         child: const Text('打开会话'),
                       ),
+                    if (snapshot.phase == LauncherPhase.ready &&
+                        onInstallPackages != null)
+                      OutlinedButton(
+                        onPressed: () {
+                          unawaited(onInstallPackages!());
+                        },
+                        child: const Text('安装功能包'),
+                      ),
                   ],
                 ),
+                if (installNotice != null) ...<Widget>[
+                  const SizedBox(height: Space.s3),
+                  Text(installNotice!, style: text.bodySmall),
+                ],
                 const SizedBox(height: Space.s5),
                 Text('关闭本窗口不会停止宿主。', style: text.bodySmall),
               ],

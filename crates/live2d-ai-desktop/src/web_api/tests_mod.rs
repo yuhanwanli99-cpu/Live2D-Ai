@@ -181,7 +181,7 @@ fn dispatch_status_returns_200_unconfigured() {
     assert_eq!(resp.status_code().0, 200);
     let body = body_to_string(resp);
     assert!(
-        body.contains("\"version\":\"0.7.0-rc.1\""),
+        body.contains(&format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"))),
         "status 必须带服务版本，实际 = {body}"
     );
     assert!(

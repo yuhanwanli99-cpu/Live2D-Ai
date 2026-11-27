@@ -74,10 +74,23 @@ fn split_dep(dep: &str) -> (&str, Option<&str>) {
 
 /// 把一份包目录复制到 `mods_root/<目录名>`。目录名就是 id。
 pub fn install_package(mods_root: &Path, package: &Path) -> Result<PathBuf, String> {
-    let id = package
+    // 2026-11-28（验收修复）：安装目录名优先取清单里的 `id`。
+    // 发布物常带版本目录名（desk-pet-1.0.0），而扫描要求目录名 == 清单 id；
+    // 按目录名装会把包装成不可用行。清单读不出来时再回退目录名。
+    let dir_name = package
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| "包目录没有名字".to_string())?;
+    let manifest_id = std::fs::read_to_string(package.join("mod.toml"))
+        .ok()
+        .and_then(|text| crate::mods_scan_toml::parse(&text).ok())
+        .and_then(|doc| {
+            doc.top
+                .get("id")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+        });
+    let id = manifest_id.as_deref().unwrap_or(dir_name);
     if !crate::mods_scan::valid_id(id) {
         return Err(format!("包目录 `{id}` 不是合法 id"));
     }
@@ -119,7 +132,8 @@ fn copy_dir(src: &Path, dest: &Path) -> Result<(), String> {
 
 /// 宿主进程里已经握手成功的 schema 2 进程。正式二进制从发现接口调用这里。
 fn running_table() -> &'static Mutex<HashMap<String, ExternalProc>> {
-    static TABLE: std::sync::OnceLock<Mutex<HashMap<String, ExternalProc>>> = std::sync::OnceLock::new();
+    static TABLE: std::sync::OnceLock<Mutex<HashMap<String, ExternalProc>>> =
+        std::sync::OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -143,6 +157,19 @@ pub fn reconcile_protocol(
         })
         .collect();
     let wanted_ids: Vec<String> = wanted.iter().map(|row| row.id.clone()).collect();
+    // 2026-11-28（验收修复）：先回收**已经退出**的进程槽。
+    // 原来 running_table 只看 id 在不在表里，子进程退出后仍被当成「运行中」，
+    // 于是再次勾选不会重启（HTTP 200 但进程不见了）。
+    if let Ok(mut guard) = running_table().lock() {
+        guard.retain(|id, proc| {
+            if proc.is_alive() {
+                true
+            } else {
+                tracing::info!(target: "mod", mod_id = %id, "外置 Mod 进程已退出，回收运行槽");
+                false
+            }
+        });
+    }
     let running = running_ids();
     for id in &running {
         if !wanted_ids.iter().any(|wanted_id| wanted_id == id) && stop_installed(id) {
@@ -243,6 +270,11 @@ impl ExternalProc {
         Ok(Self { child, lines })
     }
 
+    /// 子进程是否还活着（已退出 = false；不改变就绪判定）。
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     /// 进程还在且没看到 `READY` 就是启动中。
     pub fn poll(&mut self) -> Handshake {
         let text = self
@@ -312,10 +344,7 @@ mod tests {
 
     #[test]
     fn schema1_still_loads_and_scan_does_not_run_entry() {
-        let root = std::env::temp_dir().join(format!(
-            "l2d-schema1-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("l2d-schema1-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let dir = root.join("mods").join("plain-tool");
         let sentinel = root.join("sentinel");
@@ -401,7 +430,10 @@ mod tests {
         proc.stop();
 
         let bad = root.join("pkg").join("bad-tool");
-        write_exec(&bad.join("run.sh"), "#!/bin/sh\necho FAIL 配置打不开\nexit 1\n");
+        write_exec(
+            &bad.join("run.sh"),
+            "#!/bin/sh\necho FAIL 配置打不开\nexit 1\n",
+        );
         fs::write(
             bad.join("mod.toml"),
             "schema = 2\nid = \"bad-tool\"\nname = \"bad\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"run.sh\"\nprotocol = \"1\"\n",
@@ -410,7 +442,8 @@ mod tests {
         install_package(&mods, &bad).unwrap();
         let rows = scan(&mods, &[]);
         let bad_row = rows.iter().find(|row| row.id == "bad-tool").unwrap();
-        let mut failed = ExternalProc::spawn(bad_row.program.as_ref().unwrap(), &bad_row.dir).unwrap();
+        let mut failed =
+            ExternalProc::spawn(bad_row.program.as_ref().unwrap(), &bad_row.dir).unwrap();
         match failed.wait_ready(Duration::from_secs(2)) {
             Handshake::Failed(message) => assert!(message.contains("FAIL"), "{message}"),
             other => panic!("应看见失败，实际 {other:?}"),
@@ -418,7 +451,10 @@ mod tests {
         uninstall_package(&mods, "sample-tool").unwrap();
         uninstall_package(&mods, "bad-tool").unwrap();
         let rows = scan(&mods, &[]);
-        assert!(rows.iter().all(|row| row.id != "sample-tool" && row.id != "bad-tool"));
+        assert!(
+            rows.iter()
+                .all(|row| row.id != "sample-tool" && row.id != "bad-tool")
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

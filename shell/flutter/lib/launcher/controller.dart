@@ -24,6 +24,7 @@ class LauncherController {
     this.readyTimeout = hostReadyTimeout,
     this.pause = _defaultPause,
     this.openSession,
+    this.installPackages,
     DateTime Function()? now,
   }) : now = now ?? DateTime.now;
 
@@ -36,6 +37,13 @@ class LauncherController {
   final Duration readyTimeout;
   final Future<void> Function() pause;
   final Future<void> Function()? openSession;
+
+  /// M5：安装发布包自带的功能包（启动器「安装功能包」按钮）。
+  final Future<String> Function()? installPackages;
+
+  /// 安装结果/进度提示（不写进宿主状态机）。
+  String? installNotice;
+
   final DateTime Function() now;
 
   LauncherSnapshot snapshot = const LauncherSnapshot.notRunning();
@@ -55,6 +63,27 @@ class LauncherController {
   }
 
   /// 打开窗口后调用。没有记录就停在未运行，不自己拉起宿主。
+  /// M5（2026-11-28 验收修复）：启动器上的「安装功能包」入口。
+  ///
+  /// 只在本机宿主就绪后运行；结果写 installNotice，界面即时可见，
+  /// 安装本身走宿主 POST /api/v1/mods/discovered（Origin 校验真实开启）。
+  Future<void> installFunctionPackages() async {
+    final Future<String> Function()? install = installPackages;
+    if (install == null || _op || snapshot.phase != LauncherPhase.ready) {
+      return;
+    }
+    _op = true;
+    installNotice = '正在安装功能包…';
+    _emit(snapshot);
+    try {
+      installNotice = await install();
+    } catch (error) {
+      installNotice = '安装失败：$error';
+    }
+    _op = false;
+    _emit(snapshot);
+  }
+
   Future<void> refresh() async {
     if (_op) return;
     _op = true;

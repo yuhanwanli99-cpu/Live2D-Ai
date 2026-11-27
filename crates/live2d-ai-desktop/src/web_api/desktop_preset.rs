@@ -53,6 +53,8 @@ pub struct LastCue {
 pub struct DesktopPresetDriver {
     runtime: PresetRuntime,
     now_ms: f64,
+    /// 播放时钟：只有声卡真的出声时才前进；TTL 与放回都按它算。
+    play_ms: f64,
     table: &'static str,
     pub frames: u64,
     pub action_cues: u64,
@@ -61,6 +63,11 @@ pub struct DesktopPresetDriver {
     pub revoked: u64,
     pub released: u64,
     last: Option<LastCue>,
+    /// 已入队、等该句音频真正出声的 cue（FIFO）。
+    pending: Vec<PendingCue>,
+    silent_ms: f64,
+    audible_seen: bool,
+    fallback_clock: bool,
     events: Vec<PresetEvent>,
 }
 
@@ -70,12 +77,23 @@ impl Default for DesktopPresetDriver {
     }
 }
 
+/// 等待播放时钟到点的 cue（M2 时钟对齐：动作不抢跑在合成阶段）。
+#[derive(Debug, Clone)]
+struct PendingCue {
+    id: String,
+    intensity: Option<f64>,
+    ttl_ms: Option<f64>,
+    sentence_seq: Option<u64>,
+    queued_at_wall_ms: f64,
+}
+
 impl DesktopPresetDriver {
-    /// 新驱动：内建预设表，时钟从 0 开始。
+    /// 新驱动：内建预设表，播放时钟从 0 开始。
     pub fn new() -> Self {
         Self {
             runtime: PresetRuntime::default(),
             now_ms: 0.0,
+            play_ms: 0.0,
             table: "builtin",
             frames: 0,
             action_cues: 0,
@@ -84,6 +102,10 @@ impl DesktopPresetDriver {
             revoked: 0,
             released: 0,
             last: None,
+            pending: Vec::new(),
+            silent_ms: 0.0,
+            audible_seen: false,
+            fallback_clock: false,
             events: Vec::new(),
         }
     }
@@ -104,10 +126,12 @@ impl DesktopPresetDriver {
 
     /// 处理一帧 action_cue.data（{epoch, covers_upto_seq, cues, baseline?, reason?}）。
     ///
-    /// baseline:true 先整表放回（撤销），再按 cues 应用（基线里通常为空）。
+    /// **时钟纪律（2026-11-28 验收修复）**：cue 只入队，不在这里应用。
+    /// 应用时机 = 该句音频在声卡上首次出现非零电平（与口型同一路时钟）。
     pub fn on_action_cue(&mut self, data: &Value, sink: &mut impl PresetSink) {
         self.action_cues += 1;
         if data.get("baseline").and_then(Value::as_bool) == Some(true) {
+            self.pending.clear();
             self.revoke(sink);
         }
         let cues = data
@@ -116,12 +140,12 @@ impl DesktopPresetDriver {
             .cloned()
             .unwrap_or_default();
         for cue in &cues {
-            self.on_cue(cue, sink);
+            self.enqueue_cue(cue);
         }
     }
 
-    /// 应用一条 cue。未知 id / 非 legacy 形态都只计数，不动参数（静默降级）。
-    fn on_cue(&mut self, cue: &Value, sink: &mut impl PresetSink) {
+    /// cue 先做 legacy 形态校验并入队；未知 id 等到真正应用时再计 ignored。
+    fn enqueue_cue(&mut self, cue: &Value) {
         if cue.get("field").is_some() {
             self.ignored += 1;
             tracing::debug!(target: "mod", "桌面动作预设跳过 v1 三字段 cue（M2 未接）");
@@ -131,35 +155,61 @@ impl DesktopPresetDriver {
             self.ignored += 1;
             return;
         };
-        let intensity = cue.get("intensity").and_then(Value::as_f64);
-        let ttl_ms = cue.get("ttl_ms").and_then(Value::as_f64);
-        let sentence_seq = cue.get("sentence_seq").and_then(Value::as_u64);
-        let cmd = self
-            .runtime
-            .resolve(Some(id), intensity, ttl_ms, Some("action_cue"));
-        if self.runtime.handle(cmd, self.now_ms, sink) {
+        self.pending.push(PendingCue {
+            id: id.to_string(),
+            intensity: cue.get("intensity").and_then(Value::as_f64),
+            ttl_ms: cue.get("ttl_ms").and_then(Value::as_f64),
+            sentence_seq: cue.get("sentence_seq").and_then(Value::as_u64),
+            queued_at_wall_ms: self.now_ms,
+        });
+    }
+
+    fn has_active(&self) -> bool {
+        self.face_id().is_some() || self.gesture_id().is_some()
+    }
+
+    /// 应用队首 cue（播放时钟 = self.play_ms）。
+    fn apply_pending(&mut self, sink: &mut impl PresetSink) {
+        let Some(cue) = self.pending.first().cloned() else {
+            return;
+        };
+        self.pending.remove(0);
+        let cmd = self.runtime.resolve(
+            Some(cue.id.as_str()),
+            cue.intensity,
+            cue.ttl_ms,
+            Some("action_cue"),
+        );
+        if self.runtime.handle(cmd, self.play_ms, sink) {
             self.applied += 1;
             self.last = Some(LastCue {
-                id: id.to_string(),
-                sentence_seq,
-                ttl_ms: ttl_ms.unwrap_or(0.0),
-                intensity: intensity.unwrap_or(0.0),
-                at_ms: self.now_ms,
+                id: cue.id.clone(),
+                sentence_seq: cue.sentence_seq,
+                ttl_ms: cue.ttl_ms.unwrap_or(0.0),
+                intensity: cue.intensity.unwrap_or(0.0),
+                at_ms: self.play_ms,
             });
             self.events.push(PresetEvent::Applied {
-                id: id.to_string(),
-                ttl_ms: ttl_ms.unwrap_or(0.0),
-                intensity: intensity.unwrap_or(0.0),
-                sentence_seq,
+                id: cue.id.clone(),
+                ttl_ms: cue.ttl_ms.unwrap_or(0.0),
+                intensity: cue.intensity.unwrap_or(0.0),
+                sentence_seq: cue.sentence_seq,
             });
-            tracing::info!(target: "mod", preset = %id, sentence_seq = ?sentence_seq, ttl_ms = ?ttl_ms, "桌面动作预设已应用");
+            tracing::info!(
+                target: "mod",
+                preset = %cue.id,
+                sentence_seq = ?cue.sentence_seq,
+                ttl_ms = ?cue.ttl_ms,
+                play_ms = self.play_ms,
+                "桌面动作预设已应用（播放时钟）"
+            );
         } else {
             self.ignored += 1;
-            tracing::debug!(target: "mod", preset = %id, "桌面动作预设未知 id，忽略");
+            tracing::debug!(target: "mod", preset = %cue.id, "桌面动作预设未知 id，忽略");
         }
     }
 
-    /// 整表放回（baseline / 会话停止）。
+    /// 整表放回（baseline / 会话停止 / 音频收尾）。
     pub fn revoke(&mut self, sink: &mut impl PresetSink) {
         let cmd = self.runtime.resolve(
             Some(l2d_preset::preset::REVOKE_ID),
@@ -167,23 +217,68 @@ impl DesktopPresetDriver {
             None,
             Some("revoke"),
         );
-        if self.runtime.handle(cmd, self.now_ms, sink) {
+        if self.runtime.handle(cmd, self.play_ms, sink) {
             self.revoked += 1;
             tracing::info!(target: "mod", "桌面动作预设整表放回");
         }
     }
 
-    /// 每帧推进时钟、到期放回、把活动预设写进 final_override。
+    /// 每帧推进**播放时钟**：只有声卡真的在出声（published_mouth > 阈值）才
+    /// 前进，TTL 与放回都按这个时钟走，动作才会和口型/声音同拍。
     ///
-    /// dt_ms 由调用方按真实帧间隔传入。槽位从有到无即一次撤销完成，
-    /// released 计数用于验收核对「动作撤销」。
+    /// 兜底：cue 入队后 4 秒仍没有可读输出（无音频/静音兜底/浏览器输出）时，
+    /// 改用墙钟推进，保证动作仍可见（不改变有声路径的对齐语义）。
     pub fn frame(&mut self, dt_ms: f64, sink: &mut impl PresetSink) {
-        if dt_ms.is_finite() && dt_ms > 0.0 {
-            self.now_ms += dt_ms;
-        }
+        let mouth = super::render_stream::published_mouth();
+        self.step(dt_ms, sink, mouth);
+    }
+
+    /// 生产帧循环调用；测试用注入电平（不碰进程级原子量，避免并行测试互扰）。
+    #[cfg(test)]
+    fn frame_at_mouth(&mut self, dt_ms: f64, sink: &mut impl PresetSink, mouth: f32) {
+        self.step(dt_ms, sink, mouth);
+    }
+
+    fn step(&mut self, dt_ms: f64, sink: &mut impl PresetSink, mouth: f32) {
+        let dt = if dt_ms.is_finite() && dt_ms > 0.0 {
+            dt_ms
+        } else {
+            0.0
+        };
+        self.now_ms += dt;
         self.frames += 1;
+        let audible = mouth > 0.01;
+        if audible {
+            self.play_ms += dt;
+            self.silent_ms = 0.0;
+            self.audible_seen = true;
+        } else {
+            self.silent_ms += dt;
+        }
+        if !self.has_active() && !self.pending.is_empty() {
+            let waited = self.now_ms - self.pending[0].queued_at_wall_ms;
+            if audible {
+                self.apply_pending(sink);
+            } else if waited >= 4000.0 {
+                self.fallback_clock = true;
+                self.play_ms += dt;
+                self.apply_pending(sink);
+            }
+        }
+        if self.fallback_clock && !audible {
+            self.play_ms += dt;
+        }
+        // 没有在播（也不在等第一声）时，用墙钟推进播放时钟：让放回段能走完。
+        // 等第一声期间（cue 已入队、槽为空）不推进，保证 at_ms 从播放起点算。
+        if !audible && !self.audible_seen && (self.has_active() || self.pending.is_empty()) {
+            self.play_ms += dt;
+        }
+        if self.has_active() && self.audible_seen && self.silent_ms >= 500.0 {
+            self.revoke(sink);
+            self.audible_seen = false;
+        }
         let before = (self.face_id(), self.gesture_id());
-        self.runtime.apply_frame(self.now_ms, sink);
+        self.runtime.apply_frame(self.play_ms, sink);
         let after = (self.face_id(), self.gesture_id());
         if let (Some(id), None) = (before.0, &after.0) {
             self.released += 1;
@@ -208,9 +303,9 @@ impl DesktopPresetDriver {
         std::mem::take(&mut self.events)
     }
 
-    /// 到点剩余毫秒（两槽取最晚）。
+    /// 到点剩余毫秒（两槽取最晚；播放时钟）。
     pub fn remaining_ms(&self) -> Option<f64> {
-        self.runtime.remaining_ms(self.now_ms)
+        self.runtime.remaining_ms(self.play_ms)
     }
 
     /// 诊断快照（/api/v1/render/state 的 preset 段）。
@@ -223,6 +318,8 @@ impl DesktopPresetDriver {
             "ignored": self.ignored,
             "revoked": self.revoked,
             "released": self.released,
+            "queued": self.pending.len(),
+            "play_ms": self.play_ms,
             "active_face": self.face_id(),
             "active_gesture": self.gesture_id(),
             "remaining_ms": self.remaining_ms(),
@@ -337,6 +434,66 @@ mod tests {
         json!({"epoch": 1, "covers_upto_seq": 0, "cues": cues})
     }
 
+    /// 动作不抢跑：静音期间只入队，第一次可读输出才应用。
+    #[test]
+    fn cue_waits_for_audible_playback() {
+        let mut driver = DesktopPresetDriver::new();
+        let mut sink = RecordingSink::default();
+        driver.on_action_cue(
+            &cue_frame(
+                json!([{"sentence_seq": 3, "preset_id": "smile", "intensity": 1, "ttl_ms": 2000}]),
+            ),
+            &mut sink,
+        );
+        // 2 秒静音（TTS 合成期 + 等待播放）：必须还没应用。
+        for _ in 0..20 {
+            driver.frame_at_mouth(100.0, &mut sink, 0.0);
+        }
+        assert_eq!(driver.applied, 0, "有声音之前不能应用动作");
+        assert_eq!(driver.diag_json()["queued"], 1);
+        // 第一次非零电平：应用，且 play_ms 就是这一刻。
+        driver.frame_at_mouth(16.0, &mut sink, 0.2);
+        assert_eq!(driver.applied, 1);
+        assert_eq!(driver.diag_json()["active_face"], "smile");
+        let at = driver.diag_json()["last"]["at_ms"].as_f64().unwrap_or(-1.0);
+        assert!(
+            (0.0..100.0).contains(&at),
+            "应用时刻应落在播放时钟起点附近: {at}"
+        );
+        // 有声 2.1 秒：到期放回。
+        for _ in 0..21 {
+            driver.frame_at_mouth(100.0, &mut sink, 0.2);
+        }
+        assert!(driver.released >= 1, "ttl 按有声时长到点必须放回");
+        assert_eq!(driver.diag_json()["active_face"], Value::Null);
+    }
+
+    /// 有声后停播：静音 500ms 内放回，不赖到下一句。
+    #[test]
+    fn silence_after_voice_revokes() {
+        let mut driver = DesktopPresetDriver::new();
+        let mut sink = RecordingSink::default();
+        driver.on_action_cue(
+            &cue_frame(
+                json!([{"sentence_seq": 1, "preset_id": "nod", "intensity": 1, "ttl_ms": 10000}]),
+            ),
+            &mut sink,
+        );
+        driver.frame_at_mouth(16.0, &mut sink, 0.3);
+        assert_eq!(driver.diag_json()["active_gesture"], "nod");
+        let mut guard = 0;
+        while driver.diag_json()["active_gesture"] != Value::Null && guard < 1000 {
+            driver.frame_at_mouth(16.0, &mut sink, 0.0);
+            guard += 1;
+        }
+        assert_eq!(
+            driver.diag_json()["active_gesture"],
+            Value::Null,
+            "静音放回未在 {guard} 帧内走完"
+        );
+        assert!(driver.revoked >= 1);
+    }
+
     #[test]
     fn legacy_expression_cue_applies_writes_and_undoes() {
         let mut driver = DesktopPresetDriver::new();
@@ -347,18 +504,16 @@ mod tests {
             ),
             &mut sink,
         );
+        assert_eq!(driver.applied, 0, "未出声时只入队");
+        driver.frame_at_mouth(16.0, &mut sink, 0.2);
         assert_eq!(driver.applied, 1);
         assert_eq!(driver.diag_json()["active_face"], "smile");
         assert_eq!(driver.diag_json()["last"]["sentence_seq"], 3);
-
-        driver.frame(16.0, &mut sink);
-        assert!(
-            !sink.values.is_empty(),
-            "应用后第一帧必须写出 final_override"
-        );
+        assert!(!sink.values.is_empty(), "应用后必须写出 final_override");
         let written_after_apply = sink.values.len();
-
-        driver.frame(120.0, &mut sink);
+        for _ in 0..30 {
+            driver.frame_at_mouth(16.0, &mut sink, 0.2);
+        }
         assert!(driver.released >= 1, "表情到点必须撤销");
         assert_eq!(driver.diag_json()["active_face"], Value::Null);
         assert_eq!(sink.values.len(), 0, "撤销后 override 必须清空");
@@ -375,19 +530,12 @@ mod tests {
             ),
             &mut sink,
         );
+        driver.frame_at_mouth(16.0, &mut sink, 0.2);
         assert_eq!(driver.diag_json()["active_gesture"], "nod");
-        driver.frame(16.0, &mut sink);
         assert!(!sink.values.is_empty());
-        // 到期后先走放回段：参数还在但逐步收到 0，放回走满才清槽。
-        driver.frame(100.0, &mut sink);
-        assert_eq!(
-            driver.diag_json()["active_gesture"],
-            "nod",
-            "放回途中仍占槽"
-        );
         let mut guard = 0;
-        while driver.diag_json()["active_gesture"] != Value::Null && guard < 40 {
-            driver.frame(16.0, &mut sink);
+        while driver.diag_json()["active_gesture"] != Value::Null && guard < 60 {
+            driver.frame_at_mouth(16.0, &mut sink, 0.2);
             guard += 1;
         }
         assert_eq!(driver.diag_json()["active_gesture"], Value::Null);
@@ -405,14 +553,14 @@ mod tests {
             ),
             &mut sink,
         );
-        driver.frame(16.0, &mut sink);
+        driver.frame_at_mouth(16.0, &mut sink, 0.2);
         driver.on_action_cue(
             &json!({"baseline": true, "reason": "stop", "cues": []}),
             &mut sink,
         );
         assert_eq!(driver.revoked, 1);
-        for _ in 0..40 {
-            driver.frame(16.0, &mut sink);
+        for _ in 0..240 {
+            driver.frame_at_mouth(16.0, &mut sink, 0.0);
         }
         assert_eq!(driver.diag_json()["active_face"], Value::Null);
         assert_eq!(sink.values.len(), 0);
@@ -429,9 +577,10 @@ mod tests {
             ])),
             &mut sink,
         );
+        assert_eq!(driver.ignored, 1, "v1 三字段 cue 在入队时就计 ignored");
+        driver.frame_at_mouth(16.0, &mut sink, 0.2);
         assert_eq!(driver.applied, 0);
-        assert_eq!(driver.ignored, 2);
-        driver.frame(16.0, &mut sink);
+        assert_eq!(driver.ignored, 2, "未知 id 在应用时计 ignored");
         assert!(sink.values.is_empty());
     }
 

@@ -692,12 +692,17 @@ fn discovered_select_with_root(
         .first()
         .cloned()
         .unwrap_or_else(|| PathBuf::from("mods"));
+    // 2026-11-28（验收修复）：安装/卸载失败必须如实返回错误，不能 200 + 静默。
     if let Some(source) = parsed.get("install").and_then(|value| value.as_str()) {
-        let _ = crate::mod_external::install_package(&mods_root, Path::new(source));
+        if let Err(reason) = crate::mod_external::install_package(&mods_root, Path::new(source)) {
+            return json_error(StatusCode(400), "install_failed", reason);
+        }
     }
     if let Some(id) = parsed.get("uninstall").and_then(|value| value.as_str()) {
         crate::mod_external::stop_installed(id);
-        let _ = crate::mod_external::uninstall_package(&mods_root, id);
+        if let Err(reason) = crate::mod_external::uninstall_package(&mods_root, id) {
+            return json_error(StatusCode(400), "uninstall_failed", reason);
+        }
     }
 
     // 勾选先落盘：失败 409 且**不启动任何进程**（执行单 §30）。
