@@ -118,6 +118,8 @@ pub mod packed_mods;
 pub mod playback_gate;
 /// /render 页面与 wasm-bindgen 产物文件名解析（0.4.7 rc.5：js 与 wasm 各自 hash）。
 pub mod render_page;
+/// M2 Step2：桌面渲染帧流（/ws/render）。
+pub mod render_stream;
 /// 通用 JSON 错误响应 helper（D-P0B 拆分承载，2026-08-29）。
 pub(crate) mod responses;
 /// 设置保存「必须重启」时的**自重启**落点（2026-10-09）：
@@ -750,6 +752,12 @@ pub fn run_request_loop(server: tiny_http::Server, ctx: ServerContext) {
                     crate::web_api::ws::check_request_origin(&request, ctx.security.port);
                 if let Err(resp) = origin_check {
                     respond_and_log(request, &method, &path, "ws.origin_reject", resp);
+                    continue;
+                }
+                if path == crate::web_api::render_stream::WS_PATH {
+                    if let Err(_resp) = crate::web_api::ws::handle_render_request(request) {
+                        tracing::debug!(path = %path, "render WS 升级失败：101 已发，stream 已 drop");
+                    }
                     continue;
                 }
                 let bc = ctx.broadcaster.clone();

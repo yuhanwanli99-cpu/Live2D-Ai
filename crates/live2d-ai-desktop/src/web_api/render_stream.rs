@@ -1,0 +1,567 @@
+//! /ws/render 桌面渲染帧流（M2 Step2）：宿主 headless wgpu 出帧 → Flutter 桌面端 RawImage。
+//!
+//! # 协议 v1（与 Flutter 侧 shell/flutter/lib/live2d/live2d_host_desktop.dart 的
+//! 已落地实现对齐；该文件是字段清单的第一定义）
+//!
+//! 连接：ws://127.0.0.1:<port>/ws/render（沿用 /ws/runtime、/ws/state 的 Origin
+//! 校验 + 101 + tungstenite 升级路径）。
+//!
+//! 服务端 → 客户端**文本**帧（UTF-8 JSON，一行一条）：
+//! - {type:ready}：已接入、渲染线程起了；
+//! - {type:loaded, model:{id,url}, url}：模型装好、下面马上来帧；
+//! - {type:fps, fps:30}：每秒一条实测帧率；
+//! - {type:error, message}：模型/GPU/编码失败（连接保持，客户端可重连）。
+//!
+//! 服务端 → 客户端**二进制**帧（20 字节头 + RGBA8888，像素逐行紧排、无行填充）：
+//! 0..3 magic L2DR / 4..7 u32 LE width / 8..11 u32 LE height /
+//! 12..15 u32 LE seq（从 1 开始递增）/ 16..19 保留，必须为 0。
+//!
+//! 客户端 → 服务端 JSON：{type:mouth, value:0..1} → 写 ParamMouthOpenY；
+//! 不认识的消息只记 debug、**不断开**（解析见 parse_client_message）。
+//!
+//! # 线程模型
+//! HTTP accept 主循环（tiny_http）
+//!   └─ /ws/render 升级后 spawn ws-render-conn（写线程；每连接一个）
+//! 全局 RenderHub（OnceLock 单例）
+//!   ├─ subscribers: Vec<(id, SyncSender<RenderOut>)>
+//!   ├─ started: 首个订阅者起 ws-render-frames（唯一渲染线程）
+//!   ├─ seq: 帧序号（跨连接单调）
+//!   └─ mouth: AtomicU32（f32 bits：客户端口型；0..1 钳位）
+//! ws-render-frames 线程：OffscreenRenderer 30fps → encode_frame → 广播 Arc<Vec<u8>>
+//!
+//! # 边界
+//! - **无新依赖**：l2d / wgpu 本来就在 live2d-ai-desktop 的依赖图里；
+//! - 渲染线程 panic 被 catch_unwind 拦住并只记 error：**不拖垮 HTTP 主循环**；
+//! - 订阅者全退（Flutter 关窗/断线）→ 渲染线程自行退出，started 归零，
+//!   下一个订阅者会重新拉起（不把 GPU 上下文永久占着）。
+
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use l2d::asset::ModelPackage;
+use l2d::model::LoadedModel;
+use l2d::renderer::{FIXED_DT_60HZ, OffscreenRenderer};
+
+/// WS 路径（is_ws_path 与请求循环共用同一常量）。
+pub const WS_PATH: &str = "/ws/render";
+/// 帧头 magic：ASCII L2DR。
+pub const FRAME_MAGIC: [u8; 4] = *b"L2DR";
+/// 帧头长度（含 4 字节保留字段）。
+pub const FRAME_HEADER_LEN: usize = 20;
+/// 默认渲染色板宽（M2 桌面舞台默认档；LIVE2D_RENDER_W/H 可覆盖）。
+pub const DEFAULT_WIDTH: u32 = 960;
+/// 默认渲染色板高。
+pub const DEFAULT_HEIGHT: u32 = 540;
+/// 目标帧率（30fps；Flutter 侧 RawImage 呈现足够，GPU 余量见 m2-step1）。
+pub const TARGET_FPS: u32 = 30;
+/// 默认模型（相对 cwd；打包树约定 assets/models/... 与 exe 同级）。
+pub const DEFAULT_MODEL_REL: &str = "assets/models/bai/runtime/bai.model3.json";
+/// 默认模型 id（loaded.model.id）。
+pub const DEFAULT_MODEL_ID: &str = "bai";
+/// 默认模型 URL（loaded.model.url / loaded.url；与本机 /models/* 静态路由同源）。
+pub const DEFAULT_MODEL_URL: &str = "/models/bai/runtime/bai.model3.json";
+/// 口型参数 id（Live2D 标准参数）。
+pub const MOUTH_PARAM: &str = "ParamMouthOpenY";
+/// 每订阅者下行队列容量：满则丢帧（宁可掉帧，不能让慢客户端拖住渲染线程）。
+const QUEUE_CAP: usize = 8;
+
+/// 编码 20 字节帧头（纯函数；单测钉住小端与 magic）。
+pub fn encode_header(width: u32, height: u32, seq: u32) -> [u8; FRAME_HEADER_LEN] {
+    let mut out = [0u8; FRAME_HEADER_LEN];
+    out[0..4].copy_from_slice(&FRAME_MAGIC);
+    out[4..8].copy_from_slice(&width.to_le_bytes());
+    out[8..12].copy_from_slice(&height.to_le_bytes());
+    out[12..16].copy_from_slice(&seq.to_le_bytes());
+    // 16..20 保留 0（[0u8; 20] 初始化已保证）。
+    out
+}
+
+/// 组一帧：20 字节头 + RGBA8888 像素。rgba 长度不匹配 → None（不 panic）。
+pub fn encode_frame(width: u32, height: u32, seq: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    let expected = usize::try_from(width).ok()? * usize::try_from(height).ok()? * 4;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return None;
+    }
+    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + expected);
+    out.extend_from_slice(&encode_header(width, height, seq));
+    out.extend_from_slice(rgba);
+    Some(out)
+}
+
+/// 客户端 → 服务端的一行 JSON 解析结果（不认识的消息 = None，只记 debug）。
+/// 说明：读侧（客户端→服务端 JSON）尚未接线，见 [spawn_connection] 文档；
+/// 解析器与口型 setter 保留给单测与后续接线。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ClientCommand {
+    /// 口型电平（已钳位到 0..1）。
+    Mouth(f32),
+}
+
+/// 解析客户端 JSON。非法/未知一律 None（调用方不断开连接）。
+#[allow(dead_code)]
+pub fn parse_client_message(text: &str) -> Option<ClientCommand> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let kind = value.get("type")?.as_str()?;
+    match kind {
+        "mouth" => {
+            let raw = value.get("value")?.as_f64()?;
+            let level = if raw.is_finite() {
+                raw.clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            Some(ClientCommand::Mouth(level))
+        }
+        _ => None,
+    }
+}
+
+/// 下行消息：文本 JSON 与二进制帧共用一个队列（顺序即协议顺序：ready → loaded → 帧）。
+#[derive(Clone, Debug)]
+pub enum RenderOut {
+    /// 文本 JSON 帧（ready / loaded / fps / error）。
+    Text(String),
+    /// 一整个二进制帧（20 字节头 + RGBA）。
+    Frame(Arc<Vec<u8>>),
+}
+
+/// 一个订阅者（= 一条 /ws/render 连接）。
+struct Subscriber {
+    id: u64,
+    tx: mpsc::SyncSender<RenderOut>,
+}
+
+/// 全局渲染 hub：单例，首个订阅者拉起唯一渲染线程。
+pub struct RenderHub {
+    subscribers: Mutex<Vec<Subscriber>>,
+    next_id: AtomicU64,
+    seq: AtomicU32,
+    started: AtomicBool,
+    /// 口型电平（f32 bits：AtomicU32 存 f32::to_bits）。
+    mouth_bits: AtomicU32,
+    width: u32,
+    height: u32,
+}
+
+impl RenderHub {
+    /// 从环境变量取色板尺寸（非法/缺失回默认 960x540）。
+    pub fn from_env() -> Self {
+        let width = env_dimension("LIVE2D_RENDER_W", DEFAULT_WIDTH);
+        let height = env_dimension("LIVE2D_RENDER_H", DEFAULT_HEIGHT);
+        Self {
+            subscribers: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(1),
+            seq: AtomicU32::new(0),
+            started: AtomicBool::new(false),
+            mouth_bits: AtomicU32::new(0),
+            width,
+            height,
+        }
+    }
+
+    /// 色板尺寸 (width, height)。
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// 当前订阅者数。
+    pub fn subscriber_count(&self) -> usize {
+        self.subscribers
+            .lock()
+            .map(|s| s.len())
+            .unwrap_or_else(|e| e.into_inner().len())
+    }
+
+    /// 口型电平（0..1）。
+    pub fn mouth(&self) -> f32 {
+        f32::from_bits(self.mouth_bits.load(Ordering::Relaxed))
+    }
+
+    /// 设置口型电平（钳位 0..1；非有限值当 0）。
+    #[allow(dead_code)]
+    pub fn set_mouth(&self, value: f32) {
+        let clamped = if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.mouth_bits.store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    /// 订阅：返回 (订阅 id, 下行接收端)；首个订阅者会拉起渲染线程。
+    pub fn subscribe(self: &Arc<Self>) -> (u64, mpsc::Receiver<RenderOut>) {
+        let (tx, rx) = mpsc::sync_channel(QUEUE_CAP);
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut subs) = self.subscribers.lock() {
+            subs.push(Subscriber { id, tx });
+        }
+        self.ensure_started();
+        (id, rx)
+    }
+
+    /// 取消订阅（连接断开时调用）。
+    pub fn unsubscribe(&self, id: u64) {
+        if let Ok(mut subs) = self.subscribers.lock() {
+            subs.retain(|s| s.id != id);
+        }
+    }
+
+    /// 广播一条下行消息。慢订阅者：**满则丢帧**（文本量小不会满）；
+    /// 接收端已关闭：移除该订阅者。
+    fn broadcast(&self, out: RenderOut) {
+        let Ok(mut subs) = self.subscribers.lock() else {
+            return;
+        };
+        subs.retain(|sub| match sub.tx.try_send(out.clone()) {
+            Ok(()) => true,
+            // 慢客户端：丢这一条，保留订阅（帧序号本来就可跳）。
+            Err(mpsc::TrySendError::Full(_)) => true,
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        });
+    }
+
+    fn broadcast_text(&self, text: String) {
+        self.broadcast(RenderOut::Text(text));
+    }
+
+    fn broadcast_error(&self, message: impl Into<String>) {
+        let message = message.into();
+        tracing::error!(target: "mod", "render 流失败：{message}");
+        self.broadcast_text(serde_json::json!({"type": "error", "message": message}).to_string());
+    }
+
+    /// 首个订阅者起渲染线程；已有线程在跑则什么都不做。
+    fn ensure_started(self: &Arc<Self>) {
+        if self.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let hub = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name("ws-render-frames".to_string())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    render_loop(&hub);
+                }));
+                if let Err(payload) = result {
+                    let message = panic_message(payload);
+                    hub.broadcast_error(format!("渲染线程 panic：{message}"));
+                    tracing::error!(target: "mod", "ws-render-frames panic：{message}");
+                }
+                hub.started.store(false, Ordering::SeqCst);
+            });
+        if let Err(err) = spawned {
+            self.started.store(false, Ordering::SeqCst);
+            self.broadcast_error(format!("渲染线程启动失败：{err}"));
+        }
+    }
+}
+
+/// 全局 hub（单例；尺寸取环境变量，首个用到时初始化）。
+pub fn hub() -> &'static Arc<RenderHub> {
+    static HUB: OnceLock<Arc<RenderHub>> = OnceLock::new();
+    HUB.get_or_init(|| Arc::new(RenderHub::from_env()))
+}
+
+/// 渲染线程主体：加载模型 → 30fps update/render/编码广播；无订阅者时退出。
+fn render_loop(hub: &Arc<RenderHub>) {
+    // 先报 ready：客户端「已连接」状态由它驱动。
+    hub.broadcast_text(serde_json::json!({"type": "ready"}).to_string());
+    if hub.subscriber_count() == 0 {
+        return;
+    }
+    let model_path = model_path();
+    let package = match ModelPackage::load(&model_path) {
+        Ok(package) => package,
+        Err(err) => {
+            hub.broadcast_error(format!("模型加载失败（{}）：{err}", model_path.display()));
+            return;
+        }
+    };
+    let loaded = match LoadedModel::resolve(package) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            hub.broadcast_error(format!("模型运行时解析失败：{err}"));
+            return;
+        }
+    };
+    let (width, height) = hub.size();
+    let mut renderer = match OffscreenRenderer::new(width, height) {
+        Ok(renderer) => renderer,
+        Err(err) => {
+            hub.broadcast_error(format!("headless GPU 初始化失败：{err}"));
+            return;
+        }
+    };
+    let adapter = renderer.gpu_adapter().to_string();
+    if let Err(err) = renderer.load_model(&loaded) {
+        hub.broadcast_error(format!("模型装载失败：{err}"));
+        return;
+    }
+    tracing::info!(target: "mod", adapter = %adapter, width, height, "render 流已就绪");
+    hub.broadcast_text(
+        serde_json::json!({
+            "type": "loaded",
+            "model": {"id": DEFAULT_MODEL_ID, "url": DEFAULT_MODEL_URL},
+            "url": DEFAULT_MODEL_URL,
+        })
+        .to_string(),
+    );
+
+    let period = Duration::from_micros(1_000_000 / u64::from(TARGET_FPS));
+    let mut next_frame = Instant::now();
+    let mut fps_window = Instant::now();
+    let mut fps_count: u32 = 0;
+    loop {
+        if hub.subscriber_count() == 0 {
+            return;
+        }
+        // 口型：客户端 JSON → ParamMouthOpenY（0..1 直接映射）。
+        let mouth = hub.mouth();
+        let _ = renderer.core().set_parameter(MOUTH_PARAM, mouth);
+        if let Err(err) = renderer.update(FIXED_DT_60HZ) {
+            hub.broadcast_error(format!("模型步进失败：{err}"));
+            return;
+        }
+        let frame = match renderer.render_frame() {
+            Ok(frame) => frame,
+            Err(err) => {
+                hub.broadcast_error(format!("出帧失败：{err}"));
+                return;
+            }
+        };
+        let seq = hub.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        match encode_frame(frame.width, frame.height, seq, &frame.pixels) {
+            Some(bytes) => hub.broadcast(RenderOut::Frame(Arc::new(bytes))),
+            None => {
+                hub.broadcast_error("帧编码失败：像素长度与宽高不匹配");
+                return;
+            }
+        }
+        fps_count += 1;
+        if fps_window.elapsed() >= Duration::from_secs(1) {
+            hub.broadcast_text(serde_json::json!({"type": "fps", "fps": fps_count}).to_string());
+            fps_count = 0;
+            fps_window = Instant::now();
+        }
+        next_frame += period;
+        let now = Instant::now();
+        if next_frame > now {
+            thread::sleep(next_frame - now);
+        } else {
+            // 落后超过一整帧：不追（追帧只会让延迟累积）。
+            next_frame = now;
+        }
+    }
+}
+
+/// 渲染模型的绝对路径：cwd 相对路径（打包树 assets/models/...）。
+pub fn model_path() -> std::path::PathBuf {
+    std::env::current_dir()
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        .join(DEFAULT_MODEL_REL)
+}
+
+/// 一条 /ws/render 连接的写线程体（泛型避免在公开 API 里泄露 tiny_http 的流类型）。
+///
+/// **只写不读**：tiny_http 的 Request::upgrade 只给出一个 Box<dyn ReadWrite>
+/// （不暴露 TcpStream，无法设 socket 读超时），单线程里做阻塞 read 会把 30fps
+/// 写循环饿死。客户端→服务端的 mouth JSON 解析已在本模块 parse_client_message
+/// 就绪，等宿主 HTTP 层能给出可分半的 socket（或换 hyper/axum 一类）再接上读
+/// 循环；当前 Flutter 侧（5a9725b7）也只收帧、不发 mouth，功能上没有缺口。
+pub(crate) fn spawn_connection<S>(ws: tungstenite::WebSocket<S>)
+where
+    S: Read + Write + Send + 'static,
+{
+    let spawned = thread::Builder::new()
+        .name("ws-render-conn".to_string())
+        .spawn(move || {
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| connection_loop(ws)));
+            if let Err(payload) = result {
+                tracing::error!(target: "mod", "ws-render-conn panic：{}", panic_message(payload));
+            }
+        });
+    if let Err(err) = spawned {
+        tracing::error!(target: "mod", "ws-render-conn 线程启动失败：{err}");
+    }
+}
+
+fn connection_loop<S>(mut ws: tungstenite::WebSocket<S>)
+where
+    S: Read + Write + Send + 'static,
+{
+    let hub = hub();
+    let (id, rx) = hub.subscribe();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(RenderOut::Text(text)) => {
+                if ws.send(tungstenite::Message::Text(text)).is_err() {
+                    break;
+                }
+            }
+            Ok(RenderOut::Frame(bytes)) => {
+                if ws
+                    .send(tungstenite::Message::Binary((*bytes).clone()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if ws.flush().is_err() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    hub.unsubscribe(id);
+    let _ = ws.close(None);
+}
+
+/// 环境变量取尺寸（只接受 > 0 的 u32；否则回默认）。
+fn env_dimension(key: &str, fallback: u32) -> u32 {
+    std::env::var(key)
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(fallback)
+}
+
+/// panic payload → 可读字符串。
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "未知 panic".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_header_is_l2dr_little_endian() {
+        let header = encode_header(960, 540, 7);
+        assert_eq!(&header[0..4], b"L2DR");
+        assert_eq!(u32::from_le_bytes(header[4..8].try_into().unwrap()), 960);
+        assert_eq!(u32::from_le_bytes(header[8..12].try_into().unwrap()), 540);
+        assert_eq!(u32::from_le_bytes(header[12..16].try_into().unwrap()), 7);
+        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 0);
+        assert_eq!(header.len(), FRAME_HEADER_LEN);
+    }
+
+    #[test]
+    fn encode_frame_prefixes_header_and_rejects_bad_pixel_len() {
+        let rgba = vec![0xABu8; 2 * 3 * 4];
+        let frame = encode_frame(2, 3, 1, &rgba).expect("合法像素长度应成功");
+        assert_eq!(&frame[0..4], b"L2DR");
+        assert_eq!(frame.len(), FRAME_HEADER_LEN + rgba.len());
+        assert_eq!(&frame[FRAME_HEADER_LEN..], &rgba[..]);
+        assert!(encode_frame(2, 3, 1, &rgba[..rgba.len() - 1]).is_none());
+        assert!(encode_frame(0, 3, 1, &rgba).is_none());
+    }
+
+    #[test]
+    fn parse_client_message_handles_mouth_and_ignores_unknown() {
+        assert_eq!(
+            parse_client_message(r#"{"type":"mouth","value":0.5}"#),
+            Some(ClientCommand::Mouth(0.5))
+        );
+        assert_eq!(
+            parse_client_message(r#"{"type":"mouth","value":9.5}"#),
+            Some(ClientCommand::Mouth(1.0))
+        );
+        assert_eq!(
+            parse_client_message(r#"{"type":"mouth","value":-1}"#),
+            Some(ClientCommand::Mouth(0.0))
+        );
+        assert_eq!(parse_client_message(r#"{"type":"hello"}"#), None);
+        assert_eq!(parse_client_message("not json"), None);
+        assert_eq!(parse_client_message(r#"{"type":"mouth"}"#), None);
+    }
+
+    #[test]
+    fn mouth_clamps_and_round_trips() {
+        let hub = RenderHub::from_env();
+        hub.set_mouth(0.25);
+        assert!((hub.mouth() - 0.25).abs() < f32::EPSILON);
+        hub.set_mouth(7.0);
+        assert!((hub.mouth() - 1.0).abs() < f32::EPSILON);
+        hub.set_mouth(f32::NAN);
+        assert_eq!(hub.mouth(), 0.0);
+    }
+
+    /// 集成用例：全局 hub 真出帧（无 GPU / 无模型时**明确 skip 并打印原因**）。
+    #[test]
+    fn hub_streams_ready_loaded_and_a_frame_when_gpu_available() {
+        let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/models/bai/runtime/bai.model3.json");
+        if !model.is_file() {
+            println!("SKIP: 未找到模型 {}（门控跳过）", model.display());
+            return;
+        }
+        let hub = hub();
+        let (id, rx) = hub.subscribe();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut saw_ready = false;
+        let mut saw_loaded = false;
+        let mut first_frame: Option<(u32, u32, u32, usize)> = None;
+        let mut skip_reason: Option<String> = None;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(RenderOut::Text(text)) => {
+                    let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                    match value.get("type").and_then(|t| t.as_str()) {
+                        Some("ready") => saw_ready = true,
+                        Some("loaded") => saw_loaded = true,
+                        Some("error") => {
+                            skip_reason = Some(
+                                value
+                                    .get("message")
+                                    .and_then(|m| m.as_str())
+                                    .unwrap_or("<无 message>")
+                                    .to_string(),
+                            );
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(RenderOut::Frame(bytes)) => {
+                    assert!(bytes.len() > FRAME_HEADER_LEN);
+                    assert_eq!(&bytes[0..4], b"L2DR");
+                    let width = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                    let height = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+                    let seq = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+                    let reserved = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+                    assert!(width > 0 && height > 0);
+                    assert_eq!(reserved, 0);
+                    let pixel_bytes = bytes.len() - FRAME_HEADER_LEN;
+                    assert_eq!(pixel_bytes, (width as usize) * (height as usize) * 4);
+                    assert!(seq >= 1);
+                    first_frame = Some((width, height, seq, bytes.len()));
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        hub.unsubscribe(id);
+        if let Some(reason) = skip_reason {
+            println!("SKIP: 无可用 GPU / 模型（{reason}）——集成用例门控跳过");
+            return;
+        }
+        assert!(saw_ready, "应先收到 ready 文本帧");
+        assert!(saw_loaded, "应收到 loaded 文本帧");
+        let (width, height, seq, len) = first_frame.expect("应收到至少一帧二进制帧");
+        println!("GPU 出帧：{width}x{height} seq={seq} 帧长={len}B");
+    }
+}

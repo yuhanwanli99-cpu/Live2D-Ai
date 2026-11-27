@@ -79,7 +79,7 @@ pub use broadcaster::{Broadcaster, WS_CONN_LIMIT};
 
 /// `/ws/runtime` 与 `/ws/state` 端点匹配（共享升级路径；语义差异见 D1 §4.4）。
 pub fn is_ws_path(path: &str) -> bool {
-    path == "/ws/runtime" || path == "/ws/state"
+    path == "/ws/runtime" || path == "/ws/state" || path == crate::web_api::render_stream::WS_PATH
 }
 
 /// 在 WS 升级**前**校验 `Origin` 头（同源白名单）。
@@ -183,6 +183,52 @@ pub fn handle_ws_request(
     Ok(())
 }
 
+/// `/ws/render` 升级 + 派生帧写线程（M2 Step2）。
+///
+/// 与 [`handle_ws_request`] 共用同一套 101 握手（Origin 校验在 caller 已做）；
+/// 区别：本端点不接 broadcaster，而是把已升级的 WS 交给
+/// [`crate::web_api::render_stream::spawn_connection`]，由后者按帧流协议
+/// 推文本 JSON + 二进制帧。**主 accept 循环立即返回**，不阻塞。
+pub(crate) fn handle_render_request(
+    req: Request,
+) -> Result<(), Response<std::io::Cursor<Vec<u8>>>> {
+    let key = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Sec-WebSocket-Key"))
+        .map(|h| h.value.to_string());
+    let key = match key {
+        Some(k) if !k.is_empty() => k,
+        _ => {
+            tracing::debug!("render WS 升级失败：缺 Sec-WebSocket-Key");
+            return Err(ws_protocol_error_response());
+        }
+    };
+    let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+    let upgrade_resp = Response::empty(101)
+        .with_header(
+            tiny_http::Header::from_bytes(&b"Upgrade"[..], &b"websocket"[..])
+                .expect("Upgrade header"),
+        )
+        .with_header(
+            tiny_http::Header::from_bytes(&b"Connection"[..], &b"Upgrade"[..])
+                .expect("Connection header"),
+        )
+        .with_header(
+            tiny_http::Header::from_bytes(&b"Sec-WebSocket-Accept"[..], accept.as_bytes())
+                .expect("Sec-WebSocket-Accept header"),
+        );
+    let stream = req.upgrade("websocket", upgrade_resp);
+    let ws = tungstenite::WebSocket::from_partially_read(
+        stream,
+        Vec::new(),
+        tungstenite::protocol::Role::Server,
+        None,
+    );
+    crate::web_api::render_stream::spawn_connection(ws);
+    Ok(())
+}
+
 // -----------------------------------------------------------------------------
 // 错误响应
 // -----------------------------------------------------------------------------
@@ -212,7 +258,10 @@ fn ws_error_response(
 
 /// 把 method+path 直接路由为 405 / 404（`is_ws_path` 命中但 method 非 GET）。
 pub fn ws_method_or_path_error(_method: &Method, path: &str) -> Response<std::io::Cursor<Vec<u8>>> {
-    if path == "/ws/runtime" || path == "/ws/state" {
+    if path == "/ws/runtime"
+        || path == "/ws/state"
+        || path == crate::web_api::render_stream::WS_PATH
+    {
         ws_error_response(
             "method_not_allowed",
             format!("WS 端点 {path:?} 仅支持 GET（升级握手）"),
