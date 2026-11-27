@@ -143,10 +143,11 @@ class SessionController {
       if (decoded is! Map) {
         return false;
       }
-      final Object? raw = decoded['settings'];
-      if (raw is! Map) {
-        return false;
-      }
+      // GET /api/v1/settings 把设置对象直接放根上；PATCH 的回执才包一层
+      // settings。两种都接受（旧/新宿主都能读）。
+      final Map<dynamic, dynamic> root = decoded;
+      final Object? nested = root['settings'];
+      final Map<dynamic, dynamic> raw = nested is Map ? nested : root;
       final Map<String, dynamic> body = Map<String, dynamic>.from(raw);
       final Map<String, dynamic> llm = _map(body['llm']);
       final Map<String, dynamic> tts = _map(body['tts']);

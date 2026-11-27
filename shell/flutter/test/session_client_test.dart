@@ -68,16 +68,14 @@ void main() {
         expect(request.method, 'GET');
         return http.Response(
           jsonEncode(<String, Object>{
-            'settings': <String, Object>{
-              'dev_mode': true,
-              'llm': <String, Object>{
-                'base_url': 'https://api.deepseek.com/v1',
-                'model': 'deepseek-flash',
-              },
-              'tts': <String, Object>{
-                'base_url': 'http://127.0.0.1:8011/v1',
-                'voice': 'dafeiyu',
-              },
+            'dev_mode': true,
+            'llm': <String, Object>{
+              'base_url': 'https://api.deepseek.com/v1',
+              'model': 'deepseek-flash',
+            },
+            'tts': <String, Object>{
+              'base_url': 'http://127.0.0.1:8011/v1',
+              'voice': 'dafeiyu',
             },
           }),
           200,
