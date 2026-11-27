@@ -216,10 +216,17 @@ class DesktopHostProcess implements HostProcessPort {
     required int port,
   }) async {
     final String? work = parentDir(exePath);
+    // 桌面产品没有浏览器播放器：宿主必须自己用 cpal 出声，口型 RMS 才来自
+    // 同一路播放时钟（web 端由浏览器播放 + 浏览器 RMS，这条不适用）。
+    final Map<String, String> environment = <String, String>{
+      ...Platform.environment,
+      'LIVE2D_AI_WEB_AUDIO': 'server',
+    };
     final Process process = await Process.start(
       exePath,
       <String>['--web', '--http-port', '$port'],
       workingDirectory: work,
+      environment: environment,
       mode: ProcessStartMode.detachedWithStdio,
     );
     await process.stdin.close();
