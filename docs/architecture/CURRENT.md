@@ -7,6 +7,9 @@
 
 本机产品工作树 `/home/skystar/Live2D-Ai-companion` 检出 `pet/desk-pet-split-p0m1`，本轮实现基线 `e60fb201`，无 upstream。另一棵 `/home/skystar/Live2D-Ai` 检出旧 `pet/desk-pet-host`（`5c8395ad`）；本机的 `origin/main` 引用为 `48c23908`。仓外 `plan/PROJECT-MAP-2026-11-26.md` 索引 Windows 验收实物。
 
+2026-11-27：`launcher/m1-native` 已并入本分支。双击入口是 Flutter 启动器 `live2d-ai-launcher.exe`；宿主 `--web` 监听成功不再打开浏览器；`desk-pet` 不再占用保留 ID，可按 schema 2 进程包装上。下面「2026-11-18」段是合并前的历史事实，已不再描述本分支。
+
+
 2026-11-27 维护者确认下一产品形状是 [0.8 路线](../versions/0.8.md)（原生启动器、原生会话、桌宠外置进程包）。本节其余句子是 0.7 已落地事实。网页启动器、静态链接桌宠、`desk-pet` 保留 ID 都还在代码里，它们不是下一轮验收。
 
 当前裸宿主的静态工厂数为 0。0.7 组合包在打包时静态链接 `external-input`、`local-tts`、`local-engine`、`a2a`、`cosyvoice3-tts`、`desk-pet`。桌宠窗口实现已迁至 Mod 仓，验收包中默认停用，Windows 服务就绪仍会打开网页启动器。文件夹进程 Mod 按清单拉起；`desk-pet` 当前属于保留 ID。`persona`、`memory`、`voice-input` 三仓留盘，出厂提示词和语音分档见 0.7 记录。

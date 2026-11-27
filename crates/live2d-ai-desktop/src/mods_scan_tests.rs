@@ -194,10 +194,6 @@ fn invalid_folders_are_listed_with_reasons() {
 
     tree.write("mods/director/mod.toml", &process_manifest("director"));
     tree.write("mods/director/run.sh", "");
-    // D8（2026-11-25）：`desk-pet` 是编进二进制的真 Mod（带整扇 Win32 窗），
-    // 绝不能被当成外部文件夹装进来——那会得到一个开不出窗的同名假 Mod。
-    tree.write("mods/desk-pet/mod.toml", &process_manifest("desk-pet"));
-    tree.write("mods/desk-pet/run.sh", "");
     tree.write(
         &format!("{mods}/mismatch/mod.toml"),
         &process_manifest("other-mod"),
@@ -228,7 +224,7 @@ fn invalid_folders_are_listed_with_reasons() {
     reason_contains(row(&rows, "missing-entry"), "不存在");
     reason_contains(row(&rows, "entry-dir"), "普通文件");
     reason_contains(row(&rows, "api99"), "api_version");
-    reason_contains(row(&rows, "schema2"), "schema");
+    reason_contains(row(&rows, "schema2"), "protocol");
     reason_contains(row(&rows, "string-schema"), "schema");
     reason_contains(row(&rows, "unknown-key"), "未知键");
     reason_contains(row(&rows, "permissions"), "permissions");

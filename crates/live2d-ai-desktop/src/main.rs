@@ -37,7 +37,7 @@
 
 mod app_event;
 mod audio;
-/// 0.4.0 rc.1：Windows 包在监听成功后自开默认浏览器（非 Windows 不编译本模块）。
+/// Windows：运行中「回到网页」才打开浏览器。监听成功不开（M1）。
 #[cfg(windows)]
 mod browser;
 mod cli;
@@ -67,6 +67,8 @@ mod folder_spawn;
 mod host_layout;
 mod log_paths;
 mod logging;
+/// schema 2 外置进程包：依赖门、安装/卸载、就绪握手。扫描本身不执行入口。
+mod mod_external;
 mod mod_registry;
 mod platform;
 
@@ -216,10 +218,8 @@ fn main() -> ExitCode {
         }
         cli::Command::AudioSmoke { duration, silence } => run_audio_smoke(duration, silence),
         cli::Command::Web { port, dev_mode } => {
-            // 0.4.0 rc.1：只有 Windows 包的生产 `--web` 进程在监听成功后自开
-            // 浏览器（测试 / 库调用不 arm；Linux 仍由 `scripts/ignite.sh` 打开）。
-            #[cfg(windows)]
-            browser::arm();
+            // M1：无窗是常规启动。这里不再 arm 浏览器。
+            // 用户双击的是 Flutter 启动器，由它拉起 `--web`。
             // S6：`desk_pet::arm_from_startup(false)` 已删除。桌宠窗的开窗条件
             // 现在只有一条：**宿主启用了 `desk-pet` 这个 Mod**（`ModRuntime::start`
             // 里拉窗线程）。`--web` 不再需要为某个具体 Mod 做特殊判断。

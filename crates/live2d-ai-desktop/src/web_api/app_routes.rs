@@ -248,15 +248,17 @@ pub fn handle_status(
     ctx: &StatusContext,
     active_model_id: String,
     active_model_url: String,
+    listen_port: u16,
 ) -> Response<std::io::Cursor<Vec<u8>>> {
     let settings = ctx.settings_snapshot();
-    let status = build_status(
+    let mut status = build_status(
         ctx,
         &settings,
         &live2d_ai_runtime::secrets::lookup,
         active_model_id,
         active_model_url,
     );
+    status.listen_port = listen_port;
     json_response(StatusCode(200), &status)
 }
 
@@ -285,6 +287,8 @@ pub fn build_status(
         .map(|g| g())
         .unwrap_or_else(|_| ctx.current_epoch.load(Ordering::Relaxed));
     dto::AppStatus {
+        version: env!("CARGO_PKG_VERSION"),
+        listen_port: 0,
         started_at: system_time_iso8601(ctx.started_at),
         uptime_s,
         config_path: ctx.config_path.clone(),

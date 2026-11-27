@@ -658,12 +658,14 @@ pub fn start_server(ctx: ServerContext, port: u16) -> std::io::Result<tiny_http:
     // 「已监听」打印之后发布端口。M1R：发布**实际绑定**端口（`--http-port 0`
     // 让内核分配时，请求端口与真实端口不同——发布 0 等于没发布，等它的
     // UI 线程会把「就绪」理解成 0 号端口）。发布早于 run_request_loop，
-    // 也早于下方既有的一次性开窗调用。
+    // 也早于请求循环。M1 起这里不再打开浏览器。
     let actual_port = actual_bound_port(&bound, port);
     ctx.readiness_signal.publish(actual_port);
-    // 0.4.0 rc.1：Windows 包在监听成功后自开启动器页（只有生产 --web 会 arm）。
-    #[cfg(windows)]
-    crate::browser::open_launcher_after_listen(actual_port);
+    // 无窗是常规启动，不是环境变量开关。门恒关；为真时才会打开网页回退页。
+    if crate::host_layout::opens_browser_on_listen() {
+        #[cfg(windows)]
+        crate::browser::open_launcher_after_listen(actual_port);
+    }
     // S6（2026-11-25）：`desk_pet::start_if_armed()` 与 `set_http_port()` 已删除。
     // 桌宠窗现在由 Mod 侧的 `ModRuntime::start` 拉起；窗要的端口经通用能力
     // `HostReadiness` 拿到（`ctx.readiness_signal.publish(actual_port)` 就在上面），

@@ -164,10 +164,18 @@ pub fn entry_problem(path: &Path, windows: bool) -> Option<String> {
     ))
 }
 
-/// 启动器页 URL（Windows 包在监听成功后自开浏览器用；非 Windows 只有测试用它）。
-#[cfg_attr(not(windows), allow(dead_code))]
+/// 网页回退页 URL（`GET /`）。M1 起监听成功不再打开它。
+#[allow(dead_code)]
 pub fn launcher_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}/")
+}
+
+/// 监听成功后是否打开系统浏览器。
+///
+/// 恒为 false。无窗是宿主的常规启动：没有 `LIVE2D_AI_NO_BROWSER` 这类产品
+/// 开关。Flutter 启动器负责窗口；本函数让启动路径和单测说的是同一件事。
+pub fn opens_browser_on_listen() -> bool {
+    false
 }
 
 /// 「回到网页」用的地址（2026-11-17）：直接进 `/app/`，**不**打开 `GET /`
@@ -424,6 +432,15 @@ mod tests {
     fn launcher_url_is_the_launcher_page() {
         assert_eq!(launcher_url(18080), "http://127.0.0.1:18080/");
         assert_eq!(app_url(18080), "http://127.0.0.1:18080/app/");
+    }
+
+    /// M1：监听成功不开浏览器。这是常规行为，不是环境变量开关。
+    #[test]
+    fn listen_success_does_not_open_a_browser() {
+        assert!(
+            !opens_browser_on_listen(),
+            "无窗是常规启动；不要做成多一个变量才不开浏览器"
+        );
     }
 
     /// 配置锚点：cwd 在前、exe 目录兜底；同目录去重；WSL exe 不追加。

@@ -45,6 +45,10 @@ pub struct AppInfo {
 /// 字段全部**派生**——不持可变状态。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AppStatus {
+    /// 服务版本（`CARGO_PKG_VERSION`）。启动器拿它认兼容实例。
+    pub version: &'static str,
+    /// 本进程实际监听的 loopback 端口。未绑定时为 0。
+    pub listen_port: u16,
     /// 进程启动时刻（ISO 8601 UTC，毫秒精度；启动时计算）。
     pub started_at: String,
     /// 启动至今秒数（`u64`）。
