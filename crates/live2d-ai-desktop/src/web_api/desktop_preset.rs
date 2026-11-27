@@ -226,7 +226,7 @@ impl DesktopPresetDriver {
     /// 每帧推进**播放时钟**：只有声卡真的在出声（published_mouth > 阈值）才
     /// 前进，TTL 与放回都按这个时钟走，动作才会和口型/声音同拍。
     ///
-    /// 兜底：cue 入队后 4 秒仍没有可读输出（无音频/静音兜底/浏览器输出）时，
+    /// 兜底：cue 入队后 15 秒仍没有可读输出（无音频/静音兜底/浏览器输出）时，
     /// 改用墙钟推进，保证动作仍可见（不改变有声路径的对齐语义）。
     pub fn frame(&mut self, dt_ms: f64, sink: &mut impl PresetSink) {
         let mouth = super::render_stream::published_mouth();
@@ -259,7 +259,7 @@ impl DesktopPresetDriver {
             let waited = self.now_ms - self.pending[0].queued_at_wall_ms;
             if audible {
                 self.apply_pending(sink);
-            } else if waited >= 4000.0 {
+            } else if waited >= 15000.0 {
                 self.fallback_clock = true;
                 self.play_ms += dt;
                 self.apply_pending(sink);
