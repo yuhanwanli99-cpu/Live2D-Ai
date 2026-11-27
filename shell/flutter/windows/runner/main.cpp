@@ -31,7 +31,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   FlutterWindow window(project);
   Win32Window::Point origin(10, 10);
+  // 会话窗口要同时放舞台、聊天气泡与输入框（M2 产品入口）：默认大一些；
+  // 启动器窗口仍保持 480x360 的小面板。
   Win32Window::Size size(480, 360);
+  if (command_line != nullptr && wcsstr(command_line, L"--session") != nullptr) {
+    size = Win32Window::Size(960, 640);
+  }
   if (!window.Create(window_title, origin, size)) {
     return EXIT_FAILURE;
   }

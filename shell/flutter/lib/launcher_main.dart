@@ -28,8 +28,9 @@ void main(List<String> args) {
   // 参数由 windows/runner/main.cpp 的 set_dart_entrypoint_arguments 送进
   // main(List<String> args)。Platform.executableArguments 只是 VM flags，
   // 不含脚本参数，保留作回退。
-  final List<String> entryArgs =
-      args.isNotEmpty ? args : Platform.executableArguments;
+  final List<String> entryArgs = args.isNotEmpty
+      ? args
+      : Platform.executableArguments;
   final bool sessionMode =
       entryArgs.contains('--session') ||
       Platform.environment['LIVE2D_AI_SESSION'] == '1';
@@ -48,20 +49,37 @@ void main(List<String> args) {
 SessionController _sessionFromArgs(List<String> args) {
   final Map<String, String> env = Platform.environment;
   return SessionController(
-    port: _argInt(args, '--port') ?? int.tryParse(env['LIVE2D_AI_PORT'] ?? '') ?? 18080,
+    port:
+        _argInt(args, '--port') ??
+        int.tryParse(env['LIVE2D_AI_PORT'] ?? '') ??
+        18080,
     llmBase: _arg(args, '--llm') ?? env['LIVE2D_AI_LLM'],
     ttsBase: _arg(args, '--tts') ?? env['LIVE2D_AI_TTS'],
   );
 }
 
+/// 产品入口：只读现有设置、连事件流；不写盘、不自动发消息。
+///
+/// 诊断入口（--say / --out / --llm / --tts 任一出现）保留旧行为：自动写
+/// dev_mode + 注入端点、可选发一轮并落 JSON——供回归脚本与 --out 使用。
 Future<void> _runSession(SessionController session, List<String> args) async {
-  final String? out = _arg(args, '--out') ?? Platform.environment['LIVE2D_AI_OUT'];
+  final String? out =
+      _arg(args, '--out') ?? Platform.environment['LIVE2D_AI_OUT'];
+  final String? say =
+      _arg(args, '--say') ?? Platform.environment['LIVE2D_AI_SAY'];
+  final bool diagnostic =
+      out != null ||
+      say != null ||
+      session.llmBase != null ||
+      session.ttsBase != null;
   int? hostPid;
   try {
     hostPid = await ensureHostListening(session.port);
-    await session.saveSetting();
+    if (diagnostic) {
+      await session.saveSetting();
+    }
+    await session.loadSettings();
     await session.connectEvents();
-    final String? say = _arg(args, '--say') ?? Platform.environment['LIVE2D_AI_SAY'];
     if (say != null) {
       await session.say(say);
       await session.waitForClock(const Duration(seconds: 20));
@@ -100,4 +118,5 @@ String? _arg(List<String> args, String name) {
   return args[index + 1];
 }
 
-int? _argInt(List<String> args, String name) => int.tryParse(_arg(args, name) ?? '');
+int? _argInt(List<String> args, String name) =>
+    int.tryParse(_arg(args, name) ?? '');

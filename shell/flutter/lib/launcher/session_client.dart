@@ -1,4 +1,8 @@
-/// 启动器打开的会话客户端。只打宿主的设置、对话和事件流，不启用桌宠。
+/// 启动器打开的会话客户端：设置读写、对话回合、事件流与渲染诊断。
+///
+/// M2（2026-11-27）产品入口：不再自动改设置、不再靠诊断参数发消息。
+/// 入口只读现有设置（loadSettings），用户显式保存（saveSettings）；
+/// say/saveSetting 保留给 --say/--out 诊断路径与既有集成测试。
 library;
 
 import 'dart:async';
@@ -7,15 +11,48 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
-class SessionTurn {
-  const SessionTurn({required this.role, required this.text});
+/// 一条已完成的会话行（用户 / 助手）。
+class ChatLine {
+  const ChatLine({required this.role, required this.text});
 
   final String role;
   final String text;
-
-  Map<String, String> toJson() => <String, String>{'role': role, 'text': text};
 }
 
+/// 宿主里现有的对话服务设置（只读展示 + 显式保存用）。
+class SessionSettings {
+  const SessionSettings({
+    this.llmBaseUrl = '',
+    this.llmModel = '',
+    this.ttsBaseUrl = '',
+    this.ttsVoice = '',
+    this.devMode = false,
+  });
+
+  final String llmBaseUrl;
+  final String llmModel;
+  final String ttsBaseUrl;
+  final String ttsVoice;
+  final bool devMode;
+
+  SessionSettings copyWith({
+    String? llmBaseUrl,
+    String? llmModel,
+    String? ttsBaseUrl,
+    String? ttsVoice,
+    bool? devMode,
+  }) {
+    return SessionSettings(
+      llmBaseUrl: llmBaseUrl ?? this.llmBaseUrl,
+      llmModel: llmModel ?? this.llmModel,
+      ttsBaseUrl: ttsBaseUrl ?? this.ttsBaseUrl,
+      ttsVoice: ttsVoice ?? this.ttsVoice,
+      devMode: devMode ?? this.devMode,
+    );
+  }
+}
+
+/// 会话窗口状态：一次连一条宿主。
 class SessionController {
   SessionController({
     required this.port,
@@ -29,8 +66,15 @@ class SessionController {
   final String? ttsBase;
   final http.Client _client;
 
+  /// 诊断路径的记录（--out 用），产品路径不依赖它。
   final List<String> calls = <String>[];
+
+  /// 已完成的对话历史（诊断 say 的回填上下文用）。
   final List<SessionTurn> history = <SessionTurn>[];
+
+  /// 产品 UI 的消息列表。
+  final List<ChatLine> lines = <ChatLine>[];
+
   final List<void Function()> _listeners = <void Function()>[];
 
   void addListener(void Function() listener) => _listeners.add(listener);
@@ -38,15 +82,38 @@ class SessionController {
   void removeListener(void Function() listener) => _listeners.remove(listener);
 
   void _notify() {
-    for (final void Function() listener in List<void Function()>.of(_listeners)) {
+    for (final void Function() listener in List<void Function()>.of(
+      _listeners,
+    )) {
       listener();
     }
   }
 
+  /// 当前一轮流式正文（按句追加）。
   String assistant = '';
   int? textSeq;
   int? audioSeq;
   bool settingSaved = false;
+
+  /// 事件流是否连着（产品 UI 的连接状态）。
+  bool connected = false;
+
+  /// 是否有一轮在飞（发送后到 turn_state 收口）。
+  bool busy = false;
+
+  /// 本轮是否已经收口 / 是否失败。
+  bool turnDone = false;
+  bool turnFailed = false;
+
+  /// 正文没有正常收尾（text_fallback）。
+  bool incomplete = false;
+
+  /// 最近一条链路错误（UI 直接显示）。
+  String? errorText;
+
+  /// 宿主现有设置（产品入口只读）。
+  SessionSettings settings = const SessionSettings();
+
   WebSocket? _socket;
 
   bool get petEnabled => calls.any((String path) => path.contains('desk-pet'));
@@ -56,7 +123,71 @@ class SessionController {
     'origin': 'http://127.0.0.1:$port',
   };
 
-  /// 保存一项设置。若给了模型地址，同时写上，宿主才能装配对话。
+  // ------------------------------------------------------------ 设置
+
+  /// 读宿主现有设置。失败不改默认值、不抛（产品入口不因读设置失败而崩）。
+  Future<bool> loadSettings() async {
+    calls.add('/api/v1/settings');
+    try {
+      final http.Response read = await _client.get(
+        Uri.parse('http://127.0.0.1:$port/api/v1/settings'),
+        headers: <String, String>{'origin': 'http://127.0.0.1:$port'},
+      );
+      if (read.statusCode != 200) {
+        return false;
+      }
+      final Object? decoded = jsonDecode(read.body);
+      if (decoded is! Map) {
+        return false;
+      }
+      final Object? raw = decoded['settings'];
+      if (raw is! Map) {
+        return false;
+      }
+      final Map<String, dynamic> body = Map<String, dynamic>.from(raw);
+      final Map<String, dynamic> llm = _map(body['llm']);
+      final Map<String, dynamic> tts = _map(body['tts']);
+      settings = SessionSettings(
+        llmBaseUrl: _str(llm['base_url']),
+        llmModel: _str(llm['model']),
+        ttsBaseUrl: _str(tts['base_url']),
+        ttsVoice: _str(tts['voice']),
+        devMode: body['dev_mode'] == true,
+      );
+      _notify();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 用户显式保存设置。失败抛 [HttpException]，UI 显示原因。
+  Future<void> saveSettings(SessionSettings next) async {
+    calls.add('/api/v1/settings');
+    final http.Response saved = await _client.patch(
+      Uri.parse('http://127.0.0.1:$port/api/v1/settings'),
+      headers: _headers,
+      body: jsonEncode(<String, Object>{
+        'dev_mode': next.devMode,
+        'llm': <String, String>{
+          'base_url': next.llmBaseUrl,
+          'model': next.llmModel,
+        },
+        'tts': <String, String>{
+          'base_url': next.ttsBaseUrl,
+          'voice': next.ttsVoice,
+        },
+      }),
+    );
+    if (saved.statusCode != 200) {
+      throw HttpException('保存设置失败 ${saved.statusCode}');
+    }
+    settings = next;
+    settingSaved = true;
+    _notify();
+  }
+
+  /// 诊断路径的自动保存：写 dev_mode + 注入的 llm/tts 端点（--llm/--tts）。
   Future<void> saveSetting() async {
     final Map<String, Object> body = <String, Object>{'dev_mode': true};
     final String? llm = llmBase;
@@ -80,12 +211,16 @@ class SessionController {
     final http.Response read = await _client.get(
       Uri.parse('http://127.0.0.1:$port/api/v1/settings'),
     );
-    settingSaved = read.statusCode == 200 && read.body.contains('"dev_mode":true');
+    settingSaved =
+        read.statusCode == 200 && read.body.contains('"dev_mode":true');
     _notify();
     if (!settingSaved) {
-      throw HttpException('设置没有写上 ${read.statusCode} ${read.body}');
+      throw HttpException('设置没有写上 ${read.statusCode}');
     }
+    await loadSettings();
   }
+
+  // ------------------------------------------------------------ 事件流
 
   Future<void> connectEvents() async {
     calls.add('/ws/runtime');
@@ -93,16 +228,34 @@ class SessionController {
       'ws://127.0.0.1:$port/ws/runtime',
       headers: <String, dynamic>{'Origin': 'http://127.0.0.1:$port'},
     );
-    _socket!.listen((Object? data) {
-      if (data is String) {
-        takeFrame(data);
-      }
-    });
+    connected = true;
+    _notify();
+    _socket!.listen(
+      (Object? data) {
+        if (data is String) {
+          takeFrame(data);
+        }
+      },
+      onDone: () {
+        connected = false;
+        _notify();
+      },
+      onError: (Object error) {
+        connected = false;
+        errorText = '事件流断开：$error';
+        _notify();
+      },
+    );
   }
 
-  /// 解析宿主事件帧。口型帧和句子帧都带 `sentence_seq`。
+  /// 解析宿主事件帧（type + data；typed 帧本体在 data）。
   void takeFrame(String raw) {
-    final Object? decoded = jsonDecode(raw);
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(raw);
+    } catch (_) {
+      return;
+    }
     if (decoded is! Map) {
       return;
     }
@@ -114,24 +267,142 @@ class SessionController {
     }
     final Map<String, dynamic> payload = Map<String, dynamic>.from(data);
     final Object? seq = payload['sentence_seq'];
-    if (type == 'text_delta' && seq is int) {
-      textSeq = seq;
-      final String? text = payload['text'] as String?;
-      if (text != null && text.isNotEmpty) {
-        assistant = text;
-      }
-    }
-    if (type == 'audio' && seq is int) {
-      audioSeq = seq;
+    switch (type) {
+      case 'text_delta':
+        if (seq is int) {
+          textSeq = seq;
+          final String? text = payload['text'] as String?;
+          if (text != null && text.isNotEmpty) {
+            assistant += text;
+          }
+        }
+        if (payload['completed'] is bool) {
+          turnDone = true;
+          turnFailed = payload['completed'] != true;
+          busy = !turnDone;
+        }
+        break;
+      case 'text_fallback':
+        final String? text = payload['text'] as String?;
+        if (text != null) {
+          assistant = text;
+          incomplete = true;
+        }
+        turnDone = true;
+        turnFailed = true;
+        busy = false;
+        break;
+      case 'audio':
+        if (seq is int) {
+          audioSeq = seq;
+        }
+        break;
+      case 'turn_state':
+        final String status = _str(payload['status']);
+        if (status == 'completed' || status == 'failed') {
+          turnDone = true;
+          turnFailed = status == 'failed';
+          busy = false;
+        }
+        break;
+      case 'error':
+        final String message = _str(payload['message']);
+        final String code = _str(payload['code']);
+        errorText = code.isEmpty ? message : '$code：$message';
+        turnDone = true;
+        turnFailed = true;
+        busy = false;
+        break;
+      default:
+        break;
     }
     _notify();
   }
 
-  /// 发一句。第二次带上本地历史，用来接回上一轮。
+  // ------------------------------------------------------------ 回合
+
+  /// 产品入口：发一句并开始接收流式正文。网络失败不抛，写进 [errorText]。
+  Future<void> send(String text) async {
+    final String trimmed = text.trim();
+    if (trimmed.isEmpty || busy) {
+      return;
+    }
+    errorText = null;
+    incomplete = false;
+    assistant = '';
+    textSeq = null;
+    audioSeq = null;
+    turnDone = false;
+    turnFailed = false;
+    busy = true;
+    lines.add(ChatLine(role: 'user', text: trimmed));
+    _notify();
+    calls.add('/api/v1/chat');
+    try {
+      final http.Response response = await _client.post(
+        Uri.parse('http://127.0.0.1:$port/api/v1/chat'),
+        headers: _headers,
+        body: jsonEncode(<String, Object>{
+          'text': trimmed,
+          'history': history.map((SessionTurn turn) => turn.toJson()).toList(),
+        }),
+      );
+      if (response.statusCode != 200 ||
+          !response.body.contains('"accepted":true')) {
+        errorText = '对话没有受理：${response.statusCode}';
+        turnDone = true;
+        turnFailed = true;
+        busy = false;
+        _notify();
+      }
+    } catch (error) {
+      errorText = '发送失败：$error';
+      turnDone = true;
+      turnFailed = true;
+      busy = false;
+      _notify();
+    }
+  }
+
+  /// 等这一轮收口（turn_state / 完成锚点 / error）。
+  Future<bool> waitForTurn(Duration timeout) async {
+    final DateTime deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      if (turnDone && textSeq != null) {
+        _finalizeTurn();
+        return !turnFailed;
+      }
+      if (turnDone && errorText != null) {
+        busy = false;
+        _notify();
+        return false;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    errorText = '没有在时限内收到完整回复';
+    busy = false;
+    _notify();
+    return false;
+  }
+
+  void _finalizeTurn() {
+    if (assistant.isNotEmpty) {
+      lines.add(ChatLine(role: 'assistant', text: assistant));
+      history.add(SessionTurn(role: 'assistant', text: assistant));
+    }
+    busy = false;
+    incomplete = false;
+    _notify();
+  }
+
+  /// 诊断路径：发一句（抛错），保留给 --say 与既有集成测试。
   Future<void> say(String text) async {
     assistant = '';
     textSeq = null;
     audioSeq = null;
+    turnDone = false;
+    turnFailed = false;
+    busy = true;
     calls.add('/api/v1/chat');
     final http.Response response = await _client.post(
       Uri.parse('http://127.0.0.1:$port/api/v1/chat'),
@@ -141,12 +412,14 @@ class SessionController {
         'history': history.map((SessionTurn turn) => turn.toJson()).toList(),
       }),
     );
-    if (response.statusCode != 200 || !response.body.contains('"accepted":true')) {
+    if (response.statusCode != 200 ||
+        !response.body.contains('"accepted":true')) {
       throw HttpException('对话没有受理 ${response.statusCode} ${response.body}');
     }
     history.add(SessionTurn(role: 'user', text: text));
   }
 
+  /// 诊断路径：等到同一句的口型和句子都到（既有测试与 --say 用）。
   Future<void> waitForClock(Duration timeout) async {
     final DateTime deadline = DateTime.now().add(timeout);
     while (DateTime.now().isBefore(deadline)) {
@@ -165,8 +438,48 @@ class SessionController {
     throw HttpException('没有在时限内收到同一句的口型和句子');
   }
 
+  /// 只读渲染诊断（动作预设应用/撤销状态）。失败返回 null，UI 不报错。
+  Future<Map<String, dynamic>?> fetchRenderState() async {
+    try {
+      final http.Response response = await _client
+          .get(Uri.parse('http://127.0.0.1:$port/api/v1/render/state'))
+          .timeout(const Duration(seconds: 2));
+      if (response.statusCode != 200) {
+        return null;
+      }
+      final Object? decoded = jsonDecode(response.body);
+      if (decoded is! Map) {
+        return null;
+      }
+      return Map<String, dynamic>.from(decoded);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> close() async {
     await _socket?.close();
     _client.close();
   }
+
+  static Map<String, dynamic> _map(Object? raw) {
+    if (raw is Map) {
+      return Map<String, dynamic>.from(raw);
+    }
+    return <String, dynamic>{};
+  }
+
+  static String _str(Object? raw) {
+    return raw is String ? raw : '';
+  }
+}
+
+/// 诊断 say 的历史项（与既有测试同形）。
+class SessionTurn {
+  const SessionTurn({required this.role, required this.text});
+
+  final String role;
+  final String text;
+
+  Map<String, String> toJson() => <String, String>{'role': role, 'text': text};
 }
