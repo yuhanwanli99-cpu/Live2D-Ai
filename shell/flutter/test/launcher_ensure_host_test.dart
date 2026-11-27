@@ -27,7 +27,10 @@ class RecordingHostProcess implements HostProcessPort {
   final List<int> startedPorts = <int>[];
 
   @override
-  Future<StartedHost> start({required String exePath, required int port}) async {
+  Future<StartedHost> start({
+    required String exePath,
+    required int port,
+  }) async {
     startedExe.add(exePath);
     startedPorts.add(port);
     return StartedHost(pid: 4242, exePath: exePath, output: () => '');
@@ -35,6 +38,9 @@ class RecordingHostProcess implements HostProcessPort {
 
   @override
   Future<bool> isAlive(int pid) async => true;
+
+  @override
+  Future<bool> owns(int pid, String exePath) async => true;
 
   @override
   Future<void> stop(int pid) async {}

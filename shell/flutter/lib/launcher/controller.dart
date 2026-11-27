@@ -77,14 +77,29 @@ class LauncherController {
     }
   }
 
-  /// 只结束记录里的 pid。没有记录就不碰别的进程。
+  /// 只结束记录里的那一份，并且先核对 pid 现在还是不是同一个 exe。
+  ///
+  /// 过期记录里的 pid 可能已经被别的程序复用；这时清掉记录，不结束别人。
   Future<void> stop() async {
     _generation += 1;
     final int generation = _generation;
-    final int? pid = snapshot.pid ?? (await store.read())?.pid;
+    final InstanceRecord? record = await store.read();
+    final int? pid = snapshot.pid ?? record?.pid;
     if (pid == null) {
       await store.clear();
       _emit(const LauncherSnapshot.notRunning());
+      return;
+    }
+    final String? exePath = snapshot.exePath ?? record?.exePath;
+    if (exePath != null && !await processes.owns(pid, exePath)) {
+      await store.clear();
+      if (_generation != generation) return;
+      _emit(
+        const LauncherSnapshot(
+          phase: LauncherPhase.idle,
+          message: '记录的宿主已不在，未结束其他进程',
+        ),
+      );
       return;
     }
     try {
@@ -338,11 +353,11 @@ class LauncherController {
     );
   }
 
-  /// 记录还在且进程还在才返回。进程没了就清记录。
+  /// 记录还在、进程还在、而且确实还是那个 exe 才返回。否则清记录。
   Future<InstanceRecord?> _liveRecord() async {
     final InstanceRecord? record = await store.read();
     if (record == null) return null;
-    if (await processes.isAlive(record.pid)) return record;
+    if (await processes.owns(record.pid, record.exePath)) return record;
     await store.clear();
     return null;
   }

@@ -33,7 +33,7 @@ void main() {
         port: 18080,
         exePath: 'D:/app/live2d-ai-desktop.exe',
       );
-      rig.processes.alive.add(3);
+      rig.processes.aliveWith(3, 'D:/app/live2d-ai-desktop.exe');
       rig.ready.ok = true;
 
       await rig.controller.refresh();
@@ -55,6 +55,45 @@ void main() {
       await rig.controller.refresh();
 
       expect(rig.controller.snapshot.phase, LauncherPhase.idle);
+      expect(rig.store.record, isNull);
+    });
+
+    test('记录里的 pid 被别的程序复用时不接回，也不结束它', () async {
+      rig.store.record = const InstanceRecord(
+        pid: 3,
+        port: 18080,
+        exePath: 'D:/app/live2d-ai-desktop.exe',
+      );
+      rig.processes.aliveWith(3, 'C:/Windows/System32/notepad.exe');
+
+      await rig.controller.refresh();
+
+      expect(rig.controller.snapshot.phase, LauncherPhase.idle);
+      expect(rig.store.record, isNull);
+      expect(rig.processes.stopped, isEmpty);
+      expect(rig.processes.alive, contains(3));
+    });
+
+    test('停止前核对身份：过期记录不误杀复用 pid 的进程', () async {
+      rig.store.record = const InstanceRecord(
+        pid: 3,
+        port: 18080,
+        exePath: 'D:/app/live2d-ai-desktop.exe',
+      );
+      rig.processes.aliveWith(3, 'D:/app/live2d-ai-desktop.exe');
+      rig.ready.ok = true;
+      await rig.controller.refresh();
+      expect(rig.controller.snapshot.phase, LauncherPhase.ready);
+
+      // 宿主退出后，同一个 pid 已被别的程序复用。
+      rig.processes.exeByPid[3] = 'C:/Windows/System32/notepad.exe';
+
+      await rig.controller.stop();
+
+      expect(rig.processes.stopped, isEmpty);
+      expect(rig.processes.alive, contains(3));
+      expect(rig.controller.snapshot.phase, LauncherPhase.idle);
+      expect(rig.controller.snapshot.message, contains('未结束其他进程'));
       expect(rig.store.record, isNull);
     });
 
@@ -231,6 +270,31 @@ void main() {
         '端口 18080 已被占用（pid 9，进程 other.exe）',
       );
     });
+
+    test('进程路径比较统一大小写和分隔符', () {
+      expect(
+        sameProcessPath(
+          r'D:\App\live2d-ai-desktop.exe',
+          'd:/app/live2d-ai-desktop.exe',
+        ),
+        isTrue,
+      );
+      expect(
+        sameProcessPath(
+          r'\\?\D:\App\live2d-ai-desktop.exe',
+          'D:/App/live2d-ai-desktop.exe',
+        ),
+        isTrue,
+      );
+      expect(
+        sameProcessPath(
+          'C:/Windows/notepad.exe',
+          'D:/App/live2d-ai-desktop.exe',
+        ),
+        isFalse,
+      );
+      expect(sameProcessPath('', 'D:/App/live2d-ai-desktop.exe'), isFalse);
+    });
   });
 
   test('启动器源码不引用会话壳和浏览器库', () {
@@ -301,6 +365,7 @@ class ManualClock {
 
 class FakeProcesses implements HostProcessPort {
   final Set<int> alive = <int>{};
+  final Map<int, String> exeByPid = <int, String>{};
   final List<int> stopped = <int>[];
   int startCount = 0;
   int nextPid = 40;
@@ -308,8 +373,20 @@ class FakeProcesses implements HostProcessPort {
   bool dieOnStart = false;
   Completer<StartedHost>? gate;
 
+  void aliveWith(int pid, String exePath) {
+    alive.add(pid);
+    exeByPid[pid] = exePath;
+  }
+
   @override
   Future<bool> isAlive(int pid) async => alive.contains(pid);
+
+  @override
+  Future<bool> owns(int pid, String exePath) async {
+    if (!alive.contains(pid)) return false;
+    final String? actual = exeByPid[pid];
+    return actual != null && sameProcessPath(actual, exePath);
+  }
 
   @override
   Future<StartedHost> start({
@@ -320,7 +397,7 @@ class FakeProcesses implements HostProcessPort {
     if (gate != null) return gate!.future;
     final int pid = nextPid;
     nextPid += 1;
-    if (!dieOnStart) alive.add(pid);
+    if (!dieOnStart) aliveWith(pid, exePath);
     final String text = output;
     return StartedHost(pid: pid, exePath: exePath, output: () => text);
   }

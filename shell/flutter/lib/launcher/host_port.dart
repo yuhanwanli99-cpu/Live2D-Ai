@@ -30,6 +30,9 @@ abstract class HostProcessPort {
 
   Future<bool> isAlive(int pid);
 
+  /// pid 现在是不是这个 exe。过期记录里的 pid 可能已经被别的程序复用。
+  Future<bool> owns(int pid, String exePath);
+
   Future<void> stop(int pid);
 }
 
@@ -73,6 +76,22 @@ class MemoryInstanceStore implements InstanceStore {
   Future<void> write(InstanceRecord record) async {
     this.record = record;
   }
+}
+
+/// Windows 路径比较：大小写不敏感，分隔符统一，去掉 `\\?\\` 长路径前缀。
+bool sameProcessPath(String actual, String expected) {
+  String fix(String text) {
+    String path = text.trim().replaceAll('\\', '/');
+    if (path.startsWith('//?/')) path = path.substring(4);
+    while (path.contains('//')) {
+      path = path.replaceAll('//', '/');
+    }
+    return path.toLowerCase();
+  }
+
+  final String left = fix(actual);
+  final String right = fix(expected);
+  return left.isNotEmpty && left == right;
 }
 
 /// 配置目录选不出来时，不许把记录写到相对路径。

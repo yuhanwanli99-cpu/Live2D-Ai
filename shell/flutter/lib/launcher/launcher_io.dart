@@ -57,7 +57,7 @@ Future<int?> ensureHostListening(
   final String? exe = findExe != null
       ? findExe()
       : Platform.environment['LIVE2D_AI_HOST'] ??
-          SiblingHostLocator().findExeSync();
+            SiblingHostLocator().findExeSync();
   if (exe == null) {
     throw HttpException('找不到宿主程序 live2d-ai-desktop');
   }
@@ -87,7 +87,9 @@ class DesktopSessionOpener {
   }
 
   Future<void> open(int? port) {
-    final Map<String, String> env = Map<String, String>.from(Platform.environment);
+    final Map<String, String> env = Map<String, String>.from(
+      Platform.environment,
+    );
     env['LIVE2D_AI_SESSION'] = '1';
     if (port != null) {
       env['LIVE2D_AI_PORT'] = '$port';
@@ -184,6 +186,25 @@ class DesktopHostProcess implements HostProcessPort {
         '/NH',
       ]);
       return '${result.stdout}'.contains(',"$pid",');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// pid 还活着而且确实是这个 exe 才认。拿不到路径时不猜，直接 false。
+  @override
+  Future<bool> owns(int pid, String exePath) async {
+    if (!await isAlive(pid)) return false;
+    try {
+      final ProcessResult result = await Process.run('powershell', <String>[
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '(Get-Process -Id $pid -ErrorAction Stop).Path',
+      ]);
+      if (result.exitCode != 0) return false;
+      final String actual = '${result.stdout}'.trim();
+      return actual.isNotEmpty && sameProcessPath(actual, exePath);
     } catch (_) {
       return false;
     }
