@@ -92,7 +92,9 @@ impl SwapHost for WasmHost {
     fn revoke_fields(&mut self) {
         let mut st = self.state.borrow_mut();
         let surface::FrameState { bridge, core, .. } = &mut *st;
-        bridge.fields.revoke_all(core);
+        bridge
+            .fields
+            .revoke_all(&mut super::surface::CorePresetSink(core));
     }
 
     fn set_current_url(&mut self, url: String) {

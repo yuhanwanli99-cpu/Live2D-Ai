@@ -14,6 +14,8 @@ publish = false
 # Ayagami 底座经由 crates/l2d 的既有 pin 引入，本 crate 不直接依赖、不复制其源码。
 
 [dependencies]
+# 2026-11-27（M2）：动作预设纯逻辑拆到 l2d-preset，桌面渲染与 wasm demo 共用。
+l2d-preset = { path = "../l2d-preset" }
 # 2026-09-16（P1-1）：外置动作预设表 JSON 的解析要在**原生测试**里也能跑
 # （「纯逻辑藏在 wasm 门控后面 = 没有回归」是同一条教训），所以 serde_json
 # 从 wasm32 目标区移到无条件依赖。

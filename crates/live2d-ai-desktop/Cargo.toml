@@ -36,6 +36,8 @@ live2d-ai-runtime = { path = "../live2d-ai-runtime" }
 # l2d：模型库路由用它解析/加载皮套包（`l2d::asset::ModelPackage`，见
 # web_api/models_routes）；core：主链状态机（epoch/双闩锁/root reducer）。
 l2d = { path = "../l2d" }
+# 2026-11-27（M2）：桌面渲染把 action_cue 落到同一套动作预设状态机。
+l2d-preset = { path = "../l2d-preset" }
 live2d-ai-core = { path = "../live2d-ai-core" }
 # 节点 E E4：Mod 系统（trait/factory/registry/services/status/topics）。
 live2d-ai-mod-system = { path = "../live2d-ai-mod-system" }

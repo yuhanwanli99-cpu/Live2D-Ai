@@ -41,6 +41,7 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::web_api::desktop_preset::{CorePresetSink, DesktopPresetDriver, PresetEvent, bridge};
 use l2d::asset::ModelPackage;
 use l2d::model::LoadedModel;
 use l2d::renderer::{FIXED_DT_60HZ, OffscreenRenderer};
@@ -87,6 +88,8 @@ pub const DEFAULT_MODEL_ID: &str = "bai";
 pub const DEFAULT_MODEL_URL: &str = "/models/bai/runtime/bai.model3.json";
 /// 口型参数 id（Live2D 标准参数）。
 pub const MOUTH_PARAM: &str = "ParamMouthOpenY";
+/// 外置动作预设表：打包树相对 cwd（与 wasm 渲染面同一份文件）。
+pub const PRESETS_REL: &str = "assets/actions/presets.json";
 /// 每订阅者下行队列容量：满则丢帧（宁可掉帧，不能让慢客户端拖住渲染线程）。
 const QUEUE_CAP: usize = 8;
 
@@ -340,6 +343,21 @@ fn render_loop(hub: &Arc<RenderHub>) {
         .to_string(),
     );
 
+    // 动作预设（M2）：桌面渲染与 wasm 渲染面共用同一份 l2d-preset 状态机。
+    let mut presets = DesktopPresetDriver::new();
+    match std::fs::read_to_string(PRESETS_REL) {
+        Ok(text) => match presets.load_table_json(&text) {
+            Ok(()) => tracing::info!(target: "mod", path = PRESETS_REL, "桌面动作预设表已加载"),
+            Err(err) => {
+                tracing::warn!(target: "mod", path = PRESETS_REL, "桌面动作预设表无效，回退内建：{err}")
+            }
+        },
+        Err(err) => tracing::debug!(target: "mod", "未找到桌面动作预设表（{err}），用内建表"),
+    }
+    // 渲染线程起来时丢掉旧的 action_cue，避免把上一场的动作补到现在。
+    let _ = bridge().take_action_cues();
+    let mut last_frame_at = Instant::now();
+
     let period = Duration::from_micros(1_000_000 / u64::from(TARGET_FPS));
     let mut next_frame = Instant::now();
     let mut fps_window = Instant::now();
@@ -353,6 +371,57 @@ fn render_loop(hub: &Arc<RenderHub>) {
         let mouth = published_mouth();
         hub.set_mouth(mouth);
         let _ = renderer.core().set_parameter(MOUTH_PARAM, mouth);
+
+        // 动作预设（M2）：WS 泵投递的 action_cue → 宿主端 preset 状态机。
+        // 口型走 set_parameter（input 层），preset 写 final_override 层，互不覆盖；
+        // dt 用真实帧间隔，TTL 按墙钟走（30fps 下不把动作拉长）。
+        let cues = bridge().take_action_cues();
+        let dt_ms = {
+            let now = Instant::now();
+            let ms = now.duration_since(last_frame_at).as_secs_f64() * 1000.0;
+            last_frame_at = now;
+            ms.clamp(0.0, 200.0)
+        };
+        {
+            let mut sink = CorePresetSink(renderer.core());
+            for payload in &cues {
+                presets.on_action_cue(payload, &mut sink);
+            }
+            presets.frame(dt_ms, &mut sink);
+        }
+        // 事件级回执（与 web 渲染面同名的 preset-applied / preset-expired）：
+        // 会话窗口的预设状态与验收日志都靠它，不新增帧型。
+        for event in presets.take_events() {
+            let payload = match event {
+                PresetEvent::Applied {
+                    id,
+                    ttl_ms,
+                    intensity,
+                    sentence_seq,
+                } => serde_json::json!({
+                    "type": "preset-applied",
+                    "payload": {
+                        "id": id,
+                        "ttl_ms": ttl_ms.round() as u64,
+                        "intensity": intensity.round() as u8,
+                        "sentence_seq": sentence_seq,
+                        "ts_ms": presets.frames,
+                    }
+                }),
+                PresetEvent::Expired { id } => serde_json::json!({
+                    "type": "preset-expired",
+                    "payload": {
+                        "id": id,
+                        "reason": "ttl",
+                        "ts_ms": presets.frames,
+                    }
+                }),
+            };
+            hub.broadcast_text(payload.to_string());
+        }
+        if presets.frames.is_multiple_of(15) {
+            bridge().set_diag(presets.diag_json());
+        }
         if let Err(err) = renderer.update(FIXED_DT_60HZ) {
             hub.broadcast_error(format!("模型步进失败：{err}"));
             return;
@@ -401,6 +470,7 @@ pub fn render_state_json() -> String {
         "width": width,
         "height": height,
         "mouth": published_mouth(),
+        "preset": bridge().diag(),
     })
     .to_string()
 }

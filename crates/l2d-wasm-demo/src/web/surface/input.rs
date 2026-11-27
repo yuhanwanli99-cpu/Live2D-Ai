@@ -11,23 +11,7 @@ use super::idle::apply_idle_life;
 use super::render::{FrameState, SharedState};
 use crate::mouth::{DEFAULT_MOUTH_SENSITIVITY, mouth_open_from_level};
 
-/// P0-2：把 [`crate::preset::PresetSink`] 接到渲染核心的 **final_override** 层。
-///
-/// 动作预设因此永远压过同帧**更晚**写的 idle 微表情（input 层），到点整批撤销；
-/// 口型 `ParamMouthOpenY` 仍走 `set_parameter`（input），两者互不干扰。
-///
-/// 0.5.0 rc.1：`id` 一律是 13 条标准语义名；解析成模型实际 id（大写 `PARAM_*`
-/// 旧样本）的逻辑在 [`l2d::renderer::ModelRendererCore`] 内部（`ParamBinder`），
-/// 本 impl 不复制。
-impl crate::preset::PresetSink for l2d::renderer::ModelRendererCore {
-    fn override_param(&mut self, id: &str, value: f32) -> bool {
-        self.override_parameter(id, value)
-    }
-
-    fn clear_override_param(&mut self, id: &str) -> bool {
-        self.clear_override_parameter(id)
-    }
-}
+use super::CorePresetSink;
 
 /// 口型音量显示衰减时间常数（ms）。
 /// `volume_display *= exp(-dt_ms / TAU_MS)` —— 衰减到 37% 需时 TAU_MS。
@@ -210,7 +194,7 @@ pub(crate) fn apply_bridge_effects(state: &SharedState, dt_millis: f64) {
     // （皮套缺该通道）由 `override_parameter` 返回 false 静默降级——不报错。
     let field_acks = {
         let FrameState { bridge, core, .. } = &mut *st;
-        bridge.preset.apply_frame(now_ms, core);
+        bridge.preset.apply_frame(now_ms, &mut CorePresetSink(core));
         // **待机摆头让开（2026-10-14）**：手势槽里还有活动预设 → 目标抑制 1，
         // 否则回 0。写在这里（`apply_frame` 的到点撤销之后、本帧 `core.update`
         // 之后）——让开从**下一帧**开始追；不为「当帧生效」调换 tick 顺序。
@@ -219,7 +203,10 @@ pub(crate) fn apply_bridge_effects(state: &SharedState, dt_millis: f64) {
         core.stack().set_idle_sway_suppressed(gesture_occupied);
         // **阶段4c**：v1 三字段写在旧 preset 之后——同一通道并存时字段赢。
         // 时钟换算在 FieldRuntime 内部：有 stage-clock → 音频时间轴；无 → 墙钟（段 A）。
-        bridge.fields.frame(now_ms, core).events
+        bridge
+            .fields
+            .frame(now_ms, &mut CorePresetSink(core))
+            .events
     };
 
     // 缩放 + 平移（模型级逻辑变换，背景不受影响）。

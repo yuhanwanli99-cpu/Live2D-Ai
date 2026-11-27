@@ -59,7 +59,9 @@ mod stage_bg;
 /// 同 `mouth.rs` / `stage_bg.rs` 的教训：映射表与包络必须原生可测，
 /// 否则「预设表改了没人知道」——见 `preset/` 目录头注（`preset/mod.rs`）。
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-mod preset;
+/// 动作预设纯逻辑已拆到 l2d-preset（2026-11-27 M2）；
+/// 重新导出到 crate 根，保持下面各处的 crate::preset 路径不变。
+pub use l2d_preset::preset;
 
 /// 舞台热换模型的状态机（**平台无关**：wasm 渲染面与原生 fake loader 单测共用）。
 ///
@@ -630,9 +632,13 @@ mod web {
                             let now_ms = wall_now();
                             let surface::FrameState { bridge, core, .. } = &mut *st;
                             if is_none {
-                                bridge.fields.revoke_all(core);
+                                bridge.fields.revoke_all(&mut surface::CorePresetSink(core));
                             }
-                            applied = bridge.preset.handle(cmd, now_ms, core);
+                            applied = bridge.preset.handle(
+                                cmd,
+                                now_ms,
+                                &mut surface::CorePresetSink(core),
+                            );
                         }
                     }
                     // **stage-clock（O13 冻结）**：前端 → 渲染面
@@ -689,7 +695,7 @@ mod web {
                         st.bridge.volume_display = 0.0;
                         // 阶段4c：停止 / 销毁 → 清三字段贡献 + 清 override（不补帧，§9.3）。
                         let surface::FrameState { bridge, core, .. } = &mut *st;
-                        bridge.fields.revoke_all(core);
+                        bridge.fields.revoke_all(&mut surface::CorePresetSink(core));
                         applied = true;
                     }
                     _ => {} // 未知类型忽略

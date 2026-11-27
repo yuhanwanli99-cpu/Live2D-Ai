@@ -26,3 +26,17 @@ pub(crate) use render::{
     FrameSlot, FrameState, HudState, SharedState, canvas_css_metrics, install_resize_handler,
     sync_canvas_size, tick,
 };
+
+/// 孤儿规则包装：l2d-preset 的 PresetSink 不能直接对 l2d 的 ModelRendererCore
+/// 实现（trait 与类型都在本 crate 外）。桌面渲染（live2d-ai-desktop）用同一份思路。
+pub(crate) struct CorePresetSink<'a>(pub &'a mut l2d::renderer::ModelRendererCore);
+
+impl crate::preset::PresetSink for CorePresetSink<'_> {
+    fn override_param(&mut self, id: &str, value: f32) -> bool {
+        self.0.override_parameter(id, value)
+    }
+
+    fn clear_override_param(&mut self, id: &str) -> bool {
+        self.0.clear_override_parameter(id)
+    }
+}

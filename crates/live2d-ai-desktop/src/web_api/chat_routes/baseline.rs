@@ -33,7 +33,7 @@ pub fn return_to_session_baseline(
     let session = store.active();
     let baseline = store.baseline_for(session.as_deref());
     let cues = baseline_cues(baseline.as_deref());
-    let frame = serde_json::to_string(&serde_json::json!({
+    let frame_value = serde_json::json!({
         "type": "action_cue",
         "data": {
             "epoch": handle.current_epoch(),
@@ -43,8 +43,10 @@ pub fn return_to_session_baseline(
             "baseline": true,
             "reason": reason,
         }
-    }))
-    .ok();
+    });
+    // 桌面渲染也要吃到 baseline（撤销动作）：与 WS 广播同一份帧。
+    crate::web_api::desktop_preset::forward_ws_frame(&frame_value);
+    let frame = serde_json::to_string(&frame_value).ok();
     if let (Some(bc), Some(raw)) = (broadcaster, frame.as_deref()) {
         bc.broadcast(raw);
     }

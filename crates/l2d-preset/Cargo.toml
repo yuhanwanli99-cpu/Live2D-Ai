@@ -1,0 +1,15 @@
+[package]
+name = "l2d-preset"
+description = "动作预设的纯逻辑：id 到参数映射、双槽状态机、包络 / 接力 / 放回（原生可测；wasm demo 与桌面渲染共用）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

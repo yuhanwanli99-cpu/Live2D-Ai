@@ -692,6 +692,7 @@ pub(crate) fn build_web_supervisor(
                     }
                     // 投影 + 广播；P1 事件 None → 静默。
                     if let Some(frame) = ws::app_event_to_ws_frame(&ev) {
+                        crate::web_api::desktop_preset::forward_ws_frame(&frame);
                         emit_bc.broadcast(&frame.to_string());
                     }
                 },
@@ -720,6 +721,7 @@ pub(crate) fn build_web_supervisor(
                     }
                     // 投影 + 广播；P1 事件 None → 静默。
                     if let Some(frame) = ws::app_event_to_ws_frame(&ev) {
+                        crate::web_api::desktop_preset::forward_ws_frame(&frame);
                         emit_bc.broadcast(&frame.to_string());
                     }
                 },

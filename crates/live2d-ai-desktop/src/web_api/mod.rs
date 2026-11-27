@@ -67,6 +67,8 @@ pub mod chat_draft;
 mod chat_draft_tests;
 pub mod chat_routes;
 pub mod cli_entry;
+/// M2 Step2：桌面渲染帧流（/ws/render）。
+pub(crate) mod desktop_preset;
 /// HTTP 派发（method+path → RouteId → handler；D-P0B 安全校验 + D-P0C
 /// 动态装配 supervisor）。拆分承载：保持 `mod.rs` ≤ 500。
 pub mod dispatch;
@@ -118,7 +120,6 @@ pub mod packed_mods;
 pub mod playback_gate;
 /// /render 页面与 wasm-bindgen 产物文件名解析（0.4.7 rc.5：js 与 wasm 各自 hash）。
 pub mod render_page;
-/// M2 Step2：桌面渲染帧流（/ws/render）。
 pub mod render_stream;
 /// 通用 JSON 错误响应 helper（D-P0B 拆分承载，2026-08-29）。
 pub(crate) mod responses;

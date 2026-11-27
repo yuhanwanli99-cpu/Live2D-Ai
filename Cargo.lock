@@ -1790,12 +1790,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "l2d-preset"
+version = "0.7.0-rc.1"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "l2d-wasm-demo"
 version = "0.7.0-rc.1"
 dependencies = [
  "glam",
  "js-sys",
  "l2d",
+ "l2d-preset",
  "live2d-ai-core",
  "serde_json",
  "wasm-bindgen",
@@ -1878,6 +1886,7 @@ version = "0.7.0-rc.1"
 dependencies = [
  "cpal",
  "l2d",
+ "l2d-preset",
  "live2d-ai-core",
  "live2d-ai-mod-director",
  "live2d-ai-mod-system",

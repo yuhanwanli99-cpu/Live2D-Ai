@@ -9,6 +9,7 @@ members = [
     "crates/live2d-ai-core",
     "crates/live2d-ai-desktop",
     "crates/live2d-ai-runtime",
+    "crates/l2d-preset",
     "crates/l2d-wasm-demo",
     "crates/live2d-ai-mod-system",
     # rc.4 M3：新 Mod 模板（不注册进 AVAILABLE_MOD_FACTORIES，只作为复制起点 + 活文档）。
