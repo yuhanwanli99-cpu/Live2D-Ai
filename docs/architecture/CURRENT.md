@@ -1,13 +1,15 @@
 # 现行契约（一页，2026-10-13）
 
 > 状态：**活** · 立档：2026-10-13 · 这一页是**现状**，不是沿革。
-> 新人先读这一页；长文与逐条记录在 `AGENTS.md` 与 `docs/architecture/` 各专文，历史段落一行不改。**2026-11-18**：本分支以 §0 为准，§2 往后是已落地的沿革，冲突时从 §0。
+> 当前分支与验收包看 §0。后续章节保留各版本当时的范围；下一条工作线的目标与任务看[原生启动器与外置 Mod 路线](../versions/0.8.md)。
 
-## 0. 本机工作线（2026-11-18）
+## 0. 本机工作线（2026-11-26）
 
-两条线不要合成一条。`origin/main` = `911ed58` 是公开仓库（工厂 0，人设/记忆/语音识别各在公开 Mod 仓库）；本机产品线是 worktree `/home/skystar/Live2D-Ai-companion`（`pet/companion`），未 push、未并 `main`，桌宠都做在这里。`/home/skystar/Live2D-Ai` 检出 `pet/desk-pet-host`（`5c8395a`），只有桌宠窗，既不是本机产品线也不是 `origin/main`。`git worktree list` 现为 4 棵（`Live2D-Ai` / `-closeout` / `-companion` / `-docs047`；后两棵是本机收口与文档线）；`origin/main` 在合并前仍按 §8 的旧七仓表理解，不要把 §0 推到 GitHub。
+本机产品工作树 `/home/skystar/Live2D-Ai-companion` 检出 `pet/desk-pet-split-p0m1`，本轮实现基线 `e60fb201`，无 upstream。另一棵 `/home/skystar/Live2D-Ai` 检出旧 `pet/desk-pet-host`（`5c8395ad`）；本机的 `origin/main` 引用为 `48c23908`。仓外 `plan/PROJECT-MAP-2026-11-26.md` 索引 Windows 验收实物。
 
-与 `origin/main` 的边界：工厂仍 **0**、无动态加载器；打包清单 6 个（`external-input`、`local-tts`、`local-engine`、`a2a`、`cosyvoice3-tts`、`desk-pet`，不含 `persona`/`memory`/`voice-input`，三者留盘不挂回）；说话用主链（**出厂不设人设**：用户没写 `system_prompt` 就是空串，另有钉住的事、热卡、最近对话，热卡没向量时为空）；识别与出声分档见 §7（`/voice/transcript` 是 410 `voice_retired`）；桌宠由 `/app/` 角标切换开窗、右键六组，`pet-desktop` 仍禁止挂回，Windows 启动器无 Mod 预加载。
+2026-11-27 维护者确认下一产品形状是 [0.8 路线](../versions/0.8.md)（原生启动器、原生会话、桌宠外置进程包）。本节其余句子是 0.7 已落地事实。网页启动器、静态链接桌宠、`desk-pet` 保留 ID 都还在代码里，它们不是下一轮验收。
+
+当前裸宿主的静态工厂数为 0。0.7 组合包在打包时静态链接 `external-input`、`local-tts`、`local-engine`、`a2a`、`cosyvoice3-tts`、`desk-pet`。桌宠窗口实现已迁至 Mod 仓，验收包中默认停用，Windows 服务就绪仍会打开网页启动器。文件夹进程 Mod 按清单拉起；`desk-pet` 当前属于保留 ID。`persona`、`memory`、`voice-input` 三仓留盘，出厂提示词和语音分档见 0.7 记录。
 
 ## 1. 产品是什么
 

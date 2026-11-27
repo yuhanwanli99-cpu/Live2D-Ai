@@ -10,14 +10,14 @@
 | 我想知道 | 看这份 | 备注 |
 |---|---|---|
 | **现行一页契约（新人先读）** | `docs/architecture/CURRENT.md` | 2026-10-13 立；与更旧架构文冲突时以它为准 |
-| 项目定位 / 分层 / 红线 / 门禁 | `AGENTS.md`（仓库根，唯一真源） | 工作树只有 `/home/skystar/Live2D-Ai` |
+| 项目定位 / 分层 / 红线 / 门禁 | [AGENTS.md](../AGENTS.md) | 工作树与产品分支见 [CURRENT §0](architecture/CURRENT.md) |
 | 核心契约 / 目录约定 | `docs/architecture/core-contracts.md`、`directory.md` | |
 | 主链逐环与出处 | `docs/architecture/core-chain-baseline.md` | |
 | 表演协议 v1（动作 / cue / preset） | `docs/architecture/performance-protocol-v1.md` | 唯一真源 |
 | AI-Vtuber 对照（导演层讨论） | `docs/research/调研结果-AI-Vtuber对照-2026-10-07.md` | 2026-10-07；只借鉴行为，不复制 GPL 源码 |
 | 导演层同类对照（N.E.K.O. + 12 项目） | `docs/research/调研结果-导演层同类对照-2026-10-07.md` | 2026-10-07；N.E.K.O. 快照 `a3c82b5a`；判据/证据纪律见文内 |
 | 本项目工程 / 底座定位评估 | `docs/research/评估-底座定位-Grok-2026-10-12.md` | **权威稿**：Grok 4.7，2026-10-12 22:48 CST。并行稿 `评估-底座定位与工程质量-2026-10-12.md`（deepseek-v4.1-flash，同日 22:45）冲突时改并行稿。**非契约真源** |
-| **当前执行计划：3.0 各阶段任务** | [`docs/plans/PROMPT-3.0-motion-first-2026-10-17.md`](plans/PROMPT-3.0-motion-first-2026-10-17.md) | 2026-10-17 起为当前真源：版本边界、验收口径、后续各版都在这里 |
+| **当前产品路线 / 任务板 / 验收** | [原生启动器、原生会话与外置 Mod](versions/0.8.md) | 2026-11-27 维护者确认。边界与禁止项在仓外 `D:\live2dai\plan\PLAN-0.8-direction-2026-11-27.md`。原 [3.0 分阶段计划](plans/PROMPT-3.0-motion-first-2026-10-17.md) 保留对应版本的历史范围。 |
 | **0.3.9 核心边界复位（计划 / 发布说明）** | [`PLAN-0.3.9-core-boundary-2026-10-19.md`](plans/PLAN-0.3.9-core-boundary-2026-10-19.md) · [`v0.3.9-rc.4.md`](releases/v0.3.9-rc.4.md) | 2026-10-19；A2A 拆出核心进第二仓 Mod `a2a`（缺省停用，工厂 6 → 7），设置收成「云端 / 本地 + 二级字段」，旧 toml 仍能加载 |
 | **0.3.10 标红 / 声明 / 皮套分发（计划 / 发布说明）** | [`PLAN-0.3.10-red-docs-statement-2026-10-19.md`](plans/PLAN-0.3.10-red-docs-statement-2026-10-19.md) · [`v0.3.10-rc.3.md`](releases/v0.3.10-rc.3.md) | 2026-10-19；两处标红恢复全绿（`dart-800` 归零、pytest 12 passed）、声明收成单一 AGPL-3.0、皮套入库≠仓库分发、活文档对齐；`0.4.0` 未开始 |
 | **主仓只留核心 / 一 Mod 一本地仓库（执行单）** | [`PLAN-main-core-mod-repos-2026-10-19.md`](plans/PLAN-main-core-mod-repos-2026-10-19.md) · 公开地址见 [`CURRENT.md`](architecture/CURRENT.md) §8 | 2026-10-19；主仓不依赖任何 Mod 实现、工厂 0、缺省 manifest 空；七个公开仓库的 `main` 已推 |

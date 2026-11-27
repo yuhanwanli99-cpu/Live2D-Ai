@@ -1,14 +1,15 @@
 # Live2D-Ai 项目说明（AGENTS.md）
 
-> **现行契约见 [docs/architecture/CURRENT.md](docs/architecture/CURRENT.md)。先读 §0，再读其余节。**
+> 先读 [现行契约 §0](docs/architecture/CURRENT.md) 确认工作线和实物，再读 [原生启动器与外置 Mod 路线](docs/versions/0.8.md) 认领下一项。2026-11-27 维护者已确认这条路线：下一轮只做 M1。边界在仓外 `D:\live2dai\plan\PLAN-0.8-direction-2026-11-27.md`。
 > 下面的长文是沿革与逐条记录，历史段落一行不改。历史段里的「唯一工作树是 `main`」「现行 6 个 Mod」「出厂不设人设」「ASR 在 sidecar」**不是** `pet/companion` 的规则。
+> **0.8 覆盖范围（2026-11-27）**：正文里「只推销 `--web`」「Windows 不跑二进制」「不得引入第二个 UI 壳」「不做动态加载器」描述 0.7 及更早。下一工作线是 Flutter Desktop 启动器与会话窗口、无窗宿主、进程型外置 Mod。不恢复已删除的 egui 壳，也不做 `.dll` / `.so`。历史段落不改写。
 
 > 本文件是项目级通用说明，供任何 CLI agent（pi / Claude Code / Hermes 等）读取。
 > 状态：2026-09-10 重写——确立 **Rust 核心 + Flutter 前端** 双主导分层，
 > 前端/接口层自 `rust-ratio` 门禁中**显式豁免**（原版只描述 Rust 单主线）。
 > **2026-10-01 单一化：本文件是唯一现行真源。**
 > **2026-10-06 工作树单一化**是当时的记录：linked worktree `Live2D-Ai-fe` 已删除，旧分支 `mod/persona-polish` @ `88342ce` 退役。
-> **2026-11-18 现行**：本机产品线的工作树是 `/home/skystar/Live2D-Ai-companion`（`pet/companion`）。`/home/skystar/Live2D-Ai` 停在 `pet/desk-pet-host`，不要在那棵树上改桌宠菜单、热槽或语音。2026-11-18 清理后 `git worktree list` 只剩这两棵；同名 `AGENTS.md` 以 companion 这份为准，文档地图见 `docs/DOC-MAP.md`。
+> **2026-11-26 工作树**：当前产品分支为 `/home/skystar/Live2D-Ai-companion` 的 `pet/desk-pet-split-p0m1`。`/home/skystar/Live2D-Ai` 检出旧 `pet/desk-pet-host`。在这两棵树中维护产品用前者；文档入口见 [docs/DOC-MAP.md](docs/DOC-MAP.md)。
 > **文档取回（2026-10-06 E8 文档减量）**：只具历史留证价值的文档（`docs/legacy/**`、
 > `docs/design/legacy/**`、2026-08「节点 C」/原生壳验证系列、12 份已收口计划，共 **139 份 / 31,509 行**）已
 > **移出工作树**——信息量一点没少：git 历史逐字保留，逐份取回方式见

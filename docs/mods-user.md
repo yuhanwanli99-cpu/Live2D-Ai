@@ -54,7 +54,7 @@ EOF
 
 `id` 必须和目录名相同，并且是小写字母开头、只含小写字母、数字、连字符，最长 64。`api_version` 必须是 `1`。`kind` 只能是 `process` 或 `launcher`。`process` 要有相对路径 `entry`，指向本目录里一个普通文件（Windows 上必须是 `.exe`）。`launcher` 要有 `[launch]`：`program` 同样是本目录内的相对路径，`mode` 是 `with_app` 或 `on_demand`。路径不能是绝对路径，也不能含 `..`。多出来的键（包括 `[permissions]`）会让整份变成不可用。
 
-这五个 id 写对了也不可选：`director`、`local-llm`、`wallpaper`、`pet-desktop`、`local-tts`。原因是「保留，不能当文件夹装入」。
+拆分分支 `e60fb201` 的保留 ID 有 `director`、`local-llm`、`wallpaper`、`pet-desktop`、`local-tts` 和 `desk-pet`。当前组合包通过编译期注册桌宠，复制同名文件夹会提示保留。独立安装路线见[下一工作线](versions/0.8.md)。
 
 ## 放了却看不见
 
