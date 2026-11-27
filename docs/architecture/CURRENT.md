@@ -11,6 +11,8 @@
 
 2026-11-27 M1 收口：产品分支 HEAD `8812adc4`（启动器/宿主身份核对修复）组出的 Windows 空 Mod 包已真机验五态：未运行 → 启动中 → 就绪（宿主 pid 39424，18080）→ 关闭启动器宿主继续 → 重开接回同一 pid → 停止后端口释放；端口占用/缺宿主/宿主立即退出均可重试恢复；过期记录不清扫无关进程；两个启动器只留一个宿主。证据 `D:/live2dai/artifacts/m1-launcher/20261127-final`；任务板 M1 记「已验」，M2–M5 仍按各自「卡在」推进。
 
+2026-11-27 M2 收口：产品分支 HEAD `6d4b15d9` 的 Windows 包真机通过原生会话主路径——启动器打开会话、真实 DeepSeek 多句回复、真实 CosyVoice3 出声、cpal RMS 口型、动作 preset 应用与撤销、显式设置保存与重开持久化、宿主重启后同窗口续聊与舞台重连；证据 `D:/live2dai/artifacts/m2-session-20261127/`。剩余：桌面只接 legacy `preset_id` cue（v1 三字段/performance 层未接）、人工实点复验未做；M3–M5 仍按任务板推进。
+
 2026-11-27 维护者确认下一产品形状是 [0.8 路线](../versions/0.8.md)（原生启动器、原生会话、桌宠外置进程包）。本节其余句子是 0.7 已落地事实。网页启动器、静态链接桌宠、`desk-pet` 保留 ID 都还在代码里，它们不是下一轮验收。
 
 当前裸宿主的静态工厂数为 0。0.7 组合包在打包时静态链接 `external-input`、`local-tts`、`local-engine`、`a2a`、`cosyvoice3-tts`、`desk-pet`。桌宠窗口实现已迁至 Mod 仓，验收包中默认停用，Windows 服务就绪仍会打开网页启动器。文件夹进程 Mod 按清单拉起；`desk-pet` 当前属于保留 ID。`persona`、`memory`、`voice-input` 三仓留盘，出厂提示词和语音分档见 0.7 记录。

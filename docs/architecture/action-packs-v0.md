@@ -18,7 +18,7 @@
 
 > 状态：2026-09-23，分支 `mod/l1-product`。本文是**动作包**（旧称「预设」）的范围与语义
 > 真源对齐页；参数真源是 `assets/actions/presets.json`，展示名真源是
-> `assets/actions/preset_labels.json`，运行时校验在 `crates/l2d-wasm-demo/src/preset/`。
+> `assets/actions/preset_labels.json`，运行时校验在 `crates/l2d-preset/src/preset/`。
 > **不 bump / 不 push / 不打 tag。**
 
 ## 1. 什么是一个「包」
@@ -132,7 +132,7 @@ emotion → 表情，同一槽只保留一条。
 | 包的参数 / morph 两极 | `assets/actions/presets.json` | 渲染面（`/actions/presets.json`）、Rust 回归 |
 | id → 展示名（中/英）/ 通道 | `assets/actions/preset_labels.json` | Flutter 调试面板、导演 Select、Rust include_str |
 | id 契约（主 allowlist，21 条） | `crates/live2d-ai-runtime/src/performance/rules/presets.rs::PRESET_IDS`（0.3.7 起规则表住核心） | 面板 Select、二路能力集、表演层可见集合 |
-| 运行时校验 / 红线 | `crates/l2d-wasm-demo/src/preset/table.rs` | 加载期（未知通道丢弃 + 告警，幅值分档钳位） |
+| 运行时校验 / 红线 | `crates/l2d-preset/src/preset/table.rs` | 加载期（未知通道丢弃 + 告警，幅值分档钳位） |
 
 **不要在 Dart / Rust 再手写一套中文标签，也不要再抄一份 id 列表。**
 
@@ -210,7 +210,7 @@ emotion → 表情，同一槽只保留一条。
 
 ## 11. 幅度标定（2026-09-24 重标定）
 
-> **数值真源**：`crates/l2d-wasm-demo/src/preset/scales.rs` 顶部注释（本节每个数字都与它逐字一致，不另立一套）。
+> **数值真源**：`crates/l2d-preset/src/preset/scales.rs` 顶部注释（本节每个数字都与它逐字一致，不另立一套）。
 > 出厂倍率另有一份住在 `live2d-ai-runtime::settings` 与 `live2d-ai.toml` 的 `[action]`；渲染面这份是**兜底**。
 
 ### 11.1 公式 / 上限 / 倍率
@@ -355,7 +355,7 @@ head_scale = 1.2         # 只有这一键被覆盖
 - **量程与钳位**沿用 §11.1 的 `[0.2, 2.2]`（服务端 `clamp_action_scale` 逐键钳）；
 - **写回**走 `merge_into_toml` 的**就地改值**（保留注释）+ 热重载；删除某模型覆盖 = 把该键置 `null` / 从表里移除；
 - **渲染面零改动**：前端按 `active_model_id` 算好三项有效值，仍经既有 `ActionScalesSyncer` → `sync.actionScales` 下发；
-- **映射表分工不变**：`crates/l2d-wasm-demo/src/preset/scales.rs`（数值真源）与可选 `assets/actions/field_map.json` 只管**每通道峰值 / 方向**——它们**不是**用户旋钮，不得往里写用户设置。
+- **映射表分工不变**：`crates/l2d-preset/src/preset/scales.rs`（数值真源）与可选 `assets/actions/field_map.json` 只管**每通道峰值 / 方向**——它们**不是**用户旋钮，不得往里写用户设置。
 
 
 

@@ -20,6 +20,7 @@ Live2D-Ai/
 │   ├── live2d-ai-runtime     # LLM/TTS OpenAI 兼容 + settings + conversation + dialogue
 │   ├── live2d-ai-desktop     # supervisor 事件循环 + Web API + 窗口 + 音频 + 托盘
 │   ├── l2d-wasm-demo         # Web 渲染核心（被 Web 前端复用）
+│   ├── l2d-preset             # 动作预设纯逻辑（原生可测；wasm demo 与桌面渲染共用）
 │   ├── live2d-ai-mod-system  # Mod trait/factory/registry/services/status/topics（E4 新增）
 │   ├── live2d-ai-mod-director # 已退役（不在 FACTORIES）；desktop 只用 motion_bias
 │   └── live2d-ai-mod-template # 新 Mod 模板（脚手架，不注册）
@@ -45,6 +46,7 @@ Live2D-Ai/
 | `crates/live2d-ai-core` | 纯 reducer 状态机 | IO/async/GUI |
 | `crates/live2d-ai-runtime` | LLM/TTS/settings/conversation | 窗口/GUI |
 | `crates/live2d-ai-desktop` | supervisor + Web API + 窗口 + 音频 | 核心状态机 |
+| `crates/l2d-preset` | 动作预设纯逻辑（映射/双槽/包络/放回） | GPU/窗口/IO |
 | `crates/live2d-ai-mod-system` | Mod trait/factory/registry | 具体 Mod 实现 |
 | `assets/models/` | Live2D 模型清单与说明 | 二进制模型（不入库）|
 | `docs/architecture/` | 当前架构、契约、边界、依赖 | 历史规划草稿 |
