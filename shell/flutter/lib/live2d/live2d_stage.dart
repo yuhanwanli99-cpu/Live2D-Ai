@@ -10,7 +10,9 @@ import '../ui/theme.dart';
 import 'director_cue_plan.dart';
 import 'live2d_bridge.dart';
 import 'live2d_host_stub.dart'
-    if (dart.library.js_interop) 'live2d_host_web.dart' as host;
+    if (dart.library.js_interop) 'live2d_host_web.dart'
+    if (dart.library.io) 'live2d_host_io.dart'
+    as host;
 import 'live2d_transport.dart';
 import 'preset_status.dart';
 import 'render_events.dart';
@@ -233,8 +235,7 @@ class Live2DStageState extends State<Live2DStage>
   /// 当前消息桥（未挂载时为 `null`）。
   Live2DBridge? get bridge => _bridge;
 
-  Live2DBridgePhase get phase =>
-      _bridge?.phase ?? Live2DBridgePhase.loading;
+  Live2DBridgePhase get phase => _bridge?.phase ?? Live2DBridgePhase.loading;
 
   String? get errorMessage => _hostError ?? _bridge?.errorMessage;
 
@@ -361,11 +362,12 @@ class Live2DStageState extends State<Live2DStage>
     if (needsBuild) setState(() {});
   }
 
-  /// **仅测试**：VM 下 `buildLive2DHost` 解析到 `live2d_host_stub.dart`，它的
-  /// 占位实现**从不回调** `onTransport`（见该文件与
-  /// `test/asset_guard_preset_dispatch_test.dart` 的取证）⇒ 挂上去的舞台
-  /// `_bridge` 恒为 null，「progress/fps 通知 → 重建 / 回调」这条链在
-  /// `flutter test` 里一行都驱动不了。
+  /// **仅测试**：VM 下 `buildLive2DHost` 解析到 `live2d_host_desktop.dart`
+  /// （M2 Step2 的桌面帧通道）。没有 `LIVE2D_AI_PORT` 时它**不发起网络连接**，
+  /// 只画「未连接宿主」占位，也**从不回调** `onTransport`（帧通道不是 JSON
+  /// 通道，见该文件与 `test/asset_guard_preset_dispatch_test.dart` 的取证）⇒
+  /// 挂上去的舞台 `_bridge` 恒为 null，「progress/fps 通知 → 重建 / 回调」
+  /// 这条链在 `flutter test` 里一行都驱动不了。
   ///
   /// 这条口子只做一件事：让 widget 测试能挂一个 fake transport。生产路径
   /// （`buildLive2DHost(onTransport: _attach)`）一个字都不用改。
@@ -432,7 +434,6 @@ class Live2DStageState extends State<Live2DStage>
 
   /// 最近一条 `stage-ack`。
   StageAckEvent? get lastAck => _lastAck;
-
 
   /// 心跳：把桥上的回执抄一份到 State 上，便于宿主同步读取。
   void _captureAck() {
@@ -717,9 +718,8 @@ bool isExpressionChannel(String id, {PresetLabelTable? labels}) {
 /// 而且**不报错**。
 Color? parseStageColorCss(String? css) {
   if (css == null) return null;
-  final RegExpMatch? m = RegExp(
-    r'^#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$',
-  ).firstMatch(css.trim());
+  final RegExpMatch? m = RegExp(r'^#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$')
+      .firstMatch(css.trim());
   if (m == null) return null;
   String hex = m.group(1)!;
   if (hex.length == 3) {
@@ -749,9 +749,8 @@ class _FpsBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ValueListenableBuilder<int?>(
     valueListenable: bridge.fpsListenable,
-    builder: (BuildContext context, int? fps, Widget? _) => fps == null
-        ? const SizedBox.shrink()
-        : _StageBadge(label: '$fps FPS'),
+    builder: (BuildContext context, int? fps, Widget? _) =>
+        fps == null ? const SizedBox.shrink() : _StageBadge(label: '$fps FPS'),
   );
 }
 

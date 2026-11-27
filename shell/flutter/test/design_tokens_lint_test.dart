@@ -79,6 +79,9 @@ const Map<String, int> kTimingExemptPrefixCaps = <String, int>{
   // `chat_draft::DRAFT_DEBOUNCE_MS` 同一个数），不是 UI 过渡时长——
   // 套 `AppDurations` 那 4 档只会让协议参数看起来像动效。
   'lib/chat/draft_probe': 1,
+  // 启动器会话入口轮询播放时钟的间隔（1 处，2026-11-27 M2/B1）：50 ms 是
+  // 「等同一句的口型与句子序号」的**协议轮询粒度**，与 UI 过渡时长无关。
+  'lib/launcher/session_client': 1,
 };
 
 /// 一条扫描规则。
@@ -476,7 +479,7 @@ if (w >= 1280) return _wide();
       // 所以按本表的历史口径（时序而非动效）单列一条，而不是塞进 AppDurations。
       expect(
         kTimingExemptPrefixCaps.values.fold<int>(0, (int a, int b) => a + b),
-        5,
+        6,
       );
     });
 

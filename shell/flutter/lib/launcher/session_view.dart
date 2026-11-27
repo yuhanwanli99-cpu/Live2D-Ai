@@ -3,6 +3,7 @@ library;
 
 import 'package:flutter/material.dart';
 
+import '../design/tokens.dart';
 import '../ui/theme.dart';
 import 'session_client.dart';
 
@@ -56,15 +57,21 @@ class _SessionBodyState extends State<SessionBody> {
         : '句子 ${client.textSeq} 口型 ${client.audioSeq}';
     return Scaffold(
       body: Padding(
-        padding: const EdgeInsets.all(24),
+        padding: const EdgeInsets.all(Space.s6),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
             Text('会话', style: text.titleLarge),
             const SizedBox(height: 12),
-            Text(client.settingSaved ? '设置已写入' : '正在写入设置', style: text.bodyMedium),
+            Text(
+              client.settingSaved ? '设置已写入' : '正在写入设置',
+              style: text.bodyMedium,
+            ),
             const SizedBox(height: 12),
-            Text(client.assistant.isEmpty ? '等待回复' : client.assistant, style: text.bodyLarge),
+            Text(
+              client.assistant.isEmpty ? '等待回复' : client.assistant,
+              style: text.bodyLarge,
+            ),
             const SizedBox(height: 12),
             Text(clock, style: text.bodyMedium),
           ],

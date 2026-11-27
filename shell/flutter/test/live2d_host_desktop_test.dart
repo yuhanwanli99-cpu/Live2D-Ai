@@ -1,0 +1,323 @@
+/// 桌面帧通道单测（M2 Step2-Dart）。
+///
+/// 用真实 `dart:io` HttpServer + WebSocketTransformer 起假宿主，按
+/// `live2d_host_desktop.dart` 头注里的协议发二进制 RGBA 帧，断言：
+/// 解析（含 20/16 字节头两种口径）、解码后的图像尺寸与序号、乱序丢弃、
+/// 断线状态、以及 [DesktopFrameSurface] 真的用 [RawImage] 呈现。
+library;
+
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:live2d_ai_shell/live2d/live2d_host_desktop.dart';
+import 'package:live2d_ai_shell/ui/theme.dart';
+
+/// 组一帧：magic + width + height + seq (+ reserved) + RGBA 像素。
+Uint8List frameBytes({
+  required int width,
+  required int height,
+  required int seq,
+  int r = 0x10,
+  int g = 0x20,
+  int b = 0x30,
+  int a = 0xFF,
+  bool compat16 = false,
+  int reserved = 0,
+}) {
+  final int header = compat16
+      ? desktopFrameHeaderBytesCompat
+      : desktopFrameHeaderBytes;
+  final Uint8List out = Uint8List(header + width * height * 4);
+  for (int i = 0; i < desktopFrameMagic.length; i++) {
+    out[i] = desktopFrameMagic[i];
+  }
+  final ByteData head = ByteData.sublistView(out, 0, header);
+  head.setUint32(4, width, Endian.little);
+  head.setUint32(8, height, Endian.little);
+  head.setUint32(12, seq, Endian.little);
+  if (!compat16) head.setUint32(16, reserved, Endian.little);
+  for (int i = 0; i < width * height; i++) {
+    final int base = header + i * 4;
+    out[base] = r;
+    out[base + 1] = g;
+    out[base + 2] = b;
+    out[base + 3] = a;
+  }
+  return out;
+}
+
+/// 假宿主：普通 HTTP 404，`/ws/render` 升级成 WebSocket。
+class FakeFrameServer {
+  FakeFrameServer._(this._server, this._completer);
+
+  final HttpServer _server;
+  final Completer<WebSocket> _completer;
+  final List<WebSocket> sockets = <WebSocket>[];
+
+  int get port => _server.port;
+
+  Uri get uri => Uri.parse('ws://127.0.0.1:$port$desktopFramePath');
+
+  static Future<FakeFrameServer> start() async {
+    final HttpServer server = await HttpServer.bind(
+      InternetAddress.loopbackIPv4,
+      0,
+    );
+    final Completer<WebSocket> completer = Completer<WebSocket>();
+    final FakeFrameServer fake = FakeFrameServer._(server, completer);
+    server.listen((HttpRequest request) async {
+      final bool upgrade =
+          request.uri.path == desktopFramePath &&
+          WebSocketTransformer.isUpgradeRequest(request);
+      if (!upgrade) {
+        request.response.statusCode = HttpStatus.notFound;
+        await request.response.close();
+        return;
+      }
+      final WebSocket socket = await WebSocketTransformer.upgrade(request);
+      fake.sockets.add(socket);
+      if (!completer.isCompleted) completer.complete(socket);
+    });
+    return fake;
+  }
+
+  Future<WebSocket> get firstSocket => _completer.future;
+
+  WebSocket get socket => sockets.single;
+
+  Future<void> dispose() async {
+    for (final WebSocket socket in sockets) {
+      await socket.close();
+    }
+    await _server.close(force: true);
+  }
+}
+
+/// 轮询等一个条件成立（真实异步，不用假时钟）。
+Future<void> waitFor(
+  bool Function() predicate, {
+  Duration timeout = const Duration(seconds: 5),
+  String? reason,
+}) async {
+  final DateTime deadline = DateTime.now().add(timeout);
+  while (DateTime.now().isBefore(deadline)) {
+    if (predicate()) return;
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+  fail('等待超时：${reason ?? "条件"}');
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('帧解析', () {
+    test('规范 20 字节头：像素起点 = 20，seq/尺寸原样', () {
+      final DesktopFrame? frame = DesktopFrame.tryParse(
+        frameBytes(width: 3, height: 2, seq: 7),
+      );
+      expect(frame, isNotNull);
+      expect(frame!.width, 3);
+      expect(frame.height, 2);
+      expect(frame.seq, 7);
+      expect(frame.rgba.length, 3 * 2 * 4);
+    });
+
+    test('兼容 16 字节头（无保留字段）也能解析', () {
+      final DesktopFrame? frame = DesktopFrame.tryParse(
+        frameBytes(width: 1, height: 1, seq: 9, compat16: true),
+      );
+      expect(frame, isNotNull);
+      expect(frame!.seq, 9);
+      expect(frame.rgba.length, 4);
+    });
+
+    test('非法帧全部拒绝：短包 / magic 错 / 尺寸 0 / 长度对不上 / 保留非 0', () {
+      final Uint8List ok = frameBytes(width: 2, height: 2, seq: 1);
+      expect(DesktopFrame.tryParse(Uint8List.sublistView(ok, 0, 15)), isNull);
+      final Uint8List badMagic = Uint8List.fromList(ok);
+      badMagic[0] = 0x2A;
+      expect(DesktopFrame.tryParse(badMagic), isNull);
+      final Uint8List zeroSize = frameBytes(width: 1, height: 1, seq: 1);
+      ByteData.sublistView(zeroSize).setUint32(8, 0, Endian.little);
+      expect(DesktopFrame.tryParse(zeroSize), isNull);
+      expect(
+        DesktopFrame.tryParse(Uint8List(desktopFrameHeaderBytes + 3)),
+        isNull,
+      );
+      expect(
+        DesktopFrame.tryParse(
+          frameBytes(width: 1, height: 1, seq: 1, reserved: 1),
+        ),
+        isNull,
+      );
+    });
+
+    test('端口只认合法的 LIVE2D_AI_PORT', () {
+      expect(resolveDesktopRenderPort(<String, String>{}), isNull);
+      expect(
+        resolveDesktopRenderPort(<String, String>{'LIVE2D_AI_PORT': 'x'}),
+        isNull,
+      );
+      expect(
+        resolveDesktopRenderPort(<String, String>{'LIVE2D_AI_PORT': '0'}),
+        isNull,
+      );
+      expect(
+        resolveDesktopRenderPort(<String, String>{'LIVE2D_AI_PORT': '18080'}),
+        18080,
+      );
+    });
+  });
+
+  group('帧通道（真 WebSocket 假服务）', () {
+    test('3 帧：序号递增、尺寸变化、图像按帧解码', () async {
+      final FakeFrameServer server = await FakeFrameServer.start();
+      final DesktopFrameLink link = DesktopFrameLink(
+        uri: server.uri,
+        autoReconnect: false,
+      );
+      addTearDown(() async {
+        await link.dispose();
+        await server.dispose();
+      });
+      await link.connect();
+      await server.firstSocket;
+      await waitFor(() => link.state.value.connected, reason: '连上假宿主');
+      final WebSocket socket = server.socket;
+
+      socket.add(frameBytes(width: 2, height: 2, seq: 1));
+      await waitFor(() => link.state.value.seq == 1, reason: '第 1 帧');
+      expect(link.state.value.width, 2);
+      expect(link.state.value.height, 2);
+
+      socket.add(frameBytes(width: 3, height: 1, seq: 2));
+      await waitFor(() => link.state.value.seq == 2, reason: '第 2 帧');
+      expect(link.state.value.image!.width, 3);
+      expect(link.state.value.image!.height, 1);
+
+      socket.add(frameBytes(width: 4, height: 3, seq: 3));
+      await waitFor(() => link.state.value.seq == 3, reason: '第 3 帧');
+      final ui.Image image = link.state.value.image!;
+      expect(image.width, 4);
+      expect(image.height, 3);
+      expect(link.state.value.frames, 3);
+      expect(link.state.value.connected, isTrue);
+      expect(link.state.value.error, isNull);
+    });
+
+    test('乱序 / 重复帧被丢弃：序号不倒退、帧数不虚增', () async {
+      final FakeFrameServer server = await FakeFrameServer.start();
+      final DesktopFrameLink link = DesktopFrameLink(
+        uri: server.uri,
+        autoReconnect: false,
+      );
+      addTearDown(() async {
+        await link.dispose();
+        await server.dispose();
+      });
+      await link.connect();
+      await server.firstSocket;
+      await waitFor(() => link.state.value.connected);
+      final WebSocket socket = server.socket;
+
+      socket.add(frameBytes(width: 2, height: 2, seq: 5));
+      await waitFor(() => link.state.value.seq == 5);
+      final int framesAfter5 = link.state.value.frames;
+
+      socket.add(frameBytes(width: 2, height: 2, seq: 4));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(link.state.value.seq, 5, reason: '旧序号不许覆盖新帧');
+      expect(link.state.value.frames, framesAfter5);
+
+      socket.add(frameBytes(width: 2, height: 2, seq: 5));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(link.state.value.seq, 5);
+      expect(link.state.value.frames, framesAfter5);
+    });
+
+    test('断线：状态转 offline 且带错误，不崩', () async {
+      final FakeFrameServer server = await FakeFrameServer.start();
+      final DesktopFrameLink link = DesktopFrameLink(
+        uri: server.uri,
+        autoReconnect: false,
+      );
+      addTearDown(link.dispose);
+      await link.connect();
+      await server.firstSocket;
+      await waitFor(() => link.state.value.connected);
+      final WebSocket socket = server.socket;
+      socket.add(frameBytes(width: 2, height: 2, seq: 1));
+      await waitFor(() => link.state.value.seq == 1);
+
+      await socket.close();
+      await waitFor(
+        () => link.state.value.connection == DesktopRenderConnection.offline,
+        reason: '断线后进 offline',
+      );
+      expect(link.state.value.error, isNotNull);
+      // 断线后仍保留最后一帧（不黑屏、不崩）。
+      expect(link.state.value.hasFrame, isTrue);
+      await server.dispose();
+    });
+
+    test('非二进制消息只记错误、不崩、不推进序号', () async {
+      final FakeFrameServer server = await FakeFrameServer.start();
+      final DesktopFrameLink link = DesktopFrameLink(
+        uri: server.uri,
+        autoReconnect: false,
+      );
+      addTearDown(() async {
+        await link.dispose();
+        await server.dispose();
+      });
+      await link.connect();
+      await server.firstSocket;
+      await waitFor(() => link.state.value.connected);
+      server.socket.add('not-a-binary-frame');
+      await waitFor(() => link.state.value.error != null, reason: '报错');
+      expect(link.state.value.seq, isNull);
+      expect(link.state.value.connected, isTrue);
+    });
+
+    testWidgets('RawImage 真的呈现解码后的帧', (WidgetTester tester) async {
+      // testWidgets 的默认 zone 是假时钟：真实 socket / HttpServer 必须放进
+      // runAsync，否则 bind/connect 的 Future 永远不完成（会挂死整次测试）。
+      late FakeFrameServer server;
+      late DesktopFrameLink link;
+      await tester.runAsync(() async {
+        server = await FakeFrameServer.start();
+        link = DesktopFrameLink(uri: server.uri, autoReconnect: false);
+        await link.connect();
+        await server.firstSocket;
+        await waitFor(() => link.state.value.connected);
+        server.socket.add(frameBytes(width: 4, height: 3, seq: 1));
+        await waitFor(() => link.state.value.seq == 1);
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildAppTheme(),
+          home: Scaffold(body: DesktopFrameSurface(link: link)),
+        ),
+      );
+      await tester.pump();
+      expect(find.byType(RawImage), findsOneWidget);
+      final RawImage raw = tester.widget<RawImage>(find.byType(RawImage));
+      expect(raw.image, isNotNull);
+      expect(raw.image!.width, 4);
+      expect(raw.image!.height, 3);
+      expect(find.text('桌面渲染面未连接宿主'), findsNothing, reason: '有帧时不再画未连接占位');
+      expect(find.textContaining('已连接'), findsOneWidget);
+      // 卸载 widget 后再释放通道，避免 ValueListenable 已 dispose；释放同样
+      // 是真实网络操作，放回 runAsync。
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() async {
+        await link.dispose();
+        await server.dispose();
+      });
+    });
+  });
+}
