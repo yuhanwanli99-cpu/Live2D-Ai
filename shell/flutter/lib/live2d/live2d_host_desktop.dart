@@ -225,8 +225,16 @@ class DesktopFrameLink {
       ),
     );
     try {
-      final WebSocket socket = await WebSocket.connect(uri.toString())
-          .timeout(connectTimeout);
+      // 原生客户端与浏览器不同，默认不带 Origin；宿主 /ws/render 与
+      // /ws/runtime 一样要求同源 loopback Origin，这里显式补上。
+      final int hostPort = uri.port;
+      final Map<String, dynamic> headers = <String, dynamic>{
+        'Origin': 'http://127.0.0.1:$hostPort',
+      };
+      final WebSocket socket = await WebSocket.connect(
+        uri.toString(),
+        headers: headers,
+      ).timeout(connectTimeout);
       if (_disposed) {
         unawaited(socket.close());
         return;
