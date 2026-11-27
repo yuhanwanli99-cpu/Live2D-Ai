@@ -9,7 +9,6 @@
 
 2026-11-27：`launcher/m1-native` 已并入本分支。双击入口是 Flutter 启动器 `live2d-ai-launcher.exe`；宿主 `--web` 监听成功不再打开浏览器；`desk-pet` 不再占用保留 ID，可按 schema 2 进程包装上。下面「2026-11-18」段是合并前的历史事实，已不再描述本分支。
 
-
 2026-11-27 维护者确认下一产品形状是 [0.8 路线](../versions/0.8.md)（原生启动器、原生会话、桌宠外置进程包）。本节其余句子是 0.7 已落地事实。网页启动器、静态链接桌宠、`desk-pet` 保留 ID 都还在代码里，它们不是下一轮验收。
 
 当前裸宿主的静态工厂数为 0。0.7 组合包在打包时静态链接 `external-input`、`local-tts`、`local-engine`、`a2a`、`cosyvoice3-tts`、`desk-pet`。桌宠窗口实现已迁至 Mod 仓，验收包中默认停用，Windows 服务就绪仍会打开网页启动器。文件夹进程 Mod 按清单拉起；`desk-pet` 当前属于保留 ID。`persona`、`memory`、`voice-input` 三仓留盘，出厂提示词和语音分档见 0.7 记录。
@@ -43,15 +42,7 @@
 - **0.3.13 已落地（2026-10-21，本地 tag `v0.3.13-rc.1` = `747a1aa`（子进程）、`v0.3.13-rc.2` = `225fd81`（启动器），rc.3 只清理（tag `v0.3.13-rc.3` 在 `3528c65`），未 push）**：勾选的文件夹在点「进入」时启动清单里的程序（`process` 与 `launch.mode = with_app`）；`on_demand` 只记勾选；扫描与刷新仍不执行。Linux 子进程带 `PDEATHSIG=SIGTERM` + 独立进程组，工作目录 = Mod 目录，不经过 shell、不传 `.env` 与密钥环境变量。启动失败不影响进入。不编回工厂（仍 0），不并进 `0.3.12` / `0.4.0` / `0.4.1`。执行单 [`PLAN-0.3.13-folder-spawn-2026-10-21.md`](../plans/PLAN-0.3.13-folder-spawn-2026-10-21.md)，发布说明 [`v0.3.13-rc.3.md`](../releases/v0.3.13-rc.3.md)。
 - **0.3.14 已落地（2026-10-22，本地 tag `v0.3.14-rc.1` = `d7e83f5`（宿主闸门 + FIFO）、`v0.3.14-rc.2` = `9cb8f9e`（按句 cue + 播放上报），rc.3 只清理，未 push）**：下一条外部注入要「本轮生成已结束」且「浏览器里上一句已播完」才逐条说，多出来的按 FIFO 排队，不再用换行拼进同一次（待发合计 2000 字符只丢当条，超时不倒队列）；同一轮的动作按 `sentence_seq` 留下，后一帧只覆盖自己那一条，清空只在六处（停止 / `new_epoch` / baseline / 换模 / 被接受的新 `user_line` / 播放忙→闲且不在 streaming）。聊天框自己的下一句不等待，停止与 `new_epoch` 仍立刻打断。缺省二进制的外部入口仍是 404 `mod_disabled`（`web_api/external_queue.rs` 等挂回 `external-input` 时由宿主 `push` / `pump`）。不并进 `0.3.13` / `0.4.0` / `0.4.1`。执行单 [`PLAN-0.3.14-playback-queue-2026-10-22.md`](../plans/PLAN-0.3.14-playback-queue-2026-10-22.md)，发布说明 [`v0.3.14-rc.3.md`](../releases/v0.3.14-rc.3.md)。
 - **0.4.0 已落地（2026-10-22，本地 tag `v0.4.0-rc.1`…`rc.3`，未 push；GNU 交叉编出 PE32+，端口空闲时双击已看到、像素未看）**：WSL2 只负责编。Windows 跑原生 `--web` exe，浏览器打开启动器；关掉 WSL 仍能开。exe 旁检查 `mods/`。七个库只在打包用的临时树里静态链上，缺省提交仍是工厂 0。不恢复已删原生壳，不做桌宠。`0.4.1` 已落地。`0.4.2` 已落地。`0.4.3` 桌宠 demo 已落地（真实窗口未验）；`0.4.4` 已落地（本地 tag `v0.4.4-rc.1`…`rc.4`，未 push、未并 main：导演卡两键 + 会话同步 + TurnPrompt 记丢）。`0.4.5` 已落地（本地 tag `v0.4.5-rc.1`…`rc.3`，未 push、未并 main：输入框「这条发给」+ 本机 Pi 只回文字）。`0.4.6` 已落地（本地 tag `v0.4.6-rc.1`…`rc.4`，未 push、未并 main：带 Mod 的 Windows 包按钉死提交重打、三条前置路由接回当前树）。`0.4.7` 已落地（本地 tag `v0.4.7-rc.1`…`rc.4`，未 push、未并 main：Windows 配置锚点 / 双击失败可见 / 子进程生命周期，运行时未验）。正文 [`versions/0.4.md`](../versions/0.4.md)。
-- **多 Live2D（0.3.5）**：设置 → 模型库可加载本机 `model3`。唯一真源仍是
-  `model_registry.json.active_id`；`GET /api/v1/app/status` 同时派生 `active_model_url`
-  （空 = 无模型），不加 DisplayPrefs/localStorage 字段、不加端点。白模 `bai` 出厂
-  seed、可从列表切回、不可删除（0.5.1：`seed.local.json` 声明的本地皮肤同待遇）；active 指向坏 entry / 缺 `model3` 时启动按无 active
-  回 bai（id/URL 同步回退，不写盘）。未授权模型不入库（`assets/models` 白名单只有
-  `README.md` / `.gitkeep` / `bai`；本地出厂模型由 gitignore 的 `seed.local.json` 声明），用户须自持授权。参数名不匹配的动作继续丢弃并
-  沿用 ack 原因；不新增 remap 表。**未验**：第二张合法 `model3`、浏览器肉眼、真实服务
-  HTTP 换模、公开远端 / CI；换模 / 回滚 / 字段映射仅 fixture 单测。known minor：
-  `ModelsSection` 已不硬编码 `bai`（0.5.1 起 entry.builtin + display_name），`FieldMap::for_model` 无直接单测。
+- **多 Live2D（0.3.5）**：设置 → 模型库可加载本机 `model3`。唯一真源仍是 `model_registry.json.active_id`；`GET /api/v1/app/status` 同时派生 `active_model_url` （空 = 无模型），不加 DisplayPrefs/localStorage 字段、不加端点。白模 `bai` 出厂 seed、可从列表切回、不可删除（0.5.1：`seed.local.json` 声明的本地皮肤同待遇）；active 指向坏 entry / 缺 `model3` 时启动按无 active 回 bai（id/URL 同步回退，不写盘）。未授权模型不入库（`assets/models` 白名单只有 `README.md` / `.gitkeep` / `bai`；本地出厂模型由 gitignore 的 `seed.local.json` 声明），用户须自持授权。参数名不匹配的动作继续丢弃并 沿用 ack 原因；不新增 remap 表。**未验**：第二张合法 `model3`、浏览器肉眼、真实服务 HTTP 换模、公开远端 / CI；换模 / 回滚 / 字段映射仅 fixture 单测。known minor： `ModelsSection` 已不硬编码 `bai`（0.5.1 起 entry.builtin + display_name），`FieldMap::for_model` 无直接单测。
 
 ## 3. 出厂提示词
 
