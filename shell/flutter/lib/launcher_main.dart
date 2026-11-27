@@ -51,7 +51,9 @@ SessionController _sessionFromArgs(List<String> args) {
 
 Future<void> _runSession(SessionController session, List<String> args) async {
   final String? out = _arg(args, '--out') ?? Platform.environment['LIVE2D_AI_OUT'];
+  int? hostPid;
   try {
+    hostPid = await ensureHostListening(session.port);
     await session.saveSetting();
     await session.connectEvents();
     final String? say = _arg(args, '--say') ?? Platform.environment['LIVE2D_AI_SAY'];
@@ -62,16 +64,16 @@ Future<void> _runSession(SessionController session, List<String> args) async {
       await session.waitForClock(const Duration(seconds: 20));
     }
     if (out != null) {
-      await File(out).writeAsString(_sessionResult(session, null));
+      await File(out).writeAsString(_sessionResult(session, null, hostPid));
     }
   } catch (error) {
     if (out != null) {
-      await File(out).writeAsString(_sessionResult(session, '$error'));
+      await File(out).writeAsString(_sessionResult(session, '$error', hostPid));
     }
   }
 }
 
-String _sessionResult(SessionController session, String? error) {
+String _sessionResult(SessionController session, String? error, int? hostPid) {
   return jsonEncode(<String, Object?>{
     'settingSaved': session.settingSaved,
     'assistant': session.assistant,
@@ -79,6 +81,8 @@ String _sessionResult(SessionController session, String? error) {
     'audioSeq': session.audioSeq,
     'petEnabled': session.petEnabled,
     'calls': session.calls,
+    'hostStartedByEntry': hostPid != null,
+    'hostPid': hostPid,
     'error': error,
   });
 }

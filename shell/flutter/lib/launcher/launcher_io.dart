@@ -38,6 +38,43 @@ LauncherController buildDesktopController() {
   return holder;
 }
 
+/// 会话入口自己拉起同级宿主。已经在听就不再起第二份。
+///
+/// 探针、进程端口与宿主路径都可注入：单测用假实现，不真拉进程。
+/// 轮询间隔与就绪时限沿用启动器状态机那对常量，避免成为界面动效时长。
+Future<int?> ensureHostListening(
+  int port, {
+  ReadyProbe? probe,
+  HostProcessPort? processes,
+  String? Function()? findExe,
+  Duration readyTimeout = hostReadyTimeout,
+  Duration pollGap = hostPollGap,
+}) async {
+  final ReadyProbe watch = probe ?? HttpReadyProbe();
+  if (await watch.isReady(port)) {
+    return null;
+  }
+  final String? exe = findExe != null
+      ? findExe()
+      : Platform.environment['LIVE2D_AI_HOST'] ??
+          SiblingHostLocator().findExeSync();
+  if (exe == null) {
+    throw HttpException('找不到宿主程序 live2d-ai-desktop');
+  }
+  final StartedHost started = await (processes ?? DesktopHostProcess()).start(
+    exePath: exe,
+    port: port,
+  );
+  final DateTime deadline = DateTime.now().add(readyTimeout);
+  while (DateTime.now().isBefore(deadline)) {
+    if (await watch.isReady(port)) {
+      return started.pid;
+    }
+    await Future<void>.delayed(pollGap);
+  }
+  throw HttpException('本入口拉起的宿主没有就绪');
+}
+
 /// 启动器打开的原生会话：同一份 exe，加上 `--session` 和宿主端口。
 class DesktopSessionOpener {
   static List<String> arguments(int? port) {
