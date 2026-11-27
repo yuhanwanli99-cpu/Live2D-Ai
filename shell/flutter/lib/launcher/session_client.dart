@@ -115,6 +115,9 @@ class SessionController {
   SessionSettings settings = const SessionSettings();
 
   WebSocket? _socket;
+  Timer? _reconnect;
+  bool _closed = false;
+  bool _reconnectNotice = false;
 
   bool get petEnabled => calls.any((String path) => path.contains('desk-pet'));
 
@@ -223,12 +226,33 @@ class SessionController {
   // ------------------------------------------------------------ 事件流
 
   Future<void> connectEvents() async {
+    _closed = false;
+    await _connectOnce();
+  }
+
+  Future<void> _connectOnce() async {
+    if (_closed) {
+      return;
+    }
     calls.add('/ws/runtime');
-    _socket = await WebSocket.connect(
-      'ws://127.0.0.1:$port/ws/runtime',
-      headers: <String, dynamic>{'Origin': 'http://127.0.0.1:$port'},
-    );
+    try {
+      _socket = await WebSocket.connect(
+        'ws://127.0.0.1:$port/ws/runtime',
+        headers: <String, dynamic>{'Origin': 'http://127.0.0.1:$port'},
+      );
+    } catch (_) {
+      _scheduleReconnect();
+      return;
+    }
+    if (_closed) {
+      await _socket?.close();
+      return;
+    }
     connected = true;
+    if (_reconnectNotice) {
+      _reconnectNotice = false;
+      errorText = null;
+    }
     _notify();
     _socket!.listen(
       (Object? data) {
@@ -236,16 +260,32 @@ class SessionController {
           takeFrame(data);
         }
       },
-      onDone: () {
-        connected = false;
-        _notify();
-      },
-      onError: (Object error) {
-        connected = false;
-        errorText = '事件流断开：$error';
-        _notify();
-      },
+      onDone: _onSocketGone,
+      onError: (Object error) => _onSocketGone(),
     );
+  }
+
+  void _onSocketGone() {
+    if (_closed) {
+      connected = false;
+      _notify();
+      return;
+    }
+    connected = false;
+    _reconnectNotice = true;
+    errorText = '事件流已断开，正在重连…';
+    _notify();
+    _scheduleReconnect();
+  }
+
+  void _scheduleReconnect() {
+    if (_closed) {
+      return;
+    }
+    _reconnect ??= Timer(const Duration(seconds: 2), () {
+      _reconnect = null;
+      unawaited(_connectOnce());
+    });
   }
 
   /// 解析宿主事件帧（type + data；typed 帧本体在 data）。
@@ -389,6 +429,8 @@ class SessionController {
     if (assistant.isNotEmpty) {
       lines.add(ChatLine(role: 'assistant', text: assistant));
       history.add(SessionTurn(role: 'assistant', text: assistant));
+      // 已经收口进 lines：清掉流式正文，避免聊天区出现两遍。
+      assistant = '';
     }
     busy = false;
     incomplete = false;
@@ -458,6 +500,9 @@ class SessionController {
   }
 
   Future<void> close() async {
+    _closed = true;
+    _reconnect?.cancel();
+    _reconnect = null;
     await _socket?.close();
     _client.close();
   }
