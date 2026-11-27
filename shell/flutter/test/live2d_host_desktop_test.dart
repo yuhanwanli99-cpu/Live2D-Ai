@@ -13,7 +13,9 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:live2d_ai_shell/live2d/live2d_bridge.dart';
 import 'package:live2d_ai_shell/live2d/live2d_host_desktop.dart';
+import 'package:live2d_ai_shell/live2d/live2d_transport.dart';
 import 'package:live2d_ai_shell/ui/theme.dart';
 
 /// 组一帧：magic + width + height + seq (+ reserved) + RGBA 像素。
@@ -58,6 +60,9 @@ class FakeFrameServer {
   final Completer<WebSocket> _completer;
   final List<WebSocket> sockets = <WebSocket>[];
 
+  /// 服务端收到的消息（C7：断言 transport.send 写成文本帧）。
+  final List<Object?> received = <Object?>[];
+
   int get port => _server.port;
 
   Uri get uri => Uri.parse('ws://127.0.0.1:$port$desktopFramePath');
@@ -80,6 +85,9 @@ class FakeFrameServer {
       }
       final WebSocket socket = await WebSocketTransformer.upgrade(request);
       fake.sockets.add(socket);
+      socket.listen((Object? data) {
+        fake.received.add(data);
+      });
       if (!completer.isCompleted) completer.complete(socket);
     });
     return fake;
@@ -264,11 +272,13 @@ void main() {
       await server.dispose();
     });
 
-    test('非二进制消息只记错误、不崩、不推进序号', () async {
+    test('连上后 onTransport 恰好一次；ready/loaded/fps 三条文本帧进 events', () async {
       final FakeFrameServer server = await FakeFrameServer.start();
+      final List<Live2DTransport> transports = <Live2DTransport>[];
       final DesktopFrameLink link = DesktopFrameLink(
         uri: server.uri,
         autoReconnect: false,
+        onTransport: transports.add,
       );
       addTearDown(() async {
         await link.dispose();
@@ -276,11 +286,102 @@ void main() {
       });
       await link.connect();
       await server.firstSocket;
-      await waitFor(() => link.state.value.connected);
-      server.socket.add('not-a-binary-frame');
-      await waitFor(() => link.state.value.error != null, reason: '报错');
-      expect(link.state.value.seq, isNull);
-      expect(link.state.value.connected, isTrue);
+      await waitFor(() => transports.length == 1, reason: 'onTransport 回调一次');
+      final Live2DTransport transport = transports.single;
+      final List<String> events = <String>[];
+      final StreamSubscription<String> sub = transport.events.listen(events.add);
+      addTearDown(sub.cancel);
+
+      server.socket.add('{"version":1,"type":"ready","payload":{}}');
+      server.socket.add(
+        '{"version":1,"type":"loaded","payload":{"url":"/model/x.model3.json"}}',
+      );
+      server.socket.add('{"version":1,"type":"fps","payload":{"fps":30}}');
+      await waitFor(() => events.length == 3, reason: 'events 收到三条');
+      expect(events[0], contains('"ready"'));
+      expect(events[1], contains('"loaded"'));
+      expect(events[2], contains('"fps"'));
+      expect(transports.length, 1, reason: '同一次连接只回调一次');
+      // 接了文本通道不影响二进制帧。
+      server.socket.add(frameBytes(width: 2, height: 1, seq: 1));
+      await waitFor(() => link.state.value.seq == 1, reason: '二进制帧照旧');
+    });
+
+    test('transport.send 写成文本帧，服务端收到', () async {
+      final FakeFrameServer server = await FakeFrameServer.start();
+      final List<Live2DTransport> transports = <Live2DTransport>[];
+      final DesktopFrameLink link = DesktopFrameLink(
+        uri: server.uri,
+        autoReconnect: false,
+        onTransport: transports.add,
+      );
+      addTearDown(() async {
+        await link.dispose();
+        await server.dispose();
+      });
+      await link.connect();
+      await server.firstSocket;
+      await waitFor(() => transports.length == 1);
+      await transports.single.send(
+        '{"version":1,"type":"sync","payload":{"scale":1.0}}',
+      );
+      await waitFor(() => server.received.isNotEmpty, reason: '服务端收到 JSON');
+      expect(server.received.single, isA<String>());
+      expect(server.received.single as String, contains('"sync"'));
+    });
+
+    test('接桥：收到 ready 后 Live2DBridge.isReady 为真', () async {
+      final FakeFrameServer server = await FakeFrameServer.start();
+      final List<Live2DTransport> transports = <Live2DTransport>[];
+      final DesktopFrameLink link = DesktopFrameLink(
+        uri: server.uri,
+        autoReconnect: false,
+        onTransport: transports.add,
+      );
+      addTearDown(() async {
+        await link.dispose();
+        await server.dispose();
+      });
+      await link.connect();
+      await server.firstSocket;
+      await waitFor(() => transports.length == 1);
+      final Live2DBridge bridge = Live2DBridge(transports.single);
+      addTearDown(bridge.dispose);
+      expect(bridge.isReady, isFalse);
+      bridge.start();
+      server.socket.add('{"version":1,"type":"ready","payload":{}}');
+      await waitFor(() => bridge.isReady, reason: '桥进入 ready');
+      expect(bridge.isReady, isTrue);
+    });
+
+    test('断线：transport 实例保留但 events 结束', () async {
+      final FakeFrameServer server = await FakeFrameServer.start();
+      final List<Live2DTransport> transports = <Live2DTransport>[];
+      final DesktopFrameLink link = DesktopFrameLink(
+        uri: server.uri,
+        autoReconnect: false,
+        onTransport: transports.add,
+      );
+      addTearDown(link.dispose);
+      await link.connect();
+      await server.firstSocket;
+      await waitFor(() => transports.length == 1);
+      final Completer<void> done = Completer<void>();
+      final StreamSubscription<String> sub = transports.single.events.listen(
+        (String _) {},
+        onDone: () {
+          if (!done.isCompleted) done.complete();
+        },
+      );
+      addTearDown(sub.cancel);
+      await server.socket.close();
+      await waitFor(
+        () => link.state.value.connection == DesktopRenderConnection.offline,
+      );
+      await done.future.timeout(const Duration(seconds: 3));
+      expect(link.transport, same(transports.single), reason: '实例保留');
+      expect(link.transport!.isClosed, isTrue);
+      await server.dispose();
     });
 
     testWidgets('RawImage 真的呈现解码后的帧', (WidgetTester tester) async {

@@ -1,6 +1,7 @@
 /// 非 web 分支的宿主选择器。
 ///
-/// - 有 `LIVE2D_AI_PORT`（会话入口注入）→ 桌面二进制帧宿主；
+/// - 有 `LIVE2D_AI_PORT`（会话入口注入）→ 桌面宿主：二进制帧 +
+///   同一条 WS 上的文本 JSON 通道（ready/loaded/fps ↔ sync/preset）；
 /// - 没有 → 沿用 [live2d_host_stub] 占位（VM 测试与普通桌面启动的行为）。
 ///
 /// 只有 `dart.library.io` 为真时才会编译本文件；web 仍走 iframe 实现。

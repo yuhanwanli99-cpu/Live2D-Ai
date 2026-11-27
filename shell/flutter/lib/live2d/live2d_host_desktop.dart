@@ -27,6 +27,18 @@
 /// 16 字节头（没有保留字段，seq 仍在 12..15）：解析时用
 /// `头长 = 消息长度 - width*height*4` 反推，两种都接受。宿主侧按 20 字节实现即可。
 ///
+/// # 双向文本 JSON 通道（C7）
+///
+/// 同一条 WS 连接上**按消息类型分流**：
+/// - **二进制** = 帧（上面的协议）；
+/// - **文本** = JSON 协议 v1（与 web iframe `postMessage` 的载荷**同构**）：
+///   宿主 → Flutter 是 `ready` / `loaded` / `fps` / ack 等；Flutter → 宿主是
+///   `sync` / `mouth` / `preset` / `stage-bg` / `destroy` 等。
+///
+/// 连接成功后创建 [DesktopTextTransport] 并**回调一次** `onTransport`
+/// （重连成功会换新实例再回调一次，旧实例的 `events` 已在断线时结束）；
+/// 舞台据此挂上 `Live2DBridge`，收到 `ready` 后进入 ready 态。
+///
 /// # 连接口径
 ///
 /// 端口取会话入口注入的 `LIVE2D_AI_PORT`；没有该变量时（普通桌面启动、
@@ -170,6 +182,7 @@ class DesktopFrameLink {
     this.autoReconnect = true,
     this.reconnectDelay = desktopFrameReconnectDelay,
     this.connectTimeout = const Duration(seconds: 4),
+    this.onTransport,
   });
 
   /// 帧通道地址，例如 `ws://127.0.0.1:18080/ws/render`。
@@ -179,6 +192,9 @@ class DesktopFrameLink {
   final Duration reconnectDelay;
   final Duration connectTimeout;
 
+  /// 连接成功后回调一次（每次重连成功都会带**新的** transport 再回调一次）。
+  final void Function(Live2DTransport transport)? onTransport;
+
   /// 当前状态（UI 用 [ValueListenableBuilder] 订阅）。
   final ValueNotifier<DesktopRenderState> state =
       ValueNotifier<DesktopRenderState>(const DesktopRenderState());
@@ -187,8 +203,13 @@ class DesktopFrameLink {
   Timer? _retry;
   bool _disposed = false;
   bool _connecting = false;
+  DesktopTextTransport? _transport;
 
   bool get disposed => _disposed;
+
+  /// 当前文本 JSON 通道：连接成功后非空；断线后实例仍在但 `events` 已结束，
+  /// 重连成功会换成新实例（旧实例不再复用）。
+  DesktopTextTransport? get transport => _transport;
 
   /// 连接一次。重复调用安全（已连/连接中直接返回）。
   Future<void> connect() async {
@@ -223,6 +244,10 @@ class DesktopFrameLink {
         },
         cancelOnError: false,
       );
+      // 文本 JSON 通道就绪：创建 transport 并回调一次（舞台据此挂桥）。
+      final DesktopTextTransport transport = DesktopTextTransport(_sendText);
+      _transport = transport;
+      onTransport?.call(transport);
       final DesktopRenderState current = state.value;
       _emit(
         DesktopRenderState(
@@ -239,11 +264,28 @@ class DesktopFrameLink {
     }
   }
 
+  /// Flutter → 宿主的 JSON 文本帧；连接不在时返回 false（由 transport 报错）。
+  bool _sendText(String json) {
+    final WebSocket? socket = _socket;
+    if (socket == null) return false;
+    try {
+      socket.add(json);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   void _onMessage(Object? data) {
     if (_disposed) return;
+    if (data is String) {
+      // 文本 = JSON 协议 v1（与 web iframe postMessage 载荷同构）。
+      _transport?.addFromHost(data);
+      return;
+    }
     final Uint8List? bytes = _asBytes(data);
     if (bytes == null) {
-      _emitError('帧通道收到非二进制消息');
+      _emitError('帧通道收到既非文本也非二进制的消息');
       return;
     }
     final DesktopFrame? frame = DesktopFrame.tryParse(bytes);
@@ -306,6 +348,8 @@ class DesktopFrameLink {
 
   void _onClosed(String? error) {
     _socket = null;
+    // 断线：transport 实例保留，但 events 结束（与 iframe 断开同语义）。
+    _transport?.endEvents();
     if (_disposed) return;
     final DesktopRenderState current = state.value;
     _emit(
@@ -348,12 +392,64 @@ class DesktopFrameLink {
     final WebSocket? socket = _socket;
     _socket = null;
     final ui.Image? image = state.value.image;
+    final DesktopTextTransport? transport = _transport;
+    _transport = null;
+    transport?.endEvents();
     state.value = const DesktopRenderState(
       connection: DesktopRenderConnection.offline,
     );
     state.dispose();
     image?.dispose();
     await socket?.close();
+  }
+}
+
+/// 同一 WS 上的文本 JSON 通道：桌面端 `Live2DTransport` 实现。
+///
+/// - `events`：宿主 → Flutter 的 JSON 字符串（`ready` / `loaded` / `fps` / ack…）；
+/// - `send`：Flutter → 宿主，写成同一条 WS 的**文本帧**；
+/// - `dispose` **只关自己的流，不关连接**——连接归 [DesktopFrameLink] 管，
+///   断线重连复用同一份连接生命周期（重连后换新 transport 实例）。
+class DesktopTextTransport implements Live2DTransport {
+  DesktopTextTransport(this._sendText);
+
+  final bool Function(String json) _sendText;
+  final StreamController<String> _events = StreamController<String>.broadcast();
+  bool _closed = false;
+
+  bool get isClosed => _closed;
+
+  @override
+  Stream<String> get events => _events.stream;
+
+  @override
+  Future<void> send(String json) async {
+    if (_closed) {
+      throw StateError('帧通道未连接，JSON 发不出去');
+    }
+    if (!_sendText(json)) {
+      throw StateError('帧通道已断开，JSON 发不出去');
+    }
+  }
+
+  /// 宿主来的一条文本 JSON（由 [DesktopFrameLink] 分流进来）。
+  void addFromHost(String json) {
+    if (_closed || _events.isClosed) return;
+    _events.add(json);
+  }
+
+  /// 连接断开：保留实例但 `events` 结束（与 iframe 断开的语义一致）。
+  void endEvents() {
+    if (_closed) return;
+    _closed = true;
+    unawaited(_events.close());
+  }
+
+  @override
+  Future<void> dispose() async {
+    if (_closed) return;
+    _closed = true;
+    await _events.close();
   }
 }
 
@@ -366,9 +462,9 @@ Uint8List? _asBytes(Object? data) {
 
 /// 条件导入的入口：桌面端的 `buildLive2DHost`。
 ///
-/// 与 web/stub 同签名。本步只做**帧呈现**：JSON 模型协议（sync/model/preset）
-/// 仍只在 web iframe 通道上跑，桌面侧接入是后续步骤，所以这里不回调
-/// [onTransport]（帧通道不是 JSON 通道）。[onError] 用于把通道错误接到舞台。
+/// 与 web/stub 同签名。连接成功后把文本 JSON 通道回调给 [onTransport]，
+/// 舞台据此挂上 `Live2DBridge`（收到 `ready` 后进入 ready 态）；
+/// 二进制帧仍由本组件自己解成 [RawImage]。[onError] 用于把通道错误接到舞台。
 Widget buildLive2DHost({
   Key? key,
   required void Function(Live2DTransport transport) onTransport,
@@ -377,6 +473,7 @@ Widget buildLive2DHost({
   return DesktopFrameSurface(
     key: key,
     port: resolveDesktopRenderPort(Platform.environment),
+    onTransport: onTransport,
     onError: onError,
   );
 }
@@ -386,11 +483,20 @@ Widget buildLive2DHost({
 /// [port] 为空（未在会话窗口里/测试）时不连接，只显示未连接占位；
 /// [link] 供测试注入已连接好的通道（注入的 link 由调用方 dispose）。
 class DesktopFrameSurface extends StatefulWidget {
-  const DesktopFrameSurface({super.key, this.port, this.link, this.onError});
+  const DesktopFrameSurface({
+    super.key,
+    this.port,
+    this.link,
+    this.onError,
+    this.onTransport,
+  });
 
   final int? port;
   final DesktopFrameLink? link;
   final void Function(String message)? onError;
+
+  /// 连接成功后的文本 JSON 通道回调（注入 [link] 时由调用方自己给 link 传）。
+  final void Function(Live2DTransport transport)? onTransport;
 
   @override
   State<DesktopFrameSurface> createState() => _DesktopFrameSurfaceState();
@@ -419,6 +525,7 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
     if (port == null) return null;
     return DesktopFrameLink(
       uri: Uri.parse('ws://127.0.0.1:$port$desktopFramePath'),
+      onTransport: widget.onTransport,
     );
   }
 
@@ -432,7 +539,9 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
   @override
   void didUpdateWidget(DesktopFrameSurface oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.link != widget.link || oldWidget.port != widget.port) {
+    if (oldWidget.link != widget.link ||
+        oldWidget.port != widget.port ||
+        oldWidget.onTransport != widget.onTransport) {
       _link?.state.removeListener(_onStateChanged);
       unawaited(_owned?.dispose());
       _attach();
