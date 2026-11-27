@@ -19,19 +19,24 @@ import 'launcher/session_view.dart';
 /// 句柄活着，语义树才不会被收回。自动化和读屏都靠它找到「启动」。
 SemanticsHandle? _semanticsKeepAlive;
 
-void main() {
+void main(List<String> args) {
   final WidgetsBinding binding = WidgetsFlutterBinding.ensureInitialized();
   _semanticsKeepAlive = binding.ensureSemantics();
   if (_semanticsKeepAlive == null) {
     return;
   }
-  final List<String> args = Platform.executableArguments;
+  // 参数由 windows/runner/main.cpp 的 set_dart_entrypoint_arguments 送进
+  // main(List<String> args)。Platform.executableArguments 只是 VM flags，
+  // 不含脚本参数，保留作回退。
+  final List<String> entryArgs =
+      args.isNotEmpty ? args : Platform.executableArguments;
   final bool sessionMode =
-      args.contains('--session') || Platform.environment['LIVE2D_AI_SESSION'] == '1';
+      entryArgs.contains('--session') ||
+      Platform.environment['LIVE2D_AI_SESSION'] == '1';
   if (sessionMode) {
-    final SessionController session = _sessionFromArgs(args);
+    final SessionController session = _sessionFromArgs(entryArgs);
     runApp(SessionApp(controller: session));
-    unawaited(_runSession(session, args));
+    unawaited(_runSession(session, entryArgs));
     return;
   }
   final controller = buildDesktopController();
