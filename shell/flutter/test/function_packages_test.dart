@@ -12,8 +12,7 @@ import 'package:live2d_ai_shell/ui/theme.dart';
 
 void main() {
   test('candidateDirs 只收含 mod.toml 的子目录，manifestId 读清单 id', () {
-    final Directory root = Directory.systemTemp.createTempSync('l2d-fn-');
-    addTearDown(() => root.deleteSync(recursive: true));
+    final Directory root = _tempRoot();
     final Directory pkg = Directory(
       '${root.path}${Platform.pathSeparator}mods-packages${Platform.pathSeparator}desk-pet-1.0.0',
     )..createSync(recursive: true);
@@ -33,45 +32,224 @@ void main() {
     expect(installer.manifestId(pkg.path), 'desk-pet');
   });
 
-  test('installAll 先 install 再带已有启用项 enable', () async {
-    final Directory root = Directory.systemTemp.createTempSync('l2d-fn-');
-    addTearDown(() => root.deleteSync(recursive: true));
-    final Directory pkg = Directory(
-      '${root.path}${Platform.pathSeparator}mods-packages${Platform.pathSeparator}desk-pet',
-    )..createSync(recursive: true);
-    File('${pkg.path}${Platform.pathSeparator}mod.toml').writeAsStringSync(
-      'schema = 2\nid = "desk-pet"\nname = "桌宠"\nversion = "1.0.0"\n',
+  test('installAll 单包：安装前 GET、install+enable 一次提交、结束后复检', () async {
+    final Directory root = _tempRoot();
+    final String dir = _writePackage(root, 'desk-pet', 'desk-pet');
+    final _FakeHost host = _FakeHost(
+      installed: <String>['other-mod'],
+      enabled: <String>['other-mod'],
     );
-    final List<String> bodies = <String>[];
-    final MockClient client = MockClient((http.Request request) async {
-      if (request.method == 'GET') {
-        return http.Response(
-          jsonEncode(<String, Object>{
-            'discovered': <Object>[
-              <String, Object>{'id': 'other-mod', 'enabled': true},
-            ],
-          }),
-          200,
-        );
-      }
-      bodies.add(request.body);
-      return http.Response('{"ok":true}', 200);
-    });
     final FunctionPackageInstaller installer = FunctionPackageInstaller(
       port: 18080,
       baseDir: root.path,
-      client: client,
+      client: host.client,
     );
+    addTearDown(installer.close);
     final FunctionPackageInstallResult result = await installer.installAll();
-    installer.close();
     expect(result.installed, <String>['desk-pet']);
     expect(result.message, contains('已安装并启用：desk-pet'));
-    expect(bodies, hasLength(2));
-    expect(bodies.first, contains('"install"'));
-    expect(bodies.last, contains('"enabled":["other-mod","desk-pet"]'));
+    expect(result.message, contains('已运行：other-mod'));
+    // 安装前一次 + 全部结束后校正一次。
+    expect(host.gets, 2);
+    expect(host.postBodies, hasLength(1));
+    final Map<String, Object?> body = _decode(host.postBodies.single);
+    expect(body['install'], dir);
+    expect(body['enabled'], <String>['other-mod', 'desk-pet']);
+    expect(_statusOf(result, 'desk-pet').state, FunctionPackageState.installed);
+    expect(
+      _statusOf(result, 'other-mod').state,
+      FunctionPackageState.alreadyRunning,
+    );
   });
 
-  testWidgets('就绪时启动器有安装功能包入口，点击回调并显示结果', (WidgetTester tester) async {
+  test('installAll 批量：累积 enabled、解析 failed、失败后继续', () async {
+    final Directory root = _tempRoot();
+    // 目录名带序号：候选目录按名字排序后依次处理 good1、bad、good2。
+    final String dirGood1 = _writePackage(root, '1-good1', 'good1');
+    final String dirBad = _writePackage(root, '2-bad', 'bad');
+    final String dirGood2 = _writePackage(root, '3-good2', 'good2');
+    final _FakeHost host = _FakeHost(
+      installed: <String>['old-pack'],
+      enabled: <String>['old-pack'],
+      startFailures: <String, String>{
+        'bad': 'schema2 进程未在 15 秒内出现 READY 行（启动超时）',
+      },
+    );
+    final FunctionPackageInstaller installer = FunctionPackageInstaller(
+      port: 18080,
+      baseDir: root.path,
+      client: host.client,
+    );
+    addTearDown(installer.close);
+    final FunctionPackageInstallResult result = await installer.installAll();
+
+    expect(host.gets, 2);
+    expect(host.postBodies, hasLength(3));
+    final List<Map<String, Object?>> posts = <Map<String, Object?>>[
+      for (final String body in host.postBodies) _decode(body),
+    ];
+    // 初始 enabled=[old-pack]；good1 一步安装+启用。
+    expect(posts[0]['enabled'], <String>['old-pack', 'good1']);
+    expect(posts[0]['install'], dirGood1);
+    // bad 的请求允许把自己带上（宿主先落勾选再启动），失败后不保留。
+    expect(posts[1]['enabled'], <String>['old-pack', 'good1', 'bad']);
+    expect(posts[1]['install'], dirBad);
+    // bad 启动失败不进入 accumulated：good2 的请求里已经没有 bad。
+    expect(posts[2]['enabled'], <String>['old-pack', 'good1', 'good2']);
+    expect(posts[2]['install'], dirGood2);
+
+    expect(result.installed, <String>['good1', 'good2']);
+    expect(
+      result.statuses.map((FunctionPackageStatus status) => status.id),
+      <String>['old-pack', 'good1', 'bad', 'good2'],
+    );
+    expect(
+      _statusOf(result, 'old-pack').state,
+      FunctionPackageState.alreadyRunning,
+    );
+    expect(_statusOf(result, 'good1').state, FunctionPackageState.installed);
+    expect(_statusOf(result, 'bad').state, FunctionPackageState.startFailed);
+    expect(_statusOf(result, 'bad').detail, contains('READY'));
+    expect(_statusOf(result, 'good2').state, FunctionPackageState.installed);
+
+    expect(result.message, contains('已运行：old-pack'));
+    expect(result.message, contains('已安装并启用：good1'));
+    expect(result.message, contains('启动失败：bad'));
+    expect(result.message, contains('READY'));
+    expect(result.message, contains('已安装并启用：good2'));
+    // 逐包一行，启动器按多行文本显示。
+    expect(result.message.split('\n'), hasLength(4));
+  });
+
+  test('installAll 已安装未启用：不发 install，只 enable', () async {
+    final Directory root = _tempRoot();
+    _writePackage(root, 'installed-mod', 'installed-mod');
+    final _FakeHost host = _FakeHost(installed: <String>['installed-mod']);
+    final FunctionPackageInstaller installer = FunctionPackageInstaller(
+      port: 18080,
+      baseDir: root.path,
+      client: host.client,
+    );
+    addTearDown(installer.close);
+    final FunctionPackageInstallResult result = await installer.installAll();
+
+    expect(host.postBodies, hasLength(1));
+    final Map<String, Object?> body = _decode(host.postBodies.single);
+    expect(body.containsKey('install'), isFalse);
+    expect(body['enabled'], <String>['installed-mod']);
+    expect(result.installed, <String>['installed-mod']);
+    expect(
+      _statusOf(result, 'installed-mod').state,
+      FunctionPackageState.installed,
+    );
+    expect(result.message, contains('已安装并启用：installed-mod'));
+  });
+
+  test('installAll install_failed 已安装：退回只启用且后续包继续', () async {
+    final Directory root = _tempRoot();
+    final String dirP1 = _writePackage(root, 'p1', 'p1');
+    final String dirP2 = _writePackage(root, 'p2', 'p2');
+    final _FakeHost host = _FakeHost(
+      // 模拟扫描与 POST 之间已被别的进程装上：宿主 400 install_failed。
+      installAlreadyInstalled: <String, String>{'p1': 'p1 已经安装'},
+    );
+    final FunctionPackageInstaller installer = FunctionPackageInstaller(
+      port: 18080,
+      baseDir: root.path,
+      client: host.client,
+    );
+    addTearDown(installer.close);
+    final FunctionPackageInstallResult result = await installer.installAll();
+
+    expect(host.postBodies, hasLength(3));
+    final List<Map<String, Object?>> posts = <Map<String, Object?>>[
+      for (final String body in host.postBodies) _decode(body),
+    ];
+    expect(posts[0]['enabled'], <String>['p1']);
+    expect(posts[0]['install'], dirP1);
+    // 400 之后退回只 enable，不再发 install。
+    expect(posts[1].containsKey('install'), isFalse);
+    expect(posts[1]['enabled'], <String>['p1']);
+    // 后续包继续处理，并带上 p1。
+    expect(posts[2]['enabled'], <String>['p1', 'p2']);
+    expect(posts[2]['install'], dirP2);
+
+    expect(result.installed, <String>['p1', 'p2']);
+    expect(_statusOf(result, 'p1').state, FunctionPackageState.installed);
+    expect(_statusOf(result, 'p2').state, FunctionPackageState.installed);
+    expect(result.message, contains('已安装并启用：p1'));
+    expect(result.message, contains('已安装并启用：p2'));
+  });
+
+  test('installAll 不可选包：记失败原因、不提交安装', () async {
+    final Directory root = _tempRoot();
+    _writePackage(root, 'broken', 'broken');
+    final _FakeHost host = _FakeHost(
+      installed: <String>['broken'],
+      unavailable: <String, String>{
+        'broken': '缺少依赖 base@1.0（依赖链：broken -> base）',
+      },
+    );
+    final FunctionPackageInstaller installer = FunctionPackageInstaller(
+      port: 18080,
+      baseDir: root.path,
+      client: host.client,
+    );
+    addTearDown(installer.close);
+    final FunctionPackageInstallResult result = await installer.installAll();
+
+    expect(host.postBodies, isEmpty);
+    expect(result.installed, isEmpty);
+    final FunctionPackageStatus status = _statusOf(result, 'broken');
+    expect(status.state, FunctionPackageState.unavailable);
+    expect(status.detail, contains('缺少依赖'));
+    expect(result.message, contains('不可选：broken'));
+    expect(result.message, contains('缺少依赖'));
+  });
+
+  test('installAll 没有功能包目录：明确提示且不发请求', () async {
+    final Directory root = _tempRoot();
+    Directory('${root.path}${Platform.pathSeparator}mods-packages')
+        .createSync(recursive: true);
+    final _FakeHost host = _FakeHost();
+    final FunctionPackageInstaller installer = FunctionPackageInstaller(
+      port: 18080,
+      baseDir: root.path,
+      client: host.client,
+    );
+    addTearDown(installer.close);
+    final FunctionPackageInstallResult result = await installer.installAll();
+    expect(result.installed, isEmpty);
+    expect(result.message, '没有找到功能包目录 mods-packages/');
+    expect(host.gets, 0);
+    expect(host.postBodies, isEmpty);
+  });
+
+  test('installAll 已安装且已启用：重复点击不动它，报已运行', () async {
+    final Directory root = _tempRoot();
+    _writePackage(root, 'desk-pet', 'desk-pet');
+    final _FakeHost host = _FakeHost(
+      installed: <String>['desk-pet'],
+      enabled: <String>['desk-pet'],
+    );
+    final FunctionPackageInstaller installer = FunctionPackageInstaller(
+      port: 18080,
+      baseDir: root.path,
+      client: host.client,
+    );
+    addTearDown(installer.close);
+    final FunctionPackageInstallResult result = await installer.installAll();
+    // 已启用项不再 install / enable，原样保留。
+    expect(host.postBodies, isEmpty);
+    expect(result.installed, isEmpty);
+    expect(
+      _statusOf(result, 'desk-pet').state,
+      FunctionPackageState.alreadyRunning,
+    );
+    expect(result.message, contains('已运行：desk-pet'));
+  });
+
+  testWidgets('就绪时启动器有安装功能包入口，点击回调；多行结果可见', (WidgetTester tester) async {
     var taps = 0;
     await tester.pumpWidget(
       MaterialApp(
@@ -88,6 +266,7 @@ void main() {
           onInstallPackages: () async {
             taps += 1;
           },
+          installNotice: '已运行：old-pack\n已安装并启用：good1\n启动失败：bad（未出现 READY）',
         ),
       ),
     );
@@ -95,5 +274,150 @@ void main() {
     await tester.tap(find.text('安装功能包'));
     await tester.pump();
     expect(taps, 1);
+    // 逐包结果按多行文本显示（Text 原生支持换行）。
+    expect(find.textContaining('已运行：old-pack'), findsOneWidget);
+    expect(find.textContaining('启动失败：bad'), findsOneWidget);
   });
+}
+
+Directory _tempRoot() {
+  final Directory root = Directory.systemTemp.createTempSync('l2d-fn-');
+  addTearDown(() => root.deleteSync(recursive: true));
+  return root;
+}
+
+String _writePackage(Directory root, String dirName, String id) {
+  final String sep = Platform.pathSeparator;
+  final Directory pkg = Directory('${root.path}${sep}mods-packages$sep$dirName')
+    ..createSync(recursive: true);
+  File('${pkg.path}${sep}mod.toml').writeAsStringSync(
+    'schema = 2\nid = "$id"\nname = "$id"\nversion = "0.1.0"\n',
+  );
+  return pkg.path;
+}
+
+Map<String, Object?> _decode(String body) {
+  return (jsonDecode(body) as Map).cast<String, Object?>();
+}
+
+FunctionPackageStatus _statusOf(
+  FunctionPackageInstallResult result,
+  String id,
+) {
+  return result.statuses.firstWhere(
+    (FunctionPackageStatus status) => status.id == id,
+  );
+}
+
+/// 假宿主的响应必须显式按 UTF-8 编码：http.Response(String) 默认 latin1。
+http.Response _jsonResponse(Object body, int statusCode) {
+  return http.Response.bytes(
+    utf8.encode(jsonEncode(body)),
+    statusCode,
+    headers: <String, String>{
+      'content-type': 'application/json; charset=utf-8',
+    },
+  );
+}
+
+/// 有状态的假宿主：GET 只读当前状态；POST 按 enabled 累积并模拟 failed。
+class _FakeHost {
+  _FakeHost({
+    Iterable<String> enabled = const <String>[],
+    Iterable<String> installed = const <String>[],
+    Map<String, String> unavailable = const <String, String>{},
+    Map<String, String> startFailures = const <String, String>{},
+    Map<String, String> installAlreadyInstalled = const <String, String>{},
+  }) : enabled = <String>{...enabled},
+       installed = <String>{...installed},
+       unavailable = <String, String>{...unavailable},
+       startFailures = <String, String>{...startFailures},
+       installAlreadyInstalled = <String, String>{...installAlreadyInstalled};
+
+  final Set<String> enabled;
+  final Set<String> installed;
+  final Map<String, String> unavailable;
+  final Map<String, String> startFailures;
+  final Map<String, String> installAlreadyInstalled;
+
+  final List<String> postBodies = <String>[];
+  int gets = 0;
+
+  late final MockClient client = MockClient(_handle);
+
+  Future<http.Response> _handle(http.Request request) async {
+    if (request.method == 'GET') {
+      gets += 1;
+      return _jsonResponse(<String, Object>{
+        'discovered': <Object>[
+          for (final String id in installed)
+            <String, Object?>{
+              'id': id,
+              'name': id,
+              'version': '0.1.0',
+              'selectable': !unavailable.containsKey(id),
+              'reason': unavailable[id],
+              'enabled': enabled.contains(id),
+              'launch_mode': 'with_app',
+            },
+        ],
+      }, 200);
+    }
+    postBodies.add(request.body);
+    final Map<String, Object?> body = _decode(request.body);
+    final List<String> wanted = <String>[
+      for (final Object? item in (body['enabled'] as List? ?? <Object?>[]))
+        if (item is String) item,
+    ];
+    final Object? install = body['install'];
+    if (install is String) {
+      final String id = _idForInstall(install);
+      final String? race = installAlreadyInstalled[id];
+      if (race != null) {
+        // 模拟「扫描时还没装、POST 时已被别人装上」：宿主 400 install_failed。
+        installed.add(id);
+        return _jsonResponse(<String, Object>{
+          'error': <String, Object>{'code': 'install_failed', 'message': race},
+        }, 400);
+      }
+      installed.add(id);
+    }
+    final Set<String> previouslyEnabled = <String>{...enabled};
+    enabled
+      ..clear()
+      ..addAll(wanted.where((String id) => installed.contains(id)));
+    final List<String> started = <String>[];
+    final List<Map<String, String>> failed = <Map<String, String>>[];
+    for (final String id in wanted) {
+      if (!installed.contains(id) || previouslyEnabled.contains(id)) continue;
+      final String? reason = startFailures[id];
+      if (reason == null) {
+        started.add(id);
+      } else {
+        failed.add(<String, String>{'id': id, 'reason': reason});
+      }
+    }
+    return _jsonResponse(<String, Object>{
+      'ok': true,
+      'changed': true,
+      'selectable': installed.length,
+      'started': started,
+      'stopped': <String>[],
+      'failed': failed,
+    }, 200);
+  }
+}
+
+/// 安装目录名可以带版本/序号前缀；宿主装的是清单里的 id。
+String _idForInstall(String install) {
+  final String sep = Platform.pathSeparator;
+  final File manifest = File('$install${sep}mod.toml');
+  if (manifest.existsSync()) {
+    final RegExpMatch? match = RegExp(
+      r'^\s*id\s*=\s*"([a-z0-9-]+)"',
+      multiLine: true,
+    ).firstMatch(manifest.readAsStringSync());
+    if (match != null) return match.group(1)!;
+  }
+  return install.split(sep).last;
 }

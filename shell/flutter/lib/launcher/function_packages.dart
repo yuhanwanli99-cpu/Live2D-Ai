@@ -1,8 +1,17 @@
 /// 发布包里的功能包安装（M5 验收修复：启动器必须有安装入口）。
 ///
-/// 启动器同级 `mods-packages/<dir>/` 下每个目录是一份 schema 1/2 进程 Mod
-/// 发行物（`mod.toml` + 入口 exe）。宿主就绪时把它装进宿主 `mods/` 并启用；
+/// 启动器同级 mods-packages/ 下的每个子目录是一份 schema 1/2 进程 Mod
+/// 发行物（mod.toml + 入口 exe）。宿主就绪时把它装进宿主 mods/ 并启用；
 /// 没有功能包时返回明确提示，不静默。
+///
+/// 0.8.0-rc.2 验收缺陷（rc.3 M5）：批量安装时每个包都只发「初始 enabled + 本包」，
+/// 下一个包的 POST 就把上一个包从勾选里挤掉；宿主 200 响应里的 failed 也没解析，
+/// 于是界面显示三个包全部启用而实际只有最后一个在跑。现在的协议：
+///
+/// 1. 安装前 GET /api/v1/mods/discovered 取原始 enabled 与每包是否已装/可选；
+/// 2. 逐包累积 enabled——每次都把此前成功的 id 带上，宿主才不会停掉它们；
+/// 3. 解析 200 里的 failed（进程启动失败）与 started，逐包记结果，失败继续；
+/// 4. 全部结束后再 GET 一次，用宿主最终 enabled 校正显示。
 library;
 
 import 'dart:convert';
@@ -13,14 +22,148 @@ import 'package:http/http.dart' as http;
 /// 发布包里的功能包目录名（与启动器 exe 同级）。
 const String functionPackagesFolder = 'mods-packages';
 
+/// 单个功能包的处理结果状态。
+enum FunctionPackageState {
+  /// 本次安装（或已安装后本次启用）成功。
+  installed,
+
+  /// 安装前就已启用，本次保留不动。
+  alreadyRunning,
+
+  /// 已写进勾选，但宿主进程启动失败（200 响应 failed 里带原因）。
+  startFailed,
+
+  /// 宿主标记不可选（例如依赖不满足），本次没有尝试安装。
+  unavailable,
+
+  /// 安装 / 启用请求失败（400、409、网络错误等）。
+  failed,
+}
+
+/// 一个功能包的逐包结果，供界面逐行展示。
+class FunctionPackageStatus {
+  const FunctionPackageStatus({
+    required this.id,
+    required this.state,
+    this.detail,
+  });
+
+  final String id;
+  final FunctionPackageState state;
+
+  /// 失败原因或补充说明；成功时可为空。
+  final String? detail;
+}
+
 class FunctionPackageInstallResult {
   const FunctionPackageInstallResult({
     required this.installed,
     required this.message,
+    this.statuses = const <FunctionPackageStatus>[],
   });
 
+  /// 本次安装并启用的 id（不含原已启用与失败项）。
   final List<String> installed;
+
+  /// 多行文本，每行一个功能包的结果。
   final String message;
+
+  /// 逐包结果（含原已启用项与失败原因）。
+  final List<FunctionPackageStatus> statuses;
+}
+
+/// mods-packages/ 下的一个候选目录与清单 id。
+class _PackageDir {
+  const _PackageDir({required this.dir, this.id});
+
+  final String dir;
+  final String? id;
+}
+
+/// GET /api/v1/mods/discovered 的一行（只取批量安装要用的字段）。
+class _DiscoveredRow {
+  const _DiscoveredRow({
+    required this.id,
+    required this.enabled,
+    required this.selectable,
+    this.reason,
+  });
+
+  final String id;
+  final bool enabled;
+  final bool selectable;
+  final String? reason;
+
+  static _DiscoveredRow? tryParse(Object? json) {
+    if (json is! Map) return null;
+    final Object? id = json['id'];
+    if (id is! String) return null;
+    return _DiscoveredRow(
+      id: id,
+      enabled: json['enabled'] == true,
+      // 真宿主一定带 selectable；缺字段时按可选处理，避免把正常包误判成不可选。
+      selectable: json['selectable'] != false,
+      reason: json['reason'] is String ? json['reason'] as String : null,
+    );
+  }
+}
+
+/// POST /api/v1/mods/discovered 的 200 响应里批量安装关心的两个字段。
+class _SelectReport {
+  const _SelectReport({required this.started, required this.failed});
+
+  final List<String> started;
+  final Map<String, String> failed;
+
+  static _SelectReport parse(String body) {
+    final List<String> started = <String>[];
+    final Map<String, String> failed = <String, String>{};
+    Object? decoded;
+    try {
+      decoded = jsonDecode(body);
+    } on FormatException {
+      return const _SelectReport(
+        started: <String>[],
+        failed: <String, String>{},
+      );
+    }
+    if (decoded is Map) {
+      final Object? startedJson = decoded['started'];
+      if (startedJson is List) {
+        for (final Object? item in startedJson) {
+          if (item is String) started.add(item);
+        }
+      }
+      final Object? failedJson = decoded['failed'];
+      if (failedJson is List) {
+        for (final Object? item in failedJson) {
+          if (item is! Map) continue;
+          final Object? id = item['id'];
+          if (id is! String) continue;
+          final Object? reason = item['reason'];
+          failed[id] = reason is String ? reason : '宿主未给原因';
+        }
+      }
+    }
+    return _SelectReport(started: started, failed: failed);
+  }
+}
+
+/// 宿主非 200。code 用来识别 400 install_failed（安装竞态时退回只启用）。
+class _ApiError implements Exception {
+  const _ApiError({required this.statusCode, this.code, required this.message});
+
+  final int statusCode;
+  final String? code;
+  final String message;
+
+  String get display {
+    final String suffix = code == null ? '' : ' $code';
+    return 'HTTP $statusCode$suffix：$message';
+  }
+
+  @override
+  String toString() => display;
 }
 
 class FunctionPackageInstaller {
@@ -41,7 +184,7 @@ class FunctionPackageInstaller {
     return index > 0 ? exe.substring(0, index) : null;
   }
 
-  /// `mods-packages/` 下每个含 `mod.toml` 的子目录。
+  /// mods-packages/ 下每个含 mod.toml 的子目录。
   List<String> candidateDirs() {
     final String sep = Platform.pathSeparator;
     final Directory root = Directory('$baseDir$sep$functionPackagesFolder');
@@ -51,16 +194,18 @@ class FunctionPackageInstaller {
     final List<String> dirs = <String>[];
     for (final FileSystemEntity entity in root.listSync()) {
       if (entity is! Directory) continue;
-      if (!File('${entity.path}${sep}mod.toml').existsSync()) continue;
+      if (!File('${entity.path}$sep/mod.toml').existsSync()) continue;
       dirs.add(entity.path);
     }
+    // 批量安装按目录名排序：处理顺序确定，逐包累积与界面结果可复现。
+    dirs.sort();
     return dirs;
   }
 
-  /// 从清单读 `id`（安装目录名 = id；发布物目录可带版本号）。
+  /// 从清单读 id（安装目录名 = id；发布物目录可带版本号）。
   String? manifestId(String dir) {
     final String sep = Platform.pathSeparator;
-    final File manifest = File('$dir${sep}mod.toml');
+    final File manifest = File('$dir$sep/mod.toml');
     if (!manifest.existsSync()) return null;
     final RegExpMatch? match = RegExp(
       r'^\s*id\s*=\s*"([a-z0-9-]+)"',
@@ -70,73 +215,270 @@ class FunctionPackageInstaller {
   }
 
   /// 安装并启用全部功能包；已有启用项保持不变。
+  ///
+  /// 关键点（rc.3 M5）：安装前发现一次拿原始 enabled；逐包累积并在每次 POST
+  /// 带上此前成功的 id；200 里的 failed 逐包如实记；失败不中断后续包；
+  /// 全部结束后再发现一次，用宿主最终状态校正。
   Future<FunctionPackageInstallResult> installAll() async {
-    final List<String> dirs = candidateDirs();
-    if (dirs.isEmpty) {
+    final List<_PackageDir> packages = <_PackageDir>[
+      for (final String dir in candidateDirs())
+        _PackageDir(dir: dir, id: manifestId(dir)),
+    ];
+    if (packages.isEmpty) {
       return const FunctionPackageInstallResult(
         installed: <String>[],
         message: '没有找到功能包目录 $functionPackagesFolder/',
       );
     }
-    final List<String> enabled = await _enabledIds();
+    final List<_DiscoveredRow> before;
+    try {
+      before = await _discover();
+    } on _ApiError catch (error) {
+      return _failedBeforeStart('读取宿主功能包列表失败（${error.display}）');
+    } catch (error) {
+      return _failedBeforeStart('读取宿主功能包列表失败（$error）');
+    }
+    final Map<String, _DiscoveredRow> byId = <String, _DiscoveredRow>{
+      for (final _DiscoveredRow row in before) row.id: row,
+    };
+    final List<String> accumulated = <String>[
+      for (final _DiscoveredRow row in before)
+        if (row.enabled) row.id,
+    ];
+    final Set<String> packageIds = <String>{
+      for (final _PackageDir package in packages)
+        if (package.id != null) package.id!,
+    };
+    final List<FunctionPackageStatus> statuses = <FunctionPackageStatus>[];
+    // 安装前已启用、但不是本次候选目录的包：原样保留，逐行显示「已运行」。
+    for (final _DiscoveredRow row in before) {
+      if (!row.enabled || packageIds.contains(row.id)) continue;
+      statuses.add(
+        FunctionPackageStatus(
+          id: row.id,
+          state: FunctionPackageState.alreadyRunning,
+          detail: '安装前已启用，本次保持不变',
+        ),
+      );
+    }
     final List<String> installed = <String>[];
-    final List<String> errors = <String>[];
-    for (final String dir in dirs) {
-      final String? id = manifestId(dir);
+    final Set<String> handled = <String>{};
+    for (final _PackageDir package in packages) {
+      final String? id = package.id;
       if (id == null) {
-        errors.add('${_leaf(dir)}：清单缺少 id');
+        statuses.add(
+          FunctionPackageStatus(
+            id: _leaf(package.dir),
+            state: FunctionPackageState.failed,
+            detail: '清单缺少 id',
+          ),
+        );
+        continue;
+      }
+      if (!handled.add(id)) {
+        statuses.add(
+          FunctionPackageStatus(
+            id: id,
+            state: FunctionPackageState.alreadyRunning,
+            detail: '同一 id 的重复目录，已跳过',
+          ),
+        );
+        continue;
+      }
+      if (accumulated.contains(id)) {
+        statuses.add(
+          FunctionPackageStatus(
+            id: id,
+            state: FunctionPackageState.alreadyRunning,
+            detail: '安装前已启用',
+          ),
+        );
+        continue;
+      }
+      final _DiscoveredRow? row = byId[id];
+      if (row != null && !row.selectable) {
+        statuses.add(
+          FunctionPackageStatus(
+            id: id,
+            state: FunctionPackageState.unavailable,
+            detail: row.reason ?? '宿主未给原因',
+          ),
+        );
         continue;
       }
       try {
-        await _post('/api/v1/mods/discovered', <String, Object>{
-          'enabled': enabled,
-          'install': dir,
-        });
-        await _post('/api/v1/mods/discovered', <String, Object>{
-          'enabled': <String>[...enabled, id],
-        });
+        late _SelectReport report;
+        late bool freshInstall;
+        if (row != null) {
+          // 已安装未启用：只提交启用，不再发 install（重复安装会被宿主判 400）。
+          report = await _select(enabled: <String>[...accumulated, id]);
+          freshInstall = false;
+        } else {
+          try {
+            report = await _select(
+              enabled: <String>[...accumulated, id],
+              install: package.dir,
+            );
+            freshInstall = true;
+          } on _ApiError catch (error) {
+            final bool alreadyInstalled =
+                error.code == 'install_failed' &&
+                _looksAlreadyInstalled(error.message);
+            if (!alreadyInstalled) rethrow;
+            // 扫描与 POST 之间已被别的进程装上：退回只启用。
+            report = await _select(enabled: <String>[...accumulated, id]);
+            freshInstall = false;
+          }
+        }
+        final String? failure = report.failed[id];
+        if (failure != null) {
+          // 勾选可能已落盘，但进程没起来；不把 id 加进 accumulated，
+          // 后续包的 POST 会把它挤掉，界面如实显示启动失败。
+          statuses.add(
+            FunctionPackageStatus(
+              id: id,
+              state: FunctionPackageState.startFailed,
+              detail: failure,
+            ),
+          );
+          continue;
+        }
+        accumulated.add(id);
         installed.add(id);
+        final bool started = report.started.contains(id);
+        statuses.add(
+          FunctionPackageStatus(
+            id: id,
+            state: FunctionPackageState.installed,
+            detail: freshInstall
+                ? (started ? '新安装并已启动' : '新安装并已启用')
+                : (started ? '已安装，本次启用并启动' : '已安装，本次启用'),
+          ),
+        );
+      } on _ApiError catch (error) {
+        statuses.add(
+          FunctionPackageStatus(
+            id: id,
+            state: FunctionPackageState.failed,
+            detail: error.display,
+          ),
+        );
       } catch (error) {
-        errors.add('$id：$error');
+        statuses.add(
+          FunctionPackageStatus(
+            id: id,
+            state: FunctionPackageState.failed,
+            detail: '$error',
+          ),
+        );
       }
     }
-    if (installed.isEmpty) {
-      return FunctionPackageInstallResult(
-        installed: installed,
-        message: errors.isEmpty ? '没有可安装的功能包' : '安装失败：${errors.join('；')}',
-      );
+    // 全部结束后再 GET 一次，用宿主最终状态校正「已启用 / 已运行」。
+    final List<_DiscoveredRow>? after = await _tryDiscover();
+    if (after != null) {
+      _reconcile(statuses: statuses, installed: installed, after: after);
     }
-    final String tail = errors.isEmpty ? '' : '（失败：${errors.join('；')}）';
     return FunctionPackageInstallResult(
       installed: installed,
-      message: '已安装并启用：${installed.join('、')}$tail',
+      message: statuses.map(_statusLine).join('\n'),
+      statuses: statuses,
     );
   }
 
-  Future<List<String>> _enabledIds() async {
+  /// 结束后的复检：installed / alreadyRunning 以宿主最终 enabled 为准。
+  void _reconcile({
+    required List<FunctionPackageStatus> statuses,
+    required List<String> installed,
+    required List<_DiscoveredRow> after,
+  }) {
+    final Map<String, _DiscoveredRow> rows = <String, _DiscoveredRow>{
+      for (final _DiscoveredRow row in after) row.id: row,
+    };
+    for (int index = 0; index < statuses.length; index += 1) {
+      final FunctionPackageStatus status = statuses[index];
+      final bool needsCheck =
+          status.state == FunctionPackageState.installed ||
+          status.state == FunctionPackageState.alreadyRunning;
+      if (!needsCheck) continue;
+      final _DiscoveredRow? row = rows[status.id];
+      if (row != null && row.enabled) continue;
+      statuses[index] = FunctionPackageStatus(
+        id: status.id,
+        state: FunctionPackageState.failed,
+        detail: row == null ? '结束后宿主发现列表里没有该包' : '结束后宿主未启用该包',
+      );
+      installed.remove(status.id);
+    }
+  }
+
+  static String _statusLine(FunctionPackageStatus status) {
+    switch (status.state) {
+      case FunctionPackageState.installed:
+        return '已安装并启用：${status.id}';
+      case FunctionPackageState.alreadyRunning:
+        return '已运行：${status.id}';
+      case FunctionPackageState.startFailed:
+        return '启动失败：${status.id}（${status.detail ?? '宿主未给原因'}）';
+      case FunctionPackageState.unavailable:
+        return '不可选：${status.id}（${status.detail ?? '宿主未给原因'}）';
+      case FunctionPackageState.failed:
+        return '安装失败：${status.id}（${status.detail ?? '未知错误'}）';
+    }
+  }
+
+  FunctionPackageInstallResult _failedBeforeStart(String detail) {
+    return FunctionPackageInstallResult(
+      installed: const <String>[],
+      message: '安装失败：$detail',
+      statuses: const <FunctionPackageStatus>[],
+    );
+  }
+
+  Future<List<_DiscoveredRow>> _discover() async {
     final String origin = 'http://127.0.0.1:$port';
     final http.Response resp = await client.get(
       Uri.parse('$origin/api/v1/mods/discovered'),
       headers: <String, String>{'Origin': origin},
     );
-    if (resp.statusCode != 200) return const <String>[];
+    if (resp.statusCode != 200) {
+      throw _ApiError(
+        statusCode: resp.statusCode,
+        message: 'GET /api/v1/mods/discovered 返回 ${resp.statusCode}',
+      );
+    }
     final Object? decoded = jsonDecode(resp.body);
-    if (decoded is! Map) return const <String>[];
+    if (decoded is! Map) {
+      throw const _ApiError(statusCode: 200, message: '功能包列表不是 JSON 对象');
+    }
     final Object? rows = decoded['discovered'];
-    if (rows is! List) return const <String>[];
-    final List<String> out = <String>[];
+    if (rows is! List) {
+      throw const _ApiError(statusCode: 200, message: '功能包列表缺少 discovered 数组');
+    }
+    final List<_DiscoveredRow> out = <_DiscoveredRow>[];
     for (final Object? row in rows) {
-      if (row is Map && row['enabled'] == true && row['id'] is String) {
-        out.add(row['id'] as String);
-      }
+      final _DiscoveredRow? parsed = _DiscoveredRow.tryParse(row);
+      if (parsed != null) out.add(parsed);
     }
     return out;
   }
 
-  Future<void> _post(String path, Map<String, Object> body) async {
+  Future<List<_DiscoveredRow>?> _tryDiscover() async {
+    try {
+      return await _discover();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<_SelectReport> _select({
+    required List<String> enabled,
+    String? install,
+  }) async {
     final String origin = 'http://127.0.0.1:$port';
+    final Map<String, Object> body = <String, Object>{'enabled': enabled};
+    if (install != null) body['install'] = install;
     final http.Response resp = await client.post(
-      Uri.parse('$origin$path'),
+      Uri.parse('$origin/api/v1/mods/discovered'),
       headers: <String, String>{
         'Origin': origin,
         'Content-Type': 'application/json',
@@ -144,8 +486,35 @@ class FunctionPackageInstaller {
       body: jsonEncode(body),
     );
     if (resp.statusCode != 200) {
-      throw HttpException('HTTP ${resp.statusCode}: ${resp.body}');
+      throw _apiErrorFrom(resp);
     }
+    return _SelectReport.parse(resp.body);
+  }
+
+  static _ApiError _apiErrorFrom(http.Response resp) {
+    String? code;
+    String message = resp.body;
+    try {
+      final Object? decoded = jsonDecode(resp.body);
+      if (decoded is Map) {
+        final Object? error = decoded['error'];
+        if (error is Map) {
+          final Object? errorCode = error['code'];
+          if (errorCode is String) code = errorCode;
+          final Object? errorMessage = error['message'];
+          if (errorMessage is String) message = errorMessage;
+        }
+      }
+    } on FormatException {
+      // 非 JSON 错误体：保留原始 body 作为消息。
+    }
+    return _ApiError(statusCode: resp.statusCode, code: code, message: message);
+  }
+
+  static bool _looksAlreadyInstalled(String message) {
+    return message.contains('已经安装') ||
+        message.contains('已安装') ||
+        message.toLowerCase().contains('already installed');
   }
 
   void close() => client.close();
