@@ -354,8 +354,9 @@ fn render_loop(hub: &Arc<RenderHub>) {
         },
         Err(err) => tracing::debug!(target: "mod", "未找到桌面动作预设表（{err}），用内建表"),
     }
-    // 渲染线程起来时丢掉旧的 action_cue，避免把上一场的动作补到现在。
+    // 渲染线程起来时丢掉旧的 action_cue / 生命周期事件，避免把上一场补到现在。
     let _ = bridge().take_action_cues();
+    let _ = bridge().take_lifecycles();
     let mut last_frame_at = Instant::now();
 
     let period = Duration::from_micros(1_000_000 / u64::from(TARGET_FPS));

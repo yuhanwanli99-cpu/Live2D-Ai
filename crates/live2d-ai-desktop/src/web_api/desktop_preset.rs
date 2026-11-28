@@ -159,12 +159,18 @@ impl DesktopPresetDriver {
         self.action_cues += 1;
         let frame_epoch = data.get("epoch").and_then(Value::as_u64);
         if let Some(epoch) = frame_epoch
+            && self.last_cue_epoch.is_some_and(|last| epoch < last)
+        {
+            // 迟到的旧代次 cue：新回合已经开始，不能再入队。
+            return;
+        }
+        if let Some(epoch) = frame_epoch
             && self.last_cue_epoch.is_none_or(|old| epoch > old)
         {
             // 新回合的 cue 到达：旧代的待应用 cue 一律作废，旧动作放回。
-            let dropped = self.pending.len();
+            let before = self.pending.len();
             self.pending.retain(|cue| cue.epoch == Some(epoch));
-            self.dropped += dropped.saturating_sub(self.pending.len()) as u64;
+            self.dropped += before.saturating_sub(self.pending.len()) as u64;
             if self.has_active() {
                 self.revoke(sink);
             }
