@@ -56,6 +56,8 @@ pub struct PlaybackHandle {
     shared: Arc<SharedState>,
     source_spec: AudioSpec,
     device_spec: AudioSpec,
+    /// 下一次入环 PCM 的句标签（M2 rc.3）：由 supervisor 在 AudioChunk 前设置。
+    sentence: Option<(u64, u64)>,
 }
 
 impl fmt::Debug for PlaybackHandle {
@@ -134,6 +136,7 @@ impl PlaybackHandle {
     ///
     /// 与并发入队的线性化点见模块文档；重试保证垃圾线 ≥ 快照时刻的全部存量。
     pub fn stop_and_clear(&self) -> u64 {
+        crate::audio::sentence_clock::reset();
         loop {
             let snapshot = self.shared.produced.load(Ordering::Acquire);
             self.shared
@@ -146,8 +149,14 @@ impl PlaybackHandle {
         }
     }
 
+    /// 标记下一批入环 PCM 属于哪一句（M2 rc.3 播放句时钟）。
+    pub fn set_sentence(&mut self, epoch: u64, sentence_seq: u64) {
+        self.sentence = Some((epoch, sentence_seq));
+    }
+
     /// P0-2 生产入口：从 prepared.written 续写；整帧对齐；WouldBlock 零丢失。
     pub fn try_enqueue_prepared(&mut self, prepared: &mut PreparedPcm) -> TryEnqueue {
+        let produced_before = self.shared.produced.load(Ordering::Acquire);
         let ch = usize::from(self.device_spec.channels()).max(1);
         let rest = &prepared.converted[prepared.written..];
         let mut accepted = 0usize;
@@ -167,6 +176,16 @@ impl PlaybackHandle {
         self.shared
             .produced
             .fetch_add(accepted as u64, Ordering::Release);
+        if accepted > 0
+            && let Some((epoch, sentence_seq)) = self.sentence
+        {
+            crate::audio::sentence_clock::note_sentence_range(
+                epoch,
+                sentence_seq,
+                produced_before,
+                produced_before + accepted as u64,
+            );
+        }
         prepared.written += accepted;
         debug_assert_eq!(prepared.written % ch, 0, "prepared 游标必须保持帧对齐");
         if prepared.written >= prepared.converted.len() {
@@ -394,6 +413,8 @@ fn render_block(
     // RMS 只对最终写给声卡的值计算（含补零与打断静音）→ 口型不抢跑。
     let level = meter.push(out);
     shared.mouth_bits.store(level.to_bits(), Ordering::Release);
+    // M2 rc.3：把「已经真正播到第几个设备域样本」发布给播放句时钟。
+    crate::audio::sentence_clock::publish_played(*consumed);
     // C9（M2）：同一电平发布给桌面渲染流（/ws/render 口型）。
     // 独立原子量、无分配/无锁，渲染流未启动时同样安全（只写一个 static）。
     crate::web_api::render_stream::publish_mouth(level);
@@ -439,6 +460,7 @@ pub(crate) fn detached_pair_with(
         shared: Arc::clone(&shared),
         source_spec,
         device_spec,
+        sentence: None,
     };
     let render = RenderCore {
         cons,

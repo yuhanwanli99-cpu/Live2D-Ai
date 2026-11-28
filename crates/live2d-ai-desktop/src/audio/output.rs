@@ -179,6 +179,11 @@ impl AudioOutputFacade {
         self.handle.mouth_snapshot()
     }
 
+    /// 标记下一批入环 PCM 属于哪一句（M2 rc.3 播放句时钟）。
+    pub fn set_sentence(&mut self, epoch: u64, sentence_seq: u64) {
+        self.handle.set_sentence(epoch, sentence_seq);
+    }
+
     /// 入队一批源域 f32 PCM（委托给 [`PlaybackHandle::enqueue_pcm_f32`]）。
     pub fn enqueue_pcm_f32(&mut self, samples: &[f32]) -> crate::audio::EnqueueOutcome {
         self.handle.enqueue_pcm_f32(samples)

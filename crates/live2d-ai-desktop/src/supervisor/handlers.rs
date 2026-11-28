@@ -162,6 +162,9 @@ pub(crate) fn handle_engine_event(
                     "背压实例化点失效：select 守卫应在读取前拦住"
                 );
                 // P0-2 生产路径：净化 + 转换恰一次；WouldBlock 部分写入也保留。
+                // M2 rc.3：先给这一段 PCM 打句标签，入环成功后由 PlaybackHandle
+                // 登记设备域区间，供渲染线程查「当前正在播哪一句」。
+                producer.set_sentence(*epoch, *sentence_seq);
                 let mut prepared = producer.prepare_pcm_f32(samples, *spec);
                 let r = producer.try_enqueue_prepared(&mut prepared);
                 // B-P0-2/B2-P0-2：accepted>0 即「播放已开始」——同步落 root

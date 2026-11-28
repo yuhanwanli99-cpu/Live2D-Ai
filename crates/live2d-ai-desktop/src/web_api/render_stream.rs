@@ -375,6 +375,7 @@ fn render_loop(hub: &Arc<RenderHub>) {
         // 动作预设（M2）：WS 泵投递的 action_cue → 宿主端 preset 状态机。
         // 口型走 set_parameter（input 层），preset 写 final_override 层，互不覆盖；
         // dt 用真实帧间隔，TTL 按墙钟走（30fps 下不把动作拉长）。
+        let lifecycles = bridge().take_lifecycles();
         let cues = bridge().take_action_cues();
         let dt_ms = {
             let now = Instant::now();
@@ -384,6 +385,9 @@ fn render_loop(hub: &Arc<RenderHub>) {
         };
         {
             let mut sink = CorePresetSink(renderer.core());
+            for lifecycle in lifecycles {
+                presets.on_lifecycle(lifecycle, &mut sink);
+            }
             for payload in &cues {
                 presets.on_action_cue(payload, &mut sink);
             }
@@ -397,11 +401,13 @@ fn render_loop(hub: &Arc<RenderHub>) {
                     id,
                     ttl_ms,
                     intensity,
+                    epoch,
                     sentence_seq,
                 } => serde_json::json!({
                     "type": "preset-applied",
                     "payload": {
                         "id": id,
+                        "epoch": epoch,
                         "ttl_ms": ttl_ms.round() as u64,
                         "intensity": intensity.round() as u8,
                         "sentence_seq": sentence_seq,
@@ -470,6 +476,7 @@ pub fn render_state_json() -> String {
         "width": width,
         "height": height,
         "mouth": published_mouth(),
+        "playback": crate::audio::sentence_clock::diag_json(),
         "preset": bridge().diag(),
     })
     .to_string()

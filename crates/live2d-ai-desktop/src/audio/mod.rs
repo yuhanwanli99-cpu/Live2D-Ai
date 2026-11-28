@@ -56,6 +56,7 @@ use live2d_ai_runtime::AudioSpec;
 pub mod output;
 pub mod prepared;
 pub mod ring;
+pub mod sentence_clock;
 #[cfg(test)]
 mod tests;
 
@@ -151,6 +152,11 @@ pub fn passthrough_f32(x: f32) -> f32 {
 /// detached 句柄（测试）。
 pub trait PcmProducer: Send {
     fn prepare_pcm_f32(&self, samples: &[f32], source_spec: AudioSpec) -> PreparedPcm;
+
+    /// 标记下一批入环 PCM 属于哪一句（M2 rc.3 播放句时钟）。
+    /// 默认空实现：测试替身/无音频路径不需要句对齐。
+    fn set_sentence(&mut self, _epoch: u64, _sentence_seq: u64) {}
+
     fn try_enqueue_prepared(&mut self, prepared: &mut PreparedPcm) -> TryEnqueue;
     fn stop_and_clear(&self) -> u64;
     fn is_drained(&self) -> bool;
@@ -160,6 +166,9 @@ pub trait PcmProducer: Send {
 impl PcmProducer for AudioOutputFacade {
     fn prepare_pcm_f32(&self, samples: &[f32], source_spec: AudioSpec) -> PreparedPcm {
         AudioOutputFacade::prepare_pcm_f32(self, samples, source_spec)
+    }
+    fn set_sentence(&mut self, epoch: u64, sentence_seq: u64) {
+        AudioOutputFacade::set_sentence(self, epoch, sentence_seq);
     }
     fn try_enqueue_prepared(&mut self, prepared: &mut PreparedPcm) -> TryEnqueue {
         AudioOutputFacade::try_enqueue_prepared(self, prepared)
@@ -178,6 +187,9 @@ impl PcmProducer for AudioOutputFacade {
 impl PcmProducer for PlaybackHandle {
     fn prepare_pcm_f32(&self, samples: &[f32], source_spec: AudioSpec) -> PreparedPcm {
         PreparedPcm::from_source(samples, source_spec, self.device_spec_pub())
+    }
+    fn set_sentence(&mut self, epoch: u64, sentence_seq: u64) {
+        PlaybackHandle::set_sentence(self, epoch, sentence_seq);
     }
     fn try_enqueue_prepared(&mut self, prepared: &mut PreparedPcm) -> TryEnqueue {
         PlaybackHandle::try_enqueue_prepared(self, prepared)
