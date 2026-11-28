@@ -2,12 +2,20 @@
 //!
 //! 扫描仍只读清单。进程创建成功只表示「启动中」；stdout 出现单独一行
 //! `READY` 之后才是就绪。`FAIL ...` 或进程退出都是可见失败。
+//!
+//! # 行数豁免（AGENTS.md「源码 ≤500 行，豁免 ≤1000 需头注理由」）
+//!
+//! 生产部分（`#[cfg(test)] mod tests` 之前）490 行 ≤ 500；内联的安装测试使
+//! 文件总行数 872（<1000）。理由：rc.3 M3 的「暂存 → 校验 → 提交」与失败清理
+//! 测试必须与生产实现同文件对照，拆出去会让本文件的生产段行数口径不可见。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -72,35 +80,165 @@ fn split_dep(dep: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// 把一份包目录复制到 `mods_root/<目录名>`。目录名就是 id。
+/// 把一份包目录装成 `mods_root/<清单 id>`：校验源包 → 同一文件系统暂存 →
+/// 逐字节校验 → `rename` 提交。失败不创建最终目录、不留暂存目录、不动已有包。
+///
+/// 2026-11-28（rc.3 M3 验收修复）：rc.2 直接往最终目录复制，复制中途失败会
+/// 留下半成品，同 ID 的有效包重试因此被误报「已经安装」。
 pub fn install_package(mods_root: &Path, package: &Path) -> Result<PathBuf, String> {
-    // 2026-11-28（验收修复）：安装目录名优先取清单里的 `id`。
-    // 发布物常带版本目录名（desk-pet-1.0.0），而扫描要求目录名 == 清单 id；
-    // 按目录名装会把包装成不可用行。清单读不出来时再回退目录名。
-    let dir_name = package
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| "包目录没有名字".to_string())?;
-    let manifest_id = std::fs::read_to_string(package.join("mod.toml"))
-        .ok()
-        .and_then(|text| crate::mods_scan_toml::parse(&text).ok())
-        .and_then(|doc| {
-            doc.top
-                .get("id")
-                .and_then(|value| value.as_str())
-                .map(str::to_string)
-        });
-    let id = manifest_id.as_deref().unwrap_or(dir_name);
-    if !crate::mods_scan::valid_id(id) {
-        return Err(format!("包目录 `{id}` 不是合法 id"));
-    }
-    let dest = mods_root.join(id);
+    let id = validate_package(package)?;
+    fs::create_dir_all(mods_root).map_err(|e| format!("创建 mods 目录失败：{e}"))?;
+    let dest = mods_root.join(&id);
     if dest.exists() {
         return Err(format!("`{id}` 已经安装"));
     }
-    fs::create_dir_all(mods_root).map_err(|e| e.to_string())?;
-    copy_dir(package, &dest)?;
-    Ok(dest)
+    let staging = create_staging_dir(mods_root, &id)?;
+    match stage_and_commit(package, &id, &staging, &dest) {
+        Ok(()) => Ok(dest),
+        Err(reason) => {
+            // 任何失败路径都必须删掉本次暂存目录；清理失败不掩盖安装失败。
+            match fs::remove_dir_all(&staging) {
+                Ok(()) => Err(reason),
+                Err(err) => Err(format!("{reason}；清理临时目录失败：{err}")),
+            }
+        }
+    }
+}
+
+/// 校验源包并取清单 id（清单是唯一真源：目录名可带版本，安装目录仍用 `id`）。
+/// 全部验证都在创建暂存目录之前完成，失败不产生任何目录。
+fn validate_package(package: &Path) -> Result<String, String> {
+    let meta = fs::metadata(package).map_err(|e| format!("源包不存在或不可读：{e}"))?;
+    if !meta.is_dir() {
+        return Err(format!("源包不是目录：{}", package.display()));
+    }
+    let text = fs::read_to_string(package.join("mod.toml"))
+        .map_err(|e| format!("读清单 `mod.toml` 失败：{e}"))?;
+    let doc = crate::mods_scan_toml::parse(&text).map_err(|e| format!("清单解析失败：{e}"))?;
+    let id = doc
+        .top
+        .get("id")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "清单缺少字符串 `id`".to_string())?;
+    if !crate::mods_scan::valid_id(id) {
+        return Err(format!("清单 `id` 不合法：`{id}`"));
+    }
+    Ok(id.to_string())
+}
+
+/// 复制进暂存目录并提交；返回 `Err` 时暂存目录由调用方删除。
+fn stage_and_commit(package: &Path, id: &str, staging: &Path, dest: &Path) -> Result<(), String> {
+    copy_dir(package, staging)?;
+    #[cfg(test)]
+    test_inject_failure(id)?;
+    verify_tree(package, staging)?;
+    // 提交前再查一次：复制期间可能有另一路安装抢先落位。
+    if dest.exists() {
+        return Err(format!("`{id}` 已经安装"));
+    }
+    fs::rename(staging, dest).map_err(|e| format!("提交安装失败：{e}"))
+}
+
+/// 在 `mods_root` 下建唯一暂存目录 `.install-<id>-<pid>-<n>`（`.` 开头 =
+/// 扫描跳过；与最终目录同一文件系统，`rename` 不跨设备）。
+fn create_staging_dir(mods_root: &Path, id: &str) -> Result<PathBuf, String> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..100 {
+        let name = format!(
+            ".install-{id}-{pid}-{}",
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = mods_root.join(name);
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("创建安装暂存目录失败：{err}")),
+        }
+    }
+    Err("无法创建安装暂存目录".to_string())
+}
+
+/// 暂存树与源包逐项比对：相对目录 / 文件集合一致、大小一致、内容逐字节一致。
+fn verify_tree(source: &Path, staged: &Path) -> Result<(), String> {
+    verify_dir(source, staged, "")
+}
+
+fn verify_dir(source: &Path, staged: &Path, rel: &str) -> Result<(), String> {
+    let expected = read_entries(source)?;
+    let actual = read_entries(staged)?;
+    if expected.len() != actual.len() {
+        return Err(format!("复制后条目数不一致：`{rel}`"));
+    }
+    for (name, want_dir) in expected {
+        let shown = name.to_string_lossy();
+        let shown = if rel.is_empty() {
+            shown.into_owned()
+        } else {
+            format!("{rel}/{shown}")
+        };
+        let Some(actual_dir) = actual.get(&name) else {
+            return Err(format!("复制不完整：缺少 `{shown}`"));
+        };
+        if want_dir != *actual_dir {
+            return Err(format!("复制后类型不一致：`{shown}`"));
+        }
+        if want_dir {
+            verify_dir(&source.join(&name), &staged.join(&name), &shown)?;
+        } else {
+            let (from, to) = (source.join(&name), staged.join(&name));
+            let bytes = |path: &Path| {
+                fs::metadata(path)
+                    .map(|meta| meta.len())
+                    .map_err(|e| e.to_string())
+            };
+            if bytes(&from)? != bytes(&to)? {
+                return Err(format!("复制后大小不一致：`{shown}`"));
+            }
+            if !same_contents(&from, &to)? {
+                return Err(format!("复制后内容不一致：`{shown}`"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 一层的条目名 → 是否目录。符号链接等特殊条目直接判失败（不跟随、不跳过）。
+fn read_entries(dir: &Path) -> Result<BTreeMap<OsString, bool>, String> {
+    let mut out = BTreeMap::new();
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("读取目录 `{}` 失败：{e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let ty = entry.file_type().map_err(|e| e.to_string())?;
+        if !ty.is_dir() && !ty.is_file() {
+            return Err(format!(
+                "源包里有不支持的条目：`{}`",
+                entry.path().display()
+            ));
+        }
+        out.insert(entry.file_name(), ty.is_dir());
+    }
+    Ok(out)
+}
+
+/// 两个文件是否逐字节一致（BufReader 流式比较，不把整个文件读进内存）。
+fn same_contents(left: &Path, right: &Path) -> Result<bool, String> {
+    let mut left = BufReader::new(fs::File::open(left).map_err(|e| e.to_string())?);
+    let mut right = BufReader::new(fs::File::open(right).map_err(|e| e.to_string())?);
+    loop {
+        let left_buf = left.fill_buf().map_err(|e| e.to_string())?;
+        let right_buf = right.fill_buf().map_err(|e| e.to_string())?;
+        if left_buf.is_empty() || right_buf.is_empty() {
+            return Ok(left_buf.is_empty() && right_buf.is_empty());
+        }
+        let len = left_buf.len().min(right_buf.len());
+        if left_buf[..len] != right_buf[..len] {
+            return Ok(false);
+        }
+        left.consume(len);
+        right.consume(len);
+    }
 }
 
 /// 删掉 `mods_root/<id>`。id 里不能带路径分隔符。
@@ -115,6 +253,7 @@ pub fn uninstall_package(mods_root: &Path, id: &str) -> Result<(), String> {
     fs::remove_dir_all(&dest).map_err(|e| e.to_string())
 }
 
+/// 把 `src` 整棵复制进 `dest`。特殊条目直接报错，不静默跳过。
 fn copy_dir(src: &Path, dest: &Path) -> Result<(), String> {
     fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
@@ -124,7 +263,13 @@ fn copy_dir(src: &Path, dest: &Path) -> Result<(), String> {
         if ty.is_dir() {
             copy_dir(&entry.path(), &to)?;
         } else if ty.is_file() {
-            fs::copy(entry.path(), &to).map_err(|e| e.to_string())?;
+            fs::copy(entry.path(), &to)
+                .map_err(|e| format!("复制 `{}` 失败：{e}", entry.path().display()))?;
+        } else {
+            return Err(format!(
+                "源包里有不支持的条目：`{}`",
+                entry.path().display()
+            ));
         }
     }
     Ok(())
@@ -326,6 +471,23 @@ impl Drop for ExternalProc {
     }
 }
 
+/// 仅测试：按 id 注入「复制完成、校验之前」的失败。root 环境复现不了权限
+/// 失败时用它兜底；清理走的是与真实失败完全同一段代码。
+#[cfg(test)]
+static TEST_FAIL_ID: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(test)]
+fn test_inject_failure(id: &str) -> Result<(), String> {
+    let mut guard = TEST_FAIL_ID
+        .lock()
+        .map_err(|_| "测试注入锁中毒".to_string())?;
+    if guard.as_deref() == Some(id) {
+        *guard = None;
+        return Err(format!("测试注入：`{id}` 复制后提交失败"));
+    }
+    Ok(())
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -340,6 +502,79 @@ mod tests {
         let mut perm = fs::metadata(path).unwrap().permissions();
         perm.set_mode(0o755);
         fs::set_permissions(path, perm).unwrap();
+    }
+
+    /// 写一份最小可安装包。目录名可与清单 id 不同（模拟 rc.2 支持的版本目录）。
+    fn write_package(
+        root: &Path,
+        dir_name: &str,
+        id: &str,
+        version: &str,
+        extra: &[(&str, &str)],
+    ) -> PathBuf {
+        let dir = root.join(dir_name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("mod.toml"),
+            format!(
+                "schema = 2\nid = \"{id}\"\nname = \"{id}\"\nversion = \"{version}\"\napi_version = 1\nkind = \"process\"\nentry = \"run.sh\"\nprotocol = \"1\"\n"
+            ),
+        )
+        .unwrap();
+        write_exec(&dir.join("run.sh"), "#!/bin/sh\necho READY\nsleep 30\n");
+        for (rel, body) in extra {
+            let path = dir.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, body).unwrap();
+        }
+        dir
+    }
+
+    /// 目录树的「相对路径 → 文件内容」快照（测试包很小，整份读进内存对比足够）。
+    fn tree_snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    out.push((rel, fs::read(&path).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// `mods_root` 下遗留的安装暂存目录。
+    fn staging_leftovers(mods_root: &Path) -> Vec<String> {
+        fs::read_dir(mods_root)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with(".install-"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 把文件写成 0o000；返回非 root 下它是否真的读不出来（root 用注入点兜底）。
+    fn unreadable_mode_file(path: &Path) -> bool {
+        fs::write(path, "不可读").unwrap();
+        let mut perm = fs::metadata(path).unwrap().permissions();
+        perm.set_mode(0o000);
+        fs::set_permissions(path, perm).unwrap();
+        fs::read(path).is_err()
     }
 
     #[test]
@@ -514,6 +749,124 @@ mod tests {
         assert!(failed.is_empty(), "{failed:?}");
         assert_eq!(stopped, vec!["sample-tool".to_string()]);
         assert!(!running_ids().iter().any(|id| id == "sample-tool"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_or_invalid_source_is_rejected_before_any_directory_exists() {
+        let root = std::env::temp_dir().join(format!("l2d-missing-src-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mods = root.join("mods");
+        // 源目录不存在：Err，且连 mods/ 都不创建（rc.2 会在这里留下一只空目录）。
+        let err = install_package(&mods, &root.join("packages").join("absent-tool")).unwrap_err();
+        assert!(err.contains("源包"), "{err}");
+        assert!(!mods.exists(), "验证失败不应创建 mods 目录");
+        // 清单缺失 / id 非法：同样在创建暂存目录之前拒绝。
+        let no_manifest = root.join("packages").join("no-manifest");
+        fs::create_dir_all(&no_manifest).unwrap();
+        assert!(
+            install_package(&mods, &no_manifest)
+                .unwrap_err()
+                .contains("mod.toml")
+        );
+        let bad_id = write_package(&root, "packages/bad-id-1.0.0", "Bad_ID", "1", &[]);
+        assert!(
+            install_package(&mods, &bad_id)
+                .unwrap_err()
+                .contains("不合法")
+        );
+        assert!(!mods.exists(), "验证失败不应创建 mods 目录");
+        assert!(staging_leftovers(&mods).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_failure_cleans_staging_and_valid_retry_succeeds() {
+        let root = std::env::temp_dir().join(format!("l2d-copy-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mods = root.join("mods");
+        // 邻居包：失败清理不得动其它已装好的目录。
+        let neighbour = write_package(
+            &root,
+            "packages/neighbour-1.0.0",
+            "neighbour-tool",
+            "1",
+            &[],
+        );
+        install_package(&mods, &neighbour).unwrap();
+        let neighbour_before = tree_snapshot(&mods.join("neighbour-tool"));
+        let good = write_package(
+            &root,
+            "packages/good-1.0.0",
+            "stage-retry-tool",
+            "1",
+            &[("data/notes.txt", "hello")],
+        );
+        let bad = write_package(
+            &root,
+            "packages/bad-1.0.0",
+            "stage-retry-tool",
+            "1",
+            &[("data/notes.txt", "hello")],
+        );
+        let permission_failure = unreadable_mode_file(&bad.join("data/secret.txt"));
+        let err = if permission_failure {
+            install_package(&mods, &bad).unwrap_err()
+        } else {
+            // root 下 0o000 仍可读：用 cfg(test) 注入点，走同一条清理路径。
+            *TEST_FAIL_ID.lock().unwrap() = Some("stage-retry-tool".to_string());
+            install_package(&mods, &bad).unwrap_err()
+        };
+        assert!(!err.is_empty(), "{err}");
+        assert!(
+            !mods.join("stage-retry-tool").exists(),
+            "失败后不应有最终目录"
+        );
+        assert!(
+            staging_leftovers(&mods).is_empty(),
+            "失败后不应有暂存目录残留"
+        );
+        assert_eq!(
+            tree_snapshot(&mods.join("neighbour-tool")),
+            neighbour_before
+        );
+        // 失败后同一有效包重试成功；安装目录名 = 清单 id（版本目录名被丢掉）。
+        let installed = install_package(&mods, &good).unwrap();
+        assert_eq!(installed, mods.join("stage-retry-tool"));
+        assert_eq!(tree_snapshot(&installed), tree_snapshot(&good));
+        assert!(
+            scan(&mods, &[])
+                .iter()
+                .any(|row| row.id == "stage-retry-tool" && row.selectable)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn existing_package_is_not_overwritten_and_leaves_no_staging() {
+        let root = std::env::temp_dir().join(format!("l2d-existing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mods = root.join("mods");
+        let old = write_package(
+            &root,
+            "packages/old-1.0.0",
+            "stage-retry-tool",
+            "1",
+            &[("data/keep.txt", "old")],
+        );
+        install_package(&mods, &old).unwrap();
+        let before = tree_snapshot(&mods.join("stage-retry-tool"));
+        let newer = write_package(
+            &root,
+            "packages/new-2.0.0",
+            "stage-retry-tool",
+            "2",
+            &[("data/new.txt", "new")],
+        );
+        let err = install_package(&mods, &newer).unwrap_err();
+        assert!(err.contains("已经安装"), "{err}");
+        assert_eq!(tree_snapshot(&mods.join("stage-retry-tool")), before);
+        assert!(staging_leftovers(&mods).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }
