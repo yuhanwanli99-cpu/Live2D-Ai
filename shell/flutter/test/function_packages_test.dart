@@ -84,19 +84,30 @@ void main() {
     final FunctionPackageInstallResult result = await installer.installAll();
 
     expect(host.gets, 2);
-    expect(host.postBodies, hasLength(3));
+    // good1 安装+启用、bad 安装+启用（失败）、bad 清理勾选、good2 安装+启用。
+    expect(host.postBodies, hasLength(4));
     final List<Map<String, Object?>> posts = <Map<String, Object?>>[
       for (final String body in host.postBodies) _decode(body),
     ];
     // 初始 enabled=[old-pack]；good1 一步安装+启用。
     expect(posts[0]['enabled'], <String>['old-pack', 'good1']);
     expect(posts[0]['install'], dirGood1);
-    // bad 的请求允许把自己带上（宿主先落勾选再启动），失败后不保留。
+    // bad 的请求会把自己带上（宿主先落勾选再启动），响应 failed 后必须清理。
     expect(posts[1]['enabled'], <String>['old-pack', 'good1', 'bad']);
     expect(posts[1]['install'], dirBad);
-    // bad 启动失败不进入 accumulated：good2 的请求里已经没有 bad。
-    expect(posts[2]['enabled'], <String>['old-pack', 'good1', 'good2']);
-    expect(posts[2]['install'], dirGood2);
+    // 清理请求：把失败包从宿主勾选里摘掉，不带 bad 也不再带 install。
+    expect(posts[2].containsKey('install'), isFalse);
+    expect(posts[2]['enabled'], <String>['old-pack', 'good1']);
+    // 清理后 good2 仍继续处理，请求里没有 bad。
+    expect(posts[3]['enabled'], <String>['old-pack', 'good1', 'good2']);
+    expect(posts[3]['install'], dirGood2);
+    // 最终 GET 响应里 bad 必须 enabled=false，其余仍启用。
+    expect(host.getEnabledSnapshots, hasLength(2));
+    expect(host.getEnabledSnapshots.last.contains('bad'), isFalse);
+    expect(
+      host.getEnabledSnapshots.last,
+      containsAll(<String>['old-pack', 'good1', 'good2']),
+    );
 
     expect(result.installed, <String>['good1', 'good2']);
     expect(
@@ -119,6 +130,39 @@ void main() {
     expect(result.message, contains('已安装并启用：good2'));
     // 逐包一行，启动器按多行文本显示。
     expect(result.message.split('\n'), hasLength(4));
+  });
+
+  test('installAll 启动失败后把包从宿主勾选里摘掉', () async {
+    final Directory root = _tempRoot();
+    final String dirBad = _writePackage(root, 'only-bad', 'bad');
+    final _FakeHost host = _FakeHost(
+      startFailures: <String, String>{'bad': 'schema2 进程退出码 2（FAIL）'},
+    );
+    final FunctionPackageInstaller installer = FunctionPackageInstaller(
+      port: 18080,
+      baseDir: root.path,
+      client: host.client,
+    );
+    addTearDown(installer.close);
+    final FunctionPackageInstallResult result = await installer.installAll();
+
+    // 失败包是唯一/最后一个包：仍要发清理请求，否则宿主会保持 enabled=true。
+    expect(host.postBodies, hasLength(2));
+    final List<Map<String, Object?>> posts = <Map<String, Object?>>[
+      for (final String body in host.postBodies) _decode(body),
+    ];
+    expect(posts[0]['enabled'], <String>['bad']);
+    expect(posts[0]['install'], dirBad);
+    expect(posts[1].containsKey('install'), isFalse);
+    expect(posts[1]['enabled'], isEmpty);
+    // 最终 GET 响应里 bad enabled=false。
+    expect(host.getEnabledSnapshots.last.contains('bad'), isFalse);
+    expect(host.getEnabledSnapshots.last, isEmpty);
+    expect(_statusOf(result, 'bad').state, FunctionPackageState.startFailed);
+    expect(_statusOf(result, 'bad').detail, contains('FAIL'));
+    expect(result.message, contains('启动失败：bad'));
+    expect(result.message, contains('FAIL'));
+    expect(result.installed, isEmpty);
   });
 
   test('installAll 已安装未启用：不发 install，只 enable', () async {
@@ -341,6 +385,7 @@ class _FakeHost {
   final Map<String, String> installAlreadyInstalled;
 
   final List<String> postBodies = <String>[];
+  final List<Set<String>> getEnabledSnapshots = <Set<String>>[];
   int gets = 0;
 
   late final MockClient client = MockClient(_handle);
@@ -348,6 +393,7 @@ class _FakeHost {
   Future<http.Response> _handle(http.Request request) async {
     if (request.method == 'GET') {
       gets += 1;
+      getEnabledSnapshots.add(<String>{...enabled});
       return _jsonResponse(<String, Object>{
         'discovered': <Object>[
           for (final String id in installed)

@@ -332,13 +332,21 @@ class FunctionPackageInstaller {
         }
         final String? failure = report.failed[id];
         if (failure != null) {
-          // 勾选可能已落盘，但进程没起来；不把 id 加进 accumulated，
-          // 后续包的 POST 会把它挤掉，界面如实显示启动失败。
+          // 宿主是「先落勾选再启动」（mods_routes.rs）：failed 里的 id 此刻仍在
+          // enabled 里；不摘掉的话，失败包若是最后一个，宿主会保持 enabled=true
+          // 却没有进程（界面/宿主状态/PID 不一致）。再交一次不带本 id 的勾选，
+          // 顺带让宿主停掉它；清理失败不掩盖原启动失败。
+          String detail = failure;
+          try {
+            await _select(enabled: <String>[...accumulated]);
+          } catch (error) {
+            detail = '$failure；摘除勾选失败：$error';
+          }
           statuses.add(
             FunctionPackageStatus(
               id: id,
               state: FunctionPackageState.startFailed,
-              detail: failure,
+              detail: detail,
             ),
           );
           continue;
