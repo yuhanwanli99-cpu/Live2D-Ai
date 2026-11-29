@@ -56,7 +56,10 @@ const MODS_PREFIX: &str = "/api/v1/mods/";
 ///
 /// 与 `GET /api/v1/mods` 分开：那个列表仍**只代表工厂**（Flutter 设置继续只看
 /// 见已注册的运行时），文件夹行永远不进它。
-const MODS_DISCOVERED_PATH: &str = "/api/v1/mods/discovered";
+pub(crate) const MODS_DISCOVERED_PATH: &str = "/api/v1/mods/discovered";
+
+/// S6（2026-11-29）：协议 2 实例只读状态（DESIGN §3）。**协议 1 包不出现**。
+const MODS_RUNTIME_PATH: &str = "/api/v1/mods/runtime";
 
 /// 构造一个 JSON 响应（status + body；Content-Type application/json）。
 fn ok_response(status: StatusCode, body: &str) -> Response<Cursor<Vec<u8>>> {
@@ -122,6 +125,19 @@ pub fn handle_mods_route(
                 StatusCode(405),
                 "method_not_allowed",
                 "GET / POST /api/v1/mods/discovered".to_string(),
+            ),
+        });
+    }
+
+    // S6（2026-11-29）：协议 2 实例只读状态（GET）。与 GET /api/v1/mods 分开：
+    // 后者只代表编译期工厂 + 已注册 Mod；运行中外置进程的握手段位在这里看。
+    if path == MODS_RUNTIME_PATH {
+        return Some(match *method {
+            Method::Get => crate::web_api::mod_runtime::handle_status(ctx),
+            _ => json_error(
+                StatusCode(405),
+                "method_not_allowed",
+                "GET /api/v1/mods/runtime 仅支持 GET".to_string(),
             ),
         });
     }
@@ -619,7 +635,7 @@ fn handle_discovered_at(ctx: &ServerContext, roots: &[PathBuf]) -> Response<Curs
 /// 成功后才按同一份扫描结果启动 `process` / `with_app`，并结束不再勾选的本进程
 /// 起过的那些进程（`on_demand` 只记勾选）。状态码：200（ok / changed /
 /// selectable / started / stopped / failed）/ 400 / 409 `persist_failed` / 415 / 403。
-fn handle_discovered_select(
+pub(crate) fn handle_discovered_select(
     ctx: &ServerContext,
     body: &str,
     origin: Option<&str>,
@@ -728,8 +744,14 @@ fn discovered_select_with_root(
     let report = ctx
         .folder_processes
         .reconcile(&desired_spawns(&rows, &selected));
+    // S6：协议 2 的实例注册表与**实际绑定端口**（--http-port 0 时也不是 0，
+    // 见 start_server 的 security 覆盖）；注入到子进程启动上下文。
+    let protocol2_host = crate::mod_external::Protocol2Host::new(
+        std::sync::Arc::clone(&ctx.mod_runtime),
+        ctx.security.port,
+    );
     let (ext_started, ext_stopped, ext_failed) =
-        crate::mod_external::reconcile_protocol(&rows, &selected);
+        crate::mod_external::reconcile_protocol(&rows, &selected, &protocol2_host);
     let mut started = report.started;
     started.extend(ext_started);
     let mut stopped = report.stopped;

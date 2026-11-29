@@ -144,11 +144,10 @@ impl ModRegistry {
     /// persist——写盘失败时内存已被污染，下一次任何成功写盘都会把这份失败
     /// 配置夹带进 mods.json。现在磁盘成功 → 内存提交；磁盘失败 → 内存保持
     /// 旧值（S-003 的上抛语义不变，调用方仍回 409）。
-    pub fn reload_config(
-        &mut self,
-        id: &'static str,
-        config: serde_json::Value,
-    ) -> Result<(), ModError> {
+    ///
+    /// S6（2026-11-29）：id 收 `&str`——协议 2 的 Mod id 来自运行期扫描，不能
+    /// 要求 'static；既有调用方传 `&'static str` 照常编译（自动降级借用）。
+    pub fn reload_config(&mut self, id: &str, config: serde_json::Value) -> Result<(), ModError> {
         // 先取 secret 键名（不可变借用在此结束），再取 entries 的可变借用。
         let secret_keys = secret_keys_of(self.settings_specs.get(id));
         let Some(entry) = self.entries.get(id) else {

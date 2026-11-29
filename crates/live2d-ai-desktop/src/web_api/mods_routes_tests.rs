@@ -1020,7 +1020,11 @@ fn install_missing_directory_returns_400_not_silent_ok() {
 #[cfg(unix)]
 #[test]
 fn external_process_death_is_reaped_and_next_enable_restarts() {
-    let (root, manifest) = spawn_tree("restart");
+    // 与 mod_external 的进程用例共享运行表：串行化，避免互相停掉对方的包。
+    let (_serial, (root, manifest)) = (
+        crate::mod_external::test_serial_guard(),
+        spawn_tree("restart"),
+    );
     let mods_root = root.join("mods");
     let id = format!("restart-mod-{}", std::process::id());
     let mod_dir = mods_root.join(&id);
@@ -1029,7 +1033,7 @@ fn external_process_death_is_reaped_and_next_enable_restarts() {
         mod_dir.join("mod.toml"),
         format!(
             "schema = 2\nid = \"{id}\"\nname = \"restart\"\nversion = \"0.1.0\"\n\
-             api_version = 1\nkind = \"process\"\nentry = \"run.sh\"\nprotocol = \"t/1\"\n"
+             api_version = 1\nkind = \"process\"\nentry = \"run.sh\"\nprotocol = \"1\"\n"
         ),
     )
     .expect("清单");

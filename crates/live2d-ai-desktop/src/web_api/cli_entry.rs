@@ -263,6 +263,12 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
     // 起来（submit 可先入队），registry 装配完成后它才开始真正合并 + 落盘。
     own_config_writer.attach(std::sync::Arc::clone(&ctx.mod_registry));
 
+    // S6（2026-11-29）：协议 2 宿主能力装配——playback / speech / 模型目录 /
+    // own_config（动态 id 走 submit_runtime + 账本终态）/ session.say / 原生会话。
+    // 缺省（单测 / 纯控制平面）不装 = 协议能力一律 capability_unavailable，
+    // 不假装成功；装在这里是因为 config 能力要等 registry 装配完成（mods.json）。
+    crate::web_api::mod_runtime::install_web_capabilities(&ctx, &own_config_writer, &readiness);
+
     // **Mod 事件桥（d2）**：registry 已装配（`ctx.mod_registry`），把真实路由
     // 到 `dispatch_event` 的闭包安装进晚绑定 holder——supervisor 从此 emit 的
     // `ModEventTopic` 都会经 `dispatch_event`（有界 channel，失败隔离）投递到

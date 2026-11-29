@@ -5,11 +5,13 @@
 //!
 //! # 行数豁免（AGENTS.md「源码 ≤500 行，豁免 ≤1000 需头注理由」）
 //!
-//! 生产部分（`#[cfg(test)] mod tests` 之前）490 行 ≤ 500；内联的安装测试使
-//! 文件总行数 872（<1000）。理由：rc.3 M3 的「暂存 → 校验 → 提交」与失败清理
-//! 测试必须与生产实现同文件对照，拆出去会让本文件的生产段行数口径不可见。
+//! 2026-11-29（S6）：协议 2 的运行表 / 启动门 / 停止路径已拆到子模块
+//! [`protocol2`]（mod_external/protocol2.rs），本文件只剩安装、扫描与通用
+//! 进程封装（ExternalProc）＋内联安装测试。生产段约 460 行 ≤ 500；文件总行数
+//! 约 880（<1000）。理由：rc.3 M3 的「暂存 → 校验 → 提交」与失败清理测试
+//! 必须与生产实现同文件对照，拆出去会让本文件的生产段行数口径不可见。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -275,95 +277,9 @@ fn copy_dir(src: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 宿主进程里已经握手成功的 schema 2 进程。正式二进制从发现接口调用这里。
-fn running_table() -> &'static Mutex<HashMap<String, ExternalProc>> {
-    static TABLE: std::sync::OnceLock<Mutex<HashMap<String, ExternalProc>>> =
-        std::sync::OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// 勾选里的 schema 2 包：创建进程后要见到 `READY` 才记入已启动。
-///
-/// 不再勾选的、本进程起过的那些包在这里结束。schema 1 不进这张表。
-pub fn reconcile_protocol(
-    rows: &[DiscoveredMod],
-    selected: &[String],
-) -> (Vec<String>, Vec<String>, Vec<(String, String)>) {
-    let mut started = Vec::new();
-    let mut stopped = Vec::new();
-    let mut failed = Vec::new();
-    let wanted: Vec<&DiscoveredMod> = rows
-        .iter()
-        .filter(|row| {
-            row.selectable
-                && !row.protocol.is_empty()
-                && row.launch_mode.as_deref() == Some("with_app")
-                && selected.iter().any(|id| id == &row.id)
-        })
-        .collect();
-    let wanted_ids: Vec<String> = wanted.iter().map(|row| row.id.clone()).collect();
-    // 2026-11-28（验收修复）：先回收**已经退出**的进程槽。
-    // 原来 running_table 只看 id 在不在表里，子进程退出后仍被当成「运行中」，
-    // 于是再次勾选不会重启（HTTP 200 但进程不见了）。
-    if let Ok(mut guard) = running_table().lock() {
-        guard.retain(|id, proc| {
-            if proc.is_alive() {
-                true
-            } else {
-                tracing::info!(target: "mod", mod_id = %id, "外置 Mod 进程已退出，回收运行槽");
-                false
-            }
-        });
-    }
-    let running = running_ids();
-    for id in &running {
-        if !wanted_ids.iter().any(|wanted_id| wanted_id == id) && stop_installed(id) {
-            stopped.push(id.clone());
-        }
-    }
-    for row in wanted {
-        if running_ids().iter().any(|id| id == &row.id) {
-            continue;
-        }
-        let Some(program) = row.program.as_ref() else {
-            continue;
-        };
-        match start_ready(&row.id, program, &row.dir) {
-            Ok(()) => started.push(row.id.clone()),
-            Err(err) => failed.push((row.id.clone(), err)),
-        }
-    }
-    (started, stopped, failed)
-}
-
-pub fn running_ids() -> Vec<String> {
-    running_table()
-        .lock()
-        .map(|guard| guard.keys().cloned().collect())
-        .unwrap_or_default()
-}
-
-pub fn stop_installed(id: &str) -> bool {
-    running_table()
-        .lock()
-        .ok()
-        .and_then(|mut guard| guard.remove(id))
-        .is_some()
-}
-
-fn start_ready(id: &str, program: &Path, dir: &Path) -> Result<(), String> {
-    let mut proc = ExternalProc::spawn(program, dir)?;
-    match proc.wait_ready(Duration::from_secs(5)) {
-        Handshake::Ready => {
-            if let Ok(mut guard) = running_table().lock() {
-                guard.insert(id.to_string(), proc);
-            }
-            Ok(())
-        }
-        Handshake::Failed(message) => Err(message),
-        Handshake::Starting => Err("时限内没有 READY".to_string()),
-    }
-}
+/// 协议 2 的运行表 / 启动门 / 停止路径拆到子模块（2026-11-29，见该文件头注）。
+mod protocol2;
+pub use self::protocol2::{Protocol2Host, reconcile_protocol, stop_installed};
 
 /// 握手结果。`Starting` 表示进程已创建但还没有 `READY`。
 #[derive(Debug, PartialEq, Eq)]
@@ -382,13 +298,28 @@ pub struct ExternalProc {
 impl ExternalProc {
     /// 启动清单里的程序。不等待就绪。
     pub fn spawn(program: &Path, dir: &Path) -> Result<Self, String> {
-        let mut child = Command::new(program)
+        Self::spawn_with_env(program, dir, &[])
+    }
+
+    /// 启动程序并**追加**注入环境变量（协议 2 的启动上下文；协议 1 传空表）。
+    ///
+    /// 其余环境继承宿主进程：Mod 需要 PATH / TEMP 等系统变量才能跑；
+    /// 这里只追加六个 LIVE2D_MOD_* 变量，不覆盖系统变量。
+    pub fn spawn_with_env(
+        program: &Path,
+        dir: &Path,
+        envs: &[(String, String)],
+    ) -> Result<Self, String> {
+        let mut command = Command::new(program);
+        command
             .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("启动失败：{e}"))?;
+            .stderr(Stdio::piped());
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().map_err(|e| format!("启动失败：{e}"))?;
         let lines = Arc::new(Mutex::new(Vec::new()));
         if let Some(out) = child.stdout.take() {
             let sink = Arc::clone(&lines);
@@ -413,6 +344,16 @@ impl ExternalProc {
             });
         }
         Ok(Self { child, lines })
+    }
+
+    /// 子进程 pid（协议 2 启动上下文 / 状态端点用；协议 1 不读它）。
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// stdout/stderr 行缓冲句柄（status 的 log_tail 读同一份；协议 1 不读）。
+    pub fn log_sink(&self) -> Arc<Mutex<Vec<String>>> {
+        Arc::clone(&self.lines)
     }
 
     /// 子进程是否还活着（已退出 = false；不改变就绪判定）。
@@ -471,6 +412,21 @@ impl Drop for ExternalProc {
     }
 }
 
+/// 测试专用：跨测试模块串行化「会动协议 2 / 外置进程运行表」的用例。
+///
+/// running_table 是**进程级全局**：mod_external 与 web_api::mods_routes 两个
+/// 测试模块并行时，一方的 reconcile 会把另一方起的包当成「未勾选」停掉，
+/// 表现为与代码无关的假失败。生产路径由 protocol2 的 RECONCILE_LOCK 串行化；
+/// 测试这里用一个等价的可显式获取的锁。
+#[cfg(test)]
+static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+/// 取测试串行锁（Drop 释放）。
+#[cfg(test)]
+pub(crate) fn test_serial_guard() -> std::sync::MutexGuard<'static, ()> {
+    TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 仅测试：按 id 注入「复制完成、校验之前」的失败。root 环境复现不了权限
 /// 失败时用它兜底；清理走的是与真实失败完全同一段代码。
 #[cfg(test)]
@@ -489,384 +445,8 @@ fn test_inject_failure(id: &str) -> Result<(), String> {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use crate::mods_scan::scan;
-    use std::os::unix::fs::PermissionsExt;
-
-    fn write_exec(path: &Path, body: &str) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(path, body).unwrap();
-        let mut perm = fs::metadata(path).unwrap().permissions();
-        perm.set_mode(0o755);
-        fs::set_permissions(path, perm).unwrap();
-    }
-
-    /// 写一份最小可安装包。目录名可与清单 id 不同（模拟 rc.2 支持的版本目录）。
-    fn write_package(
-        root: &Path,
-        dir_name: &str,
-        id: &str,
-        version: &str,
-        extra: &[(&str, &str)],
-    ) -> PathBuf {
-        let dir = root.join(dir_name);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("mod.toml"),
-            format!(
-                "schema = 2\nid = \"{id}\"\nname = \"{id}\"\nversion = \"{version}\"\napi_version = 1\nkind = \"process\"\nentry = \"run.sh\"\nprotocol = \"1\"\n"
-            ),
-        )
-        .unwrap();
-        write_exec(&dir.join("run.sh"), "#!/bin/sh\necho READY\nsleep 30\n");
-        for (rel, body) in extra {
-            let path = dir.join(rel);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).unwrap();
-            }
-            fs::write(path, body).unwrap();
-        }
-        dir
-    }
-
-    /// 目录树的「相对路径 → 文件内容」快照（测试包很小，整份读进内存对比足够）。
-    fn tree_snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
-        let mut out = Vec::new();
-        let mut pending = vec![root.to_path_buf()];
-        while let Some(dir) = pending.pop() {
-            for entry in fs::read_dir(&dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    pending.push(path);
-                } else {
-                    let rel = path
-                        .strip_prefix(root)
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned();
-                    out.push((rel, fs::read(&path).unwrap()));
-                }
-            }
-        }
-        out.sort();
-        out
-    }
-
-    /// `mods_root` 下遗留的安装暂存目录。
-    fn staging_leftovers(mods_root: &Path) -> Vec<String> {
-        fs::read_dir(mods_root)
-            .map(|entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                    .filter(|name| name.starts_with(".install-"))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// 把文件写成 0o000；返回非 root 下它是否真的读不出来（root 用注入点兜底）。
-    fn unreadable_mode_file(path: &Path) -> bool {
-        fs::write(path, "不可读").unwrap();
-        let mut perm = fs::metadata(path).unwrap().permissions();
-        perm.set_mode(0o000);
-        fs::set_permissions(path, perm).unwrap();
-        fs::read(path).is_err()
-    }
-
-    #[test]
-    fn schema1_still_loads_and_scan_does_not_run_entry() {
-        let root = std::env::temp_dir().join(format!("l2d-schema1-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let dir = root.join("mods").join("plain-tool");
-        let sentinel = root.join("sentinel");
-        write_exec(
-            &dir.join("run.sh"),
-            &format!("#!/bin/sh\ntouch {}\n", sentinel.display()),
-        );
-        fs::write(
-            dir.join("mod.toml"),
-            "schema = 1\nid = \"plain-tool\"\nname = \"plain\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"run.sh\"\n",
-        )
-        .unwrap();
-        let rows = scan(&root.join("mods"), &[]);
-        let row = rows.iter().find(|row| row.id == "plain-tool").unwrap();
-        assert!(row.selectable, "{:?}", row.reason);
-        assert!(row.protocol.is_empty());
-        assert!(!sentinel.exists(), "扫描执行了入口");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn missing_dependency_and_version_conflict_are_listed() {
-        let root = std::env::temp_dir().join(format!("l2d-dep-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let mods = root.join("mods");
-        for (id, version, depends) in [
-            ("helper", "2", None),
-            ("needs-missing", "1", Some("absent@1")),
-            ("needs-helper", "1", Some("helper@1")),
-        ] {
-            let dir = mods.join(id);
-            write_exec(&dir.join("run.sh"), "#!/bin/sh\necho READY\nsleep 30\n");
-            let dep_line = match depends {
-                Some(dep) => format!("depends = \"{dep}\"\n"),
-                None => String::new(),
-            };
-            fs::write(
-                dir.join("mod.toml"),
-                format!(
-                    "schema = 2\nid = \"{id}\"\nname = \"{id}\"\nversion = \"{version}\"\napi_version = 1\nkind = \"process\"\nentry = \"run.sh\"\nprotocol = \"1\"\n{dep_line}"
-                ),
-            )
-            .unwrap();
-        }
-        let rows = scan(&mods, &[]);
-        let missing = rows.iter().find(|row| row.id == "needs-missing").unwrap();
-        assert!(!missing.selectable);
-        let why = missing.reason.as_deref().unwrap();
-        assert!(why.contains("缺少依赖"), "{why}");
-        assert!(why.contains("needs-missing -> absent"), "{why}");
-        let clash = rows.iter().find(|row| row.id == "needs-helper").unwrap();
-        assert!(!clash.selectable);
-        let why = clash.reason.as_deref().unwrap();
-        assert!(why.contains("版本冲突"), "{why}");
-        assert!(why.contains("需要 1"), "{why}");
-        assert!(why.contains("已装 2"), "{why}");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn install_handshake_stop_failure_and_uninstall() {
-        let root = std::env::temp_dir().join(format!("l2d-life-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let pkg = root.join("pkg").join("sample-tool");
-        write_exec(
-            &pkg.join("run.sh"),
-            "#!/bin/sh\nsleep 0.4\necho READY\nsleep 30\n",
-        );
-        fs::write(
-            pkg.join("mod.toml"),
-            "schema = 2\nid = \"sample-tool\"\nname = \"sample\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"run.sh\"\nprotocol = \"1\"\n",
-        )
-        .unwrap();
-        let mods = root.join("mods");
-        let installed = install_package(&mods, &pkg).unwrap();
-        let rows = scan(&mods, &[]);
-        let row = rows.iter().find(|row| row.id == "sample-tool").unwrap();
-        assert!(row.selectable, "{:?}", row.reason);
-        let program = row.program.clone().unwrap();
-        let mut proc = ExternalProc::spawn(&program, &installed).unwrap();
-        assert_eq!(proc.poll(), Handshake::Starting);
-        assert_eq!(proc.wait_ready(Duration::from_secs(3)), Handshake::Ready);
-        proc.stop();
-
-        let bad = root.join("pkg").join("bad-tool");
-        write_exec(
-            &bad.join("run.sh"),
-            "#!/bin/sh\necho FAIL 配置打不开\nexit 1\n",
-        );
-        fs::write(
-            bad.join("mod.toml"),
-            "schema = 2\nid = \"bad-tool\"\nname = \"bad\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"run.sh\"\nprotocol = \"1\"\n",
-        )
-        .unwrap();
-        install_package(&mods, &bad).unwrap();
-        let rows = scan(&mods, &[]);
-        let bad_row = rows.iter().find(|row| row.id == "bad-tool").unwrap();
-        let mut failed =
-            ExternalProc::spawn(bad_row.program.as_ref().unwrap(), &bad_row.dir).unwrap();
-        match failed.wait_ready(Duration::from_secs(2)) {
-            Handshake::Failed(message) => assert!(message.contains("FAIL"), "{message}"),
-            other => panic!("应看见失败，实际 {other:?}"),
-        }
-        uninstall_package(&mods, "sample-tool").unwrap();
-        uninstall_package(&mods, "bad-tool").unwrap();
-        let rows = scan(&mods, &[]);
-        assert!(
-            rows.iter()
-                .all(|row| row.id != "sample-tool" && row.id != "bad-tool")
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn pet_release_swap_rollback_and_uninstall() {
-        let root = std::env::temp_dir().join(format!("l2d-pet-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let mods = root.join("mods");
-        for (bucket, version) in [("a", "1"), ("b", "2")] {
-            let dir = root.join(bucket).join("desk-pet");
-            write_exec(&dir.join("run.sh"), "#!/bin/sh\necho READY\nsleep 30\n");
-            fs::write(
-                dir.join("mod.toml"),
-                format!(
-                    "schema = 2\nid = \"desk-pet\"\nname = \"desk-pet\"\nversion = \"{version}\"\napi_version = 1\nkind = \"process\"\nentry = \"run.sh\"\nprotocol = \"1\"\n"
-                ),
-            )
-            .unwrap();
-        }
-        install_package(&mods, &root.join("a").join("desk-pet")).unwrap();
-        let version_of = |mods: &std::path::Path| {
-            scan(mods, &[])
-                .into_iter()
-                .find(|row| row.id == "desk-pet")
-                .map(|row| row.version)
-        };
-        assert_eq!(version_of(&mods).as_deref(), Some("1"));
-        uninstall_package(&mods, "desk-pet").unwrap();
-        install_package(&mods, &root.join("b").join("desk-pet")).unwrap();
-        assert_eq!(version_of(&mods).as_deref(), Some("2"));
-        uninstall_package(&mods, "desk-pet").unwrap();
-        install_package(&mods, &root.join("a").join("desk-pet")).unwrap();
-        assert_eq!(version_of(&mods).as_deref(), Some("1"));
-        uninstall_package(&mods, "desk-pet").unwrap();
-        assert!(version_of(&mods).is_none());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn shipped_reconcile_waits_for_ready_then_stop_removes_it() {
-        let root = std::env::temp_dir().join(format!("l2d-recon-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let dir = root.join("mods").join("sample-tool");
-        write_exec(&dir.join("run.sh"), "#!/bin/sh\necho READY\nsleep 30\n");
-        fs::write(
-            dir.join("mod.toml"),
-            "schema = 2\nid = \"sample-tool\"\nname = \"sample\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"run.sh\"\nprotocol = \"1\"\n",
-        )
-        .unwrap();
-        let rows = scan(&root.join("mods"), &[]);
-        let (started, _, failed) = reconcile_protocol(&rows, &["sample-tool".to_string()]);
-        assert!(failed.is_empty(), "{failed:?}");
-        assert_eq!(started, vec!["sample-tool".to_string()]);
-        assert!(running_ids().iter().any(|id| id == "sample-tool"));
-        let (started_again, stopped, failed) = reconcile_protocol(&rows, &[]);
-        assert!(started_again.is_empty(), "{started_again:?}");
-        assert!(failed.is_empty(), "{failed:?}");
-        assert_eq!(stopped, vec!["sample-tool".to_string()]);
-        assert!(!running_ids().iter().any(|id| id == "sample-tool"));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn missing_or_invalid_source_is_rejected_before_any_directory_exists() {
-        let root = std::env::temp_dir().join(format!("l2d-missing-src-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let mods = root.join("mods");
-        // 源目录不存在：Err，且连 mods/ 都不创建（rc.2 会在这里留下一只空目录）。
-        let err = install_package(&mods, &root.join("packages").join("absent-tool")).unwrap_err();
-        assert!(err.contains("源包"), "{err}");
-        assert!(!mods.exists(), "验证失败不应创建 mods 目录");
-        // 清单缺失 / id 非法：同样在创建暂存目录之前拒绝。
-        let no_manifest = root.join("packages").join("no-manifest");
-        fs::create_dir_all(&no_manifest).unwrap();
-        assert!(
-            install_package(&mods, &no_manifest)
-                .unwrap_err()
-                .contains("mod.toml")
-        );
-        let bad_id = write_package(&root, "packages/bad-id-1.0.0", "Bad_ID", "1", &[]);
-        assert!(
-            install_package(&mods, &bad_id)
-                .unwrap_err()
-                .contains("不合法")
-        );
-        assert!(!mods.exists(), "验证失败不应创建 mods 目录");
-        assert!(staging_leftovers(&mods).is_empty());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn copy_failure_cleans_staging_and_valid_retry_succeeds() {
-        let root = std::env::temp_dir().join(format!("l2d-copy-fail-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let mods = root.join("mods");
-        // 邻居包：失败清理不得动其它已装好的目录。
-        let neighbour = write_package(
-            &root,
-            "packages/neighbour-1.0.0",
-            "neighbour-tool",
-            "1",
-            &[],
-        );
-        install_package(&mods, &neighbour).unwrap();
-        let neighbour_before = tree_snapshot(&mods.join("neighbour-tool"));
-        let good = write_package(
-            &root,
-            "packages/good-1.0.0",
-            "stage-retry-tool",
-            "1",
-            &[("data/notes.txt", "hello")],
-        );
-        let bad = write_package(
-            &root,
-            "packages/bad-1.0.0",
-            "stage-retry-tool",
-            "1",
-            &[("data/notes.txt", "hello")],
-        );
-        let permission_failure = unreadable_mode_file(&bad.join("data/secret.txt"));
-        let err = if permission_failure {
-            install_package(&mods, &bad).unwrap_err()
-        } else {
-            // root 下 0o000 仍可读：用 cfg(test) 注入点，走同一条清理路径。
-            *TEST_FAIL_ID.lock().unwrap() = Some("stage-retry-tool".to_string());
-            install_package(&mods, &bad).unwrap_err()
-        };
-        assert!(!err.is_empty(), "{err}");
-        assert!(
-            !mods.join("stage-retry-tool").exists(),
-            "失败后不应有最终目录"
-        );
-        assert!(
-            staging_leftovers(&mods).is_empty(),
-            "失败后不应有暂存目录残留"
-        );
-        assert_eq!(
-            tree_snapshot(&mods.join("neighbour-tool")),
-            neighbour_before
-        );
-        // 失败后同一有效包重试成功；安装目录名 = 清单 id（版本目录名被丢掉）。
-        let installed = install_package(&mods, &good).unwrap();
-        assert_eq!(installed, mods.join("stage-retry-tool"));
-        assert_eq!(tree_snapshot(&installed), tree_snapshot(&good));
-        assert!(
-            scan(&mods, &[])
-                .iter()
-                .any(|row| row.id == "stage-retry-tool" && row.selectable)
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn existing_package_is_not_overwritten_and_leaves_no_staging() {
-        let root = std::env::temp_dir().join(format!("l2d-existing-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let mods = root.join("mods");
-        let old = write_package(
-            &root,
-            "packages/old-1.0.0",
-            "stage-retry-tool",
-            "1",
-            &[("data/keep.txt", "old")],
-        );
-        install_package(&mods, &old).unwrap();
-        let before = tree_snapshot(&mods.join("stage-retry-tool"));
-        let newer = write_package(
-            &root,
-            "packages/new-2.0.0",
-            "stage-retry-tool",
-            "2",
-            &[("data/new.txt", "new")],
-        );
-        let err = install_package(&mods, &newer).unwrap_err();
-        assert!(err.contains("已经安装"), "{err}");
-        assert_eq!(tree_snapshot(&mods.join("stage-retry-tool")), before);
-        assert!(staging_leftovers(&mods).is_empty());
-        let _ = fs::remove_dir_all(&root);
-    }
-}
+#[path = "mod_external/tests.rs"]
+mod tests;
+#[cfg(all(test, unix))]
+#[path = "mod_external/tests_protocol2.rs"]
+mod tests_protocol2;

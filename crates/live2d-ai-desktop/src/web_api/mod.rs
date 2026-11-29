@@ -38,6 +38,10 @@
 //! - `GET /api/v1/logs/levels`（dev_mode=true） → `logs.levels`
 //! - `GET / POST / PATCH / DELETE /api/v1/models*` → `models`（D3 落地，2026-08-28）
 //! - `GET /ws/runtime` / `GET /ws/state` → WS 升级（独立处理，不经 dispatch）
+//! - `GET /api/v1/mod-runtime/events` → 协议 2 事件流 WS 升级（S6，Bearer 令牌）
+//! - `POST /api/v1/mod-runtime/{hello,ready,error,close,call}` → 协议 2 端点
+//!   （S6，Bearer 令牌；前置于 dispatch，见 [`mod_runtime`]）
+//! - `GET /api/v1/mods/runtime` → 协议 2 实例只读状态（S6，见 mod_runtime）
 //! - 其它（scripts）→ `not_implemented`（501；D4 填）
 //!
 //! 2026-09-11 用户裁决：「LLM 不暴露任何工具，只做对话」+「从前后端抹去相关
@@ -72,6 +76,9 @@ pub(crate) mod desktop_preset;
 /// HTTP 派发（method+path → RouteId → handler；D-P0B 安全校验 + D-P0C
 /// 动态装配 supervisor）。拆分承载：保持 `mod.rs` ≤ 500。
 pub mod dispatch;
+/// HTTP 请求循环（自本文件拆出，2026-11-29；见模块头注）。
+mod request_loop;
+pub use request_loop::run_request_loop;
 pub mod dto;
 /// 密钥真源端点（rc.2 2026-09-12）：`GET /api/v1/env` +
 /// `PUT /api/v1/env`。**永不回显密钥值**，写盘走 `.env` + 热重载。
@@ -186,6 +193,9 @@ pub mod file_watcher;
 /// 通用前端宿主能力的宿主侧装配（desk-pet 拆分 M1，2026-11-21）。
 /// 契约类型在 mod-system；这里只做实现拼装，`cli_entry` 注入 HostChannels。
 pub(crate) mod mod_capabilities;
+/// S6（2026-11-29）：进程型 Mod 能力协议的宿主运行时（实例注册表 /
+/// /api/v1/mod-runtime/* HTTP 端点 / 事件流 WS / GET /api/v1/mods/runtime）。
+pub(crate) mod mod_runtime;
 
 // S6（2026-11-25）：`POST /api/v1/desk-pet/mode` 这条**专用路由**已删除。
 //
@@ -418,6 +428,13 @@ pub struct ServerContext {
     ///（与 `broadcaster` 同款处理）：supervisor 换代后前端订阅不需要重订。
     /// 无订阅者时 publish 接近 no-op。
     pub frontend_events_hub: std::sync::Arc<live2d_ai_mod_system::FrontendEventHub>,
+    /// S6（2026-11-29）：协议 2 实例注册表（令牌 → 实例 / 事件环 / 能力）。
+    ///
+    /// 缺省空注册表：没有协议 2 实例时端点一律 401；cli_entry 装配宿主能力
+    /// （playback / speech / 模型目录 / own_config / say / 原生会话）后
+    /// /hello 与 /call 才有真实语义。事件环订阅 `frontend_events_hub`，
+    /// 因此构造与 with_frontend_events_hub 两处都要 attach。
+    pub mod_runtime: std::sync::Arc<crate::web_api::mod_runtime::RuntimeRegistry>,
     /// M1R：Playback 能力源的晚绑定持有者。
     ///
     /// 启动装配与 PATCH 动态装配成功后都往这里 `set` 读数源；
@@ -445,6 +462,12 @@ impl ServerContext {
         config_path: String,
         dev_mode_override: Option<bool>,
     ) -> Self {
+        // M1：空 hub（无订阅者 = publish no-op）；cli_entry 装配真实通道。
+        let frontend_events_hub =
+            std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::new());
+        // S6：协议 2 事件环订阅同一个 hub（缺省无协议 2 实例 = 环空转）。
+        let mod_runtime = crate::web_api::mod_runtime::RuntimeRegistry::new();
+        mod_runtime.attach_hub(std::sync::Arc::clone(&frontend_events_hub));
         Self {
             status_ctx: Arc::new(StatusContext::new(settings, config_path, dev_mode_override)),
             capabilities_ctx: Arc::new(CapabilitiesContext::new()),
@@ -459,8 +482,9 @@ impl ServerContext {
             playback_gate: Arc::new(crate::web_api::playback_gate::PlaybackGate::new()),
             // M1：缺省 disabled；cli_entry 装配真实通道（见 with_readiness_signal）。
             readiness_signal: live2d_ai_mod_system::HostReadinessSignal::disabled(),
-            // M1：空 hub（无订阅者 = publish no-op）；cli_entry 装配真实通道。
-            frontend_events_hub: std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::new()),
+            frontend_events_hub,
+            // S6：协议 2 实例注册表（缺省空；cli_entry 装配能力）。
+            mod_runtime,
             // M1R：空持有者；装配路径（启动 / PATCH 动态）成功后 set 读数源。
             playback_source: crate::web_api::mod_capabilities::PlaybackSource::new(),
             // M1R4R-5：显式停止状态（停止流程在回收 supervisor **之前**置位）。
@@ -512,6 +536,8 @@ impl ServerContext {
         mut self,
         hub: std::sync::Arc<live2d_ai_mod_system::FrontendEventHub>,
     ) -> Self {
+        // S6：协议 2 事件环跟同一个 hub（换 hub = 环换代，旧抄写线程自行退出）。
+        self.mod_runtime.attach_hub(std::sync::Arc::clone(&hub));
         self.frontend_events_hub = hub;
         self
     }
@@ -729,232 +755,12 @@ fn respond_and_log(
     let _ = request.respond(resp);
 }
 
-pub fn run_request_loop(server: tiny_http::Server, ctx: ServerContext) {
-    // 0.4.6：打包树（`feature = "packed-mods"`）起外部注入队列泵——handler 只
-    // `push` 一条原文，泵在 ready 时一次 `pump` 至多一条交给 `supervisor.say`，
-    // 不拼接、不清队列。缺省树没有队列字段，也不起线程。
-    #[cfg(feature = "packed-mods")]
-    let external_pump = crate::web_api::packed_mods::pump::spawn(ctx.clone());
-    for mut request in server.incoming_requests() {
-        let method = request.method().clone();
-        // **带查询串的原始 URL**（日志用）与**剥掉查询串的路径**（路由用）。
-        // 两者必须分开：路由是精确匹配，看见 `?limit=200` 就会掉进 501。
-        let raw_url = request.url().to_string();
-        let path = strip_query(&raw_url).to_string();
-        if crate::web_api::ws::is_ws_path(&path) {
-            if method == Method::Get {
-                // **D-P0B**：Origin 校验**先于** handle_ws_request——这样
-                // 403 响应能落盘到客户端（handle_ws_request 内部 consume
-                // request 后 caller 无法再 respond）。
-                // 先绑成变量再判：若把调用直接放进 `if let` 的 scrutinee，
-                // 对 request 的借用会活进成功分支，后面就无法把它 move 给
-                // respond_and_log（Rust 2024 的 if-let 临时值规则）。
-                let origin_check =
-                    crate::web_api::ws::check_request_origin(&request, ctx.security.port);
-                if let Err(resp) = origin_check {
-                    respond_and_log(request, &method, &path, "ws.origin_reject", resp);
-                    continue;
-                }
-                if path == crate::web_api::render_stream::WS_PATH {
-                    if let Err(_resp) = crate::web_api::ws::handle_render_request(request) {
-                        tracing::debug!(path = %path, "render WS 升级失败：101 已发，stream 已 drop");
-                    }
-                    continue;
-                }
-                let bc = ctx.broadcaster.clone();
-                if let Err(_resp) = crate::web_api::ws::handle_ws_request(request, bc) {
-                    // 101 已发 + WS 立即关；客户端看到 "connection closed"。
-                    // Origin 拒绝 403 路径不归这里（已在上方 respond）。
-                    tracing::debug!(
-                        path = %path,
-                        "WS handle 返回 Err（426 协议不兼容 / 503 超额）；101 已发，stream 已 drop"
-                    );
-                }
-            } else {
-                let resp = crate::web_api::ws::ws_method_or_path_error(&method, &path);
-                respond_and_log(request, &method, &path, "ws.method_or_path", resp);
-            }
-            continue;
-        }
-        // C9（M2）：只读诊断端点——桌面帧流与口型电平的轮询取证。
-        // 只读 GET、无副作用、无 Origin 要求；监听本身已限定 loopback。
-        if method == Method::Get && path == crate::web_api::render_stream::STATE_PATH {
-            let body = crate::web_api::render_stream::render_state_json();
-            let resp = Response::from_string(body).with_header(
-                tiny_http::Header::from_bytes(
-                    &b"Content-Type"[..],
-                    &b"application/json; charset=utf-8"[..],
-                )
-                .expect("Content-Type header"),
-            );
-            // 走统一出口（分级日志），与其它前置路由同一套解释；
-            // 也保持 tests_mod 的「直接 request.respond 计数」断言不变。
-            respond_and_log(request, &method, &path, "render.state", resp);
-            continue;
-        }
-        // 节点 E E2：Web 静态资产（/models/* 模型资产 + /render* WASM 渲染页）。
-        // 先于 dispatch 处理（纯读盘静态，非 API；GET 无 body 不 consume）。
-        if let Some(resp) = crate::web_api::wasm_assets::handle_assets(&method, &path) {
-            let _ = request.respond(resp);
-            continue;
-        }
-        // 点火轮（2026-09-10）：Flutter Web 前端（`/app` 与 `/app/*`）。
-        // 与 `/render` 同源是本轮闭环的前提（Flutter 侧 iframe 的 postMessage 校验 origin）。
-        if let Some(resp) = crate::web_api::flutter_app::handle_flutter_app(&method, &path) {
-            let _ = request.respond(resp);
-            continue;
-        }
-        // HTTP：抽 (origin, content_type) → dispatch_with_security。
-        let headers = request.headers().to_vec();
-        let (origin, content_type) = crate::web_api::security::extract_origin_and_ct(&headers);
-        // 外部注入端点的可选鉴权头（Bearer）：与 Origin/CT 一样只抽所需字段。
-        let auth_header = headers
-            .iter()
-            .find(|h| h.field.equiv("Authorization"))
-            .map(|h| h.value.as_str().to_string());
-        // 0.4.6 / 2026-11-16：语音**识别**端点是二进制正文（≤8 MiB），必须在这里
-        // 就接手——下面那条 `read_body_from_request` 是 1 MiB + UTF-8 字符串，
-        // 会把一段 WAV 截断并丢字节。判据只看路径与方法，不匹配的照旧走后面。
-        if crate::web_api::voice_asr::is_asr_path(&path) {
-            let body = crate::web_api::voice_asr::read_audio_body(&mut request);
-            let resp = crate::web_api::voice_asr::handle_voice_asr(
-                &ctx,
-                &method,
-                &path,
-                body,
-                origin.as_deref(),
-                content_type.as_deref(),
-            );
-            if let Some(resp) = resp {
-                respond_and_log(request, &method, &path, "voice.asr", resp);
-            }
-            continue;
-        }
-        let body_str = read_body_from_request(&mut request);
-        // 0.4.6：A2A 前置路由经 `mod_front_routes` 编译期分派——缺省树是未挂载
-        // 存根（两条路径都 404 `mod_disabled`，同步 respond）；打包树是真实宿主门
-        // （GET card 在循环内直答，POST 派生工作线程等上游，见 packed_mods::a2a）。
-        // 两条分支都走 `respond_and_log`，保留请求级日志。
-        if crate::web_api::a2a_gate::is_a2a_path(&path) {
-            let log_method = method.clone();
-            let log_path = path.clone();
-            crate::web_api::mod_front_routes::handle_a2a_request(
-                ctx.clone(),
-                method,
-                path,
-                body_str,
-                origin,
-                content_type,
-                move |resp| respond_and_log(request, &log_method, &log_path, "a2a", resp),
-            );
-            continue;
-        }
-        // L1 基座（2026-09-15）：会话 id 宿主能力
-        // （GET|POST /api/v1/chat/session）。前置于 dispatch，自身完成
-        // loopback + json 校验（详见 chat_routes 头注）。
-        // 2026-11-16（热槽记忆 M3）：草稿端点——客户端停顿后发，换热卡。
-        // 前置于 dispatch：它像 chat/session 一样自带 Origin/CT 校验，且路径
-        // 以 /api/v1/chat/ 开头（不走 `/api/v1/*` 的 501 兜底）。
-        if let Some(resp) = crate::web_api::chat_draft::handle_chat_draft(
-            ctx.try_get_supervisor().as_deref().map(|h| h.hot_slot()),
-            &ctx.hotmem_material(),
-            &method,
-            &path,
-            &body_str,
-            origin.as_deref(),
-            content_type.as_deref(),
-            &ctx.security,
-        ) {
-            respond_and_log(request, &method, &path, "chat.draft", resp);
-            continue;
-        }
-        if let Some(resp) = crate::web_api::chat_routes::handle_chat_session(
-            &ctx,
-            &method,
-            &path,
-            &body_str,
-            origin.as_deref(),
-            content_type.as_deref(),
-        ) {
-            respond_and_log(request, &method, &path, "chat.session", resp);
-            continue;
-        }
-        // 0.4.6：外部文本注入端点经 `mod_front_routes` 编译期分派——缺省树是
-        // 未挂载存根（404 `mod_disabled`）；打包树入队 + 泵线程逐条 say（一条原文
-        // 一次 say，不恢复合并窗口）。
-        if let Some(resp) = crate::web_api::mod_front_routes::handle_external_chat(
-            &ctx,
-            &method,
-            &path,
-            &body_str,
-            origin.as_deref(),
-            content_type.as_deref(),
-            auth_header.as_deref(),
-        ) {
-            respond_and_log(request, &method, &path, "external.chat", resp);
-            continue;
-        }
-        // 0.4.6：语音转写注入端点经 `mod_front_routes` 编译期分派——缺省树是
-        // 未挂载存根（404 `mod_disabled`）；打包树走 `voice-input` 钉死提交里的
-        // 清洗 / 闸门 / 归一化后 say。
-        if let Some(resp) = crate::web_api::mod_front_routes::handle_voice_transcript(
-            &ctx,
-            &method,
-            &path,
-            &body_str,
-            origin.as_deref(),
-            content_type.as_deref(),
-            auth_header.as_deref(),
-        ) {
-            respond_and_log(request, &method, &path, "voice.transcript", resp);
-            continue;
-        }
-        // 节点 E5-T3（2026-08-30）：Mod 管理路由（GET /api/v1/mods +
-        // POST /api/v1/mods/{id}/{action}）。前置于 dispatch：自身完成
-        // loopback + json 校验（GET 不校验 Origin，POST 复用 security 判定）。
-        if let Some(resp) = crate::web_api::mods_routes::handle_mods_route(
-            &ctx,
-            &method,
-            &path,
-            &body_str,
-            origin.as_deref(),
-            content_type.as_deref(),
-        ) {
-            respond_and_log(request, &method, &path, "mods", resp);
-            continue;
-        }
-
-        let response = dispatch_with_security(
-            &ctx,
-            &method,
-            &path,
-            &body_str,
-            origin.as_deref(),
-            content_type.as_deref(),
-        );
-        let _ = request.respond(response);
-    }
-    // 0.4.6：服务停机——通知外部注入泵退出并 join，不留线程跨实例存活。
-    #[cfg(feature = "packed-mods")]
-    external_pump.stop_and_join();
-}
-
 /// 派发（保持 mod.rs 简洁：实际实现见 [`dispatch`] 模块）。
 ///
 /// 旧 API 路径：`web_api::dispatch` / `web_api::dispatch_with_security`
 /// 仍可直接调用（re-export）。
 #[allow(unused_imports)]
 pub use crate::web_api::dispatch::{dispatch, dispatch_with_security};
-
-/// 从 tiny_http request 读 body 字符串（最多 1 MiB；超出截断）。
-fn read_body_from_request(request: &mut tiny_http::Request) -> String {
-    use std::io::Read;
-    const MAX_BYTES: u64 = 1024 * 1024;
-    let mut buf = Vec::with_capacity(512);
-    let mut limited = request.as_reader().take(MAX_BYTES);
-    let _ = limited.read_to_end(&mut buf);
-    String::from_utf8(buf).unwrap_or_default()
-}
 
 // 错误响应 helper 已拆到 [`responses`] 模块（保持 mod.rs ≤500）。
 // 派发函数主体已拆到 [`dispatch`] 模块（D-P0C 2026-08-29）。
