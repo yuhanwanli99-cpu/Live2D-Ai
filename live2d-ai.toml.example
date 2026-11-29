@@ -95,6 +95,11 @@ system_prompt = ""
 # 保留的历史轮数上限（一轮 = 一条 user + 一条 assistant）；0 = 每轮独立
 max_history_pairs = 0
 
+[asr]
+# 语音识别（桌宠「按住说话」）复用 DeepSeek ASR：这里只声明**环境变量名**，
+# 密钥仍住 .env / 进程环境，不写进本文件。省略 = 语音输入不可用。
+api_key_env = "DEEPSEEK_API_KEY"
+
 [action]
 # 动作幅度倍率（2026-09-16，用户可调；2026-09-24 重标定）——作用于渲染面动作预设表内的**幅值**：
 # 实际写入 = 表值 × 峰值系数 × intensity × 倍率，再按通道红线钳位
