@@ -186,3 +186,38 @@ fn spawn_with_zero_pid_is_visible_as_spawned() {
     assert_eq!(row["pid"], 0);
     assert_eq!(row["log_tail"].as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn dead_process_is_reported_as_exited_instead_of_ready() {
+    let runtime = RuntimeRegistry::new();
+    let lease = lease(&runtime, "desk-pet");
+    runtime.mark_ready(&lease.token, None);
+    assert!(runtime.mark_function_ready(&lease.token, debug_window()));
+    // 进程还活着：状态不动。
+    runtime.mark_exited_if_dead(|_| Some(true));
+    assert_eq!(runtime.status_json()["mods"][0]["handshake"], "ready");
+    // 进程死了但没上报 close（崩溃 / 被外部杀）：状态必须变成 exited 并带原因。
+    runtime.mark_exited_if_dead(|_| Some(false));
+    let row = &runtime.status_json()["mods"][0];
+    assert_eq!(row["handshake"], "exited");
+    assert_eq!(row["function_ready"], true, "历史就绪事实保留（不是假的 ready）");
+    assert!(
+        row["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("进程已退出"),
+        "{row}"
+    );
+}
+
+#[test]
+fn closed_instance_is_not_flagged_as_crashed() {
+    let runtime = RuntimeRegistry::new();
+    let lease = lease(&runtime, "desk-pet");
+    runtime.mark_ready(&lease.token, None);
+    assert!(runtime.mark_closed(&lease.token, "window_closed"));
+    runtime.mark_exited_if_dead(|_| Some(false));
+    let row = &runtime.status_json()["mods"][0];
+    assert_eq!(row["handshake"], "ready", "正常关窗不是崩溃");
+    assert_eq!(row["closed"], true);
+}

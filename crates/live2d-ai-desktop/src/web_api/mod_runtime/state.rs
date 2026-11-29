@@ -18,8 +18,10 @@ pub(crate) enum Handshake {
     Spawned,
     /// hello 成功（Welcome 已下发）。
     Ready,
-    /// 失败（进程退出 / 启动门失败 / 上报错误后需要人工处理）。
+    /// 失败（启动门失败 / 上报错误后需要人工处理）。
     Error,
+    /// 进程已退出但没上报 close（崩溃 / 被外部杀）：状态端点据此如实报，不装 ready。
+    Exited,
 }
 
 impl Handshake {
@@ -28,6 +30,7 @@ impl Handshake {
             Handshake::Spawned => "spawned",
             Handshake::Ready => "ready",
             Handshake::Error => "error",
+            Handshake::Exited => "exited",
         }
     }
 }

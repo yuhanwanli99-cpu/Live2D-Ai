@@ -182,6 +182,12 @@ impl RuntimeRegistry {
                         .unwrap_or_else(|| "握手失败".to_string()));
                 }
                 Handshake::Spawned => {}
+                Handshake::Exited => {
+                    return Err(inst
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "进程已退出".to_string()));
+                }
             }
             let now = Instant::now();
             if now >= deadline {
@@ -228,6 +234,30 @@ impl RuntimeRegistry {
         inst.closed = true;
         tracing::info!(target: "mod", mod_id = %inst.id, reason, "协议 2 Mod 正常关窗");
         true
+    }
+
+    /// 进程存活探测（GET /api/v1/mods/runtime 前调用）：
+    /// 「进程已死但没上报 close」（崩溃 / 被外部杀）的实例如实标成 `exited` 并补一条原因，
+    /// 不让状态端点把死进程继续报成 ready。已关窗 / 已标过的不动。
+    pub(crate) fn mark_exited_if_dead(&self, alive: impl Fn(&str) -> Option<bool>) {
+        let mut inner = self.lock();
+        for inst in inner.instances.values_mut() {
+            if inst.closed || inst.handshake == Handshake::Exited {
+                continue;
+            }
+            if alive(&inst.id) == Some(false) {
+                inst.handshake = Handshake::Exited;
+                if inst.last_error.is_none() {
+                    inst.last_error = Some("进程已退出（未上报 close）".to_string());
+                }
+                tracing::info!(
+                    target: "mod",
+                    mod_id = %inst.id,
+                    pid = inst.pid,
+                    "协议 2 Mod 进程已退出（状态置 exited）"
+                );
+            }
+        }
     }
 
     /// 启动门失败 / 主动清理：移除实例、令牌退休。

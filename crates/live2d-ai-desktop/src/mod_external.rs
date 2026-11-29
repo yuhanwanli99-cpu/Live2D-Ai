@@ -279,7 +279,7 @@ fn copy_dir(src: &Path, dest: &Path) -> Result<(), String> {
 
 /// 协议 2 的运行表 / 启动门 / 停止路径拆到子模块（2026-11-29，见该文件头注）。
 mod protocol2;
-pub use self::protocol2::{Protocol2Host, reconcile_protocol, stop_installed};
+pub use self::protocol2::{Protocol2Host, proc_alive, reconcile_protocol, stop_installed};
 
 /// 握手结果。`Starting` 表示进程已创建但还没有 `READY`。
 #[derive(Debug, PartialEq, Eq)]

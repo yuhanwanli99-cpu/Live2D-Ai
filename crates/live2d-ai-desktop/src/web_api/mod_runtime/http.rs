@@ -232,6 +232,9 @@ fn handle_call(ctx: &ServerContext, id: &str, body: &str) -> Response<Cursor<Vec
 
 /// 只读状态端点（GET /api/v1/mods/runtime，由 mods_routes 前置于它自己的子路由）。
 pub(crate) fn handle_status(ctx: &ServerContext) -> Response<Cursor<Vec<u8>>> {
+    // 先做一次进程存活探测：崩溃/被杀的实例不能继续报 ready（M4 复验要求崩溃可见）。
+    ctx.mod_runtime
+        .mark_exited_if_dead(crate::mod_external::proc_alive);
     json_response(StatusCode(200), &ctx.mod_runtime.status_json())
 }
 

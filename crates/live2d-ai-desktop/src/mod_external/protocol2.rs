@@ -153,6 +153,15 @@ fn start_one(row: &DiscoveredMod, host: &Protocol2Host) -> Result<(), String> {
     }
 }
 
+/// 运行表里的进程是否还活着（`None` = 该 id 不在运行表）。
+///
+/// 给 `GET /api/v1/mods/runtime` 的状态探测用：崩溃 / 被外部杀的实例要能在
+/// 状态里变成 `exited`，而不是继续报 ready。
+pub fn proc_alive(id: &str) -> Option<bool> {
+    let mut guard = running_table().lock().ok()?;
+    guard.get_mut(id).map(|proc| proc.proc.is_alive())
+}
+
 pub fn running_ids() -> Vec<String> {
     running_table()
         .lock()
