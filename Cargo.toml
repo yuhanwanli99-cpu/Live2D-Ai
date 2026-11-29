@@ -12,6 +12,8 @@ members = [
     "crates/l2d-preset",
     "crates/l2d-wasm-demo",
     "crates/live2d-ai-mod-system",
+    # S6（2026-11-28）：宿主 <-> 进程型 Mod 的版本化本机能力协议（协议 2）。
+    "crates/live2d-ai-mod-protocol",
     # rc.4 M3：新 Mod 模板（不注册进 AVAILABLE_MOD_FACTORIES，只作为复制起点 + 活文档）。
     "crates/live2d-ai-mod-template",
     # Wave 3 G 轨（2026-09-14）：导演最小骨架（正文 → 情绪/意图/TTS 建议；只记日志 + state_json，

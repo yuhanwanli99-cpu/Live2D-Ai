@@ -1916,6 +1916,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "live2d-ai-mod-protocol"
+version = "0.8.0-rc.3"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "live2d-ai-mod-system"
 version = "0.8.0-rc.3"
 dependencies = [
