@@ -302,7 +302,8 @@ fn dispatch_chat_wrong_method_returns_405() {
 /// 判据是 mod.rs **生产段**里的调用形状，不是「提到过这个名字」：注释先剥掉
 /// （本仓习惯把「为什么」写进注释，不剥会被自己的说明文字判红）。
 ///
-/// - respond_and_log( 恰好 **13** 次 = 1 处定义 + 12 处调用（2026-11-29 S6 新增两条：
+/// - respond_and_log( 恰好 **13** 次 = 1 处定义 + 12 处调用（**跨 mod.rs +
+///   request_loop.rs**；2026-11-29 S6 新增两条：
 ///   协议 2 HTTP 端点前置分支、POST /api/v1/mods/discovered 的启动门独立线程——后者
 ///   等子进程 hello，不能占住 accept 循环，但出口仍是同一个 respond_and_log，保证
 ///   分级日志不丢；2026-11-27 C9 新增
@@ -322,7 +323,11 @@ fn dispatch_chat_wrong_method_returns_405() {
 /// **零命中同样判红**：那说明判据与源码形状脱节，门禁在空转。
 #[test]
 fn pre_dispatch_responses_go_through_respond_and_log() {
-    let code: String = include_str!("mod.rs")
+    // 2026-11-29（S6）：请求循环自 mod.rs 拆到 request_loop.rs（mod.rs 越过
+    // 1000 行硬门禁）。守卫的判据不变，只是把两个文件一起看：前置路由的
+    // 响应出口仍必须、且只允许是 respond_and_log。
+    let code: String = [include_str!("mod.rs"), include_str!("request_loop.rs")]
+        .join("\n")
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
         .collect::<Vec<_>>()

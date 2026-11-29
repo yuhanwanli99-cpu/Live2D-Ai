@@ -33,6 +33,7 @@ mod registry;
 /// 因此非 Windows 构建允许它们「看起来没被用到」（不是死代码）。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod session;
+mod state;
 mod wiring;
 mod ws;
 

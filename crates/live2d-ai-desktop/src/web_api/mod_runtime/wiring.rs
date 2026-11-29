@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use live2d_ai_mod_system::{HostReadiness, OwnConfigOutcome};
 
-use super::caps::{Capabilities, ConfigPatchOutcome};
+use super::caps::{AppOpenFn, Capabilities, ConfigGetFn, ConfigPatchFn, ConfigPatchOutcome, SayFn};
 use crate::web_api::ServerContext;
 
 /// config.patch 等终态的上限（协议 §2.5：≤2s）。
@@ -42,7 +42,7 @@ pub(crate) fn install_web_capabilities(
 
     // config.get：从当前 mods.json 视图读该 Mod 的 config（缺 = {}）。
     let registry = Arc::clone(&ctx.mod_registry);
-    let config_get: Arc<dyn Fn(&str) -> serde_json::Value + Send + Sync> = Arc::new(move |id| {
+    let config_get: Arc<ConfigGetFn> = Arc::new(move |id| {
         let guard = registry.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .manifest_value()
@@ -55,50 +55,51 @@ pub(crate) fn install_web_capabilities(
 
     // config.patch：宿主单写者 + 账本终态（≤2s）；被拒 / 超时 → config_rejected。
     let writer_for_patch = Arc::clone(writer);
-    let config_patch: Arc<dyn Fn(&str, serde_json::Value) -> ConfigPatchOutcome + Send + Sync> =
-        Arc::new(move |id, patch| {
-            let Some(seq) = writer_for_patch.submit_runtime(id, patch) else {
-                return ConfigPatchOutcome::Rejected(
-                    "上一笔写回尚未落定，或写回服务已停止；请稍后重试".to_string(),
-                );
-            };
-            let deadline = Instant::now() + CONFIG_SETTLE_TIMEOUT;
-            loop {
-                match writer_for_patch.ledger_runtime(id).outcome(seq) {
-                    OwnConfigOutcome::Succeeded => {
-                        let status = writer_for_patch.status_runtime(id);
-                        return ConfigPatchOutcome::Accepted {
-                            seq,
-                            confirmed_version: status.confirmed_version,
-                        };
+    let config_patch: Arc<ConfigPatchFn> = Arc::new(move |id, patch| {
+        let Some(seq) = writer_for_patch.submit_runtime(id, patch) else {
+            return ConfigPatchOutcome::Rejected(
+                "上一笔写回尚未落定，或写回服务已停止；请稍后重试".to_string(),
+            );
+        };
+        let deadline = Instant::now() + CONFIG_SETTLE_TIMEOUT;
+        loop {
+            match writer_for_patch.ledger_runtime(id).outcome(seq) {
+                OwnConfigOutcome::Succeeded => {
+                    let status = writer_for_patch.status_runtime(id);
+                    return ConfigPatchOutcome::Accepted {
+                        seq,
+                        confirmed_version: status.confirmed_version,
+                    };
+                }
+                OwnConfigOutcome::Failed(err) => return ConfigPatchOutcome::Rejected(err),
+                OwnConfigOutcome::InFlight | OwnConfigOutcome::Untraceable => {
+                    if Instant::now() >= deadline {
+                        return ConfigPatchOutcome::Rejected(
+                            "等待写回终态超时（2s），宿主未确认落盘".to_string(),
+                        );
                     }
-                    OwnConfigOutcome::Failed(err) => return ConfigPatchOutcome::Rejected(err),
-                    OwnConfigOutcome::InFlight | OwnConfigOutcome::Untraceable => {
-                        if Instant::now() >= deadline {
-                            return ConfigPatchOutcome::Rejected(
-                                "等待写回终态超时（2s），宿主未确认落盘".to_string(),
-                            );
-                        }
-                        std::thread::sleep(CONFIG_SETTLE_POLL);
-                    }
+                    std::thread::sleep(CONFIG_SETTLE_POLL);
                 }
             }
-        });
+        }
+    });
 
     // app.open_session：端口来自 readiness（bind 成功后才发布）。
     let readiness_for_open = readiness.clone();
-    let app_open_session: Arc<dyn Fn() -> Option<String> + Send + Sync> = Arc::new(move || {
+    let app_open_session: Arc<AppOpenFn> = Arc::new(move || {
         let port = readiness_for_open.try_ready()?.port;
         super::session::open_native_session(port)
     });
 
     // session.say：supervisor 槽位晚绑定（无 supervisor = 不受理，但不是缺能力）。
     let say_slot = ctx.supervisor_slot.clone();
-    let say: Arc<dyn Fn(String) -> bool + Send + Sync> = Arc::new(move |text: String| {
+    let say: Arc<SayFn> = Arc::new(move |text: String| {
         if text.trim().is_empty() {
             return false;
         }
-        say_slot.try_get().is_some_and(|supervisor| supervisor.say(text))
+        say_slot
+            .try_get()
+            .is_some_and(|supervisor| supervisor.say(text))
     });
 
     ctx.mod_runtime.set_capabilities(Capabilities {

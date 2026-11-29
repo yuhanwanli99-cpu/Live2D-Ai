@@ -96,7 +96,6 @@ pub(crate) fn handle_http(
     }
 }
 
-
 /// hello：协议版本与 mod id 校验 → 幂等记 ready → 下发 Welcome。
 fn handle_hello(
     ctx: &ServerContext,
@@ -185,10 +184,7 @@ fn handle_ready(ctx: &ServerContext, token: &str, body: &str) -> Response<Cursor
             "协议 2 Mod 的 ready 上报缺少必需能力（继续记录功能就绪）"
         );
     }
-    if !ctx
-        .mod_runtime
-        .mark_function_ready(token, report.window)
-    {
+    if !ctx.mod_runtime.mark_function_ready(token, report.window) {
         return bad_request("ready 之前必须先完成 hello 握手".to_string());
     }
     tracing::info!(target: "mod", "协议 2 Mod 功能就绪（窗口已可见）");
@@ -239,13 +235,11 @@ pub(crate) fn handle_status(ctx: &ServerContext) -> Response<Cursor<Vec<u8>>> {
     json_response(StatusCode(200), &ctx.mod_runtime.status_json())
 }
 
-
 // ---------------------------------------------------------------- 响应 helper
 
 fn parse_body<T: DeserializeOwned>(body: &str) -> Result<T, Response<Cursor<Vec<u8>>>> {
-    serde_json::from_str::<T>(body).map_err(|err| {
-        bad_request(format!("请求体不是合法的协议 JSON：{err}"))
-    })
+    serde_json::from_str::<T>(body)
+        .map_err(|err| bad_request(format!("请求体不是合法的协议 JSON：{err}")))
 }
 
 fn json_response<T: serde::Serialize>(status: StatusCode, value: &T) -> Response<Cursor<Vec<u8>>> {

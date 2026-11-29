@@ -44,8 +44,8 @@ use serde_json::Value;
 use tiny_http::{Method, Request, Response};
 
 use super::events::EventRing;
-use super::registry::{ConnGuard, ShutdownLatch};
 use super::http::{bearer_token, error_body};
+use super::registry::{ConnGuard, ShutdownLatch};
 use crate::web_api::ServerContext;
 
 /// 事件流路径（协议 §2.6）。
@@ -100,7 +100,6 @@ pub(crate) fn query_token(raw_url: &str) -> Option<String> {
     })
 }
 
-
 /// 处理 GET /api/v1/mod-runtime/events（鉴权 → Origin → 升级 → 派生写线程）。
 ///
 /// 出错时本函数**自己 respond**（含统一请求日志），成功后 request 已被
@@ -113,7 +112,10 @@ pub(crate) fn handle_events_ws(
     raw_url: &str,
 ) {
     if *method != Method::Get {
-        let resp = json_error(405, error_body("method_not_allowed", "事件流仅支持 GET（WS 升级）"));
+        let resp = json_error(
+            405,
+            error_body("method_not_allowed", "事件流仅支持 GET（WS 升级）"),
+        );
         crate::web_api::respond_and_log(request, method, path, "mod.runtime.events", resp);
         return;
     }
@@ -123,32 +125,44 @@ pub(crate) fn handle_events_ws(
         .iter()
         .find(|h| h.field.equiv("Authorization"))
         .map(|h| h.value.as_str().to_string());
-    let token = bearer_token(auth.as_deref())
-        .or_else(|| query_token(raw_url))
-        .and_then(|token| match ctx.mod_runtime.resolve(Some(token.as_str())) {
-            super::registry::Resolve::Active { .. } => Some(token),
-            _ => None,
-        });
+    let token = bearer_token(auth.as_deref()).or_else(|| query_token(raw_url));
+    // 2) 令牌分界：没见过 = 401；见过但实例已停 / 已换代 = 403。
+    match ctx.mod_runtime.resolve(token.as_deref()) {
+        super::registry::Resolve::Active { .. } => {}
+        super::registry::Resolve::Stale => {
+            let resp = json_error(
+                403,
+                error_body(
+                    "host_context_missing",
+                    "该令牌对应的实例已停止或已被新实例取代",
+                ),
+            );
+            crate::web_api::respond_and_log(request, method, path, "mod.runtime.events", resp);
+            return;
+        }
+        super::registry::Resolve::Unauthorized => {
+            let resp = json_error(
+                401,
+                error_body(
+                    "unauthorized",
+                    "缺少或无效的 Bearer 令牌（LIVE2D_MOD_TOKEN）",
+                ),
+            );
+            crate::web_api::respond_and_log(request, method, path, "mod.runtime.events", resp);
+            return;
+        }
+    }
     let Some(token) = token else {
         let resp = json_error(
             401,
-            error_body("unauthorized", "缺少或无效的 Bearer 令牌（LIVE2D_MOD_TOKEN）"),
+            error_body(
+                "unauthorized",
+                "缺少或无效的 Bearer 令牌（LIVE2D_MOD_TOKEN）",
+            ),
         );
         crate::web_api::respond_and_log(request, method, path, "mod.runtime.events", resp);
         return;
     };
-    // 2) 旧令牌（实例已停 / 已换代）→ 403，便于客户端区分「写错」与「换代」。
-    if matches!(
-        ctx.mod_runtime.resolve(Some(token.as_str())),
-        super::registry::Resolve::Stale
-    ) {
-        let resp = json_error(
-            403,
-            error_body("host_context_missing", "该令牌对应的实例已停止或已被新实例取代"),
-        );
-        crate::web_api::respond_and_log(request, method, path, "mod.runtime.events", resp);
-        return;
-    }
     // 3) Origin：带则必须同源；不带 = 本机原生进程（令牌即鉴权边界，见头注）。
     let origin = request
         .headers()
@@ -257,7 +271,6 @@ fn json_error(status: u16, body: Value) -> Response<std::io::Cursor<Vec<u8>>> {
         )
 }
 
-
 // ------------------------------------------------------------ 可测的会话状态机
 
 /// 一条事件流连接的状态机（纯逻辑，不碰 socket；单测直接驱动 initial_frames/tick）。
@@ -303,18 +316,14 @@ impl StreamSession {
 
     /// 首帧序列：snapshot（+ 续接 replay 或 resync）。
     pub(crate) fn initial_frames(&mut self) -> Vec<StreamFrame> {
-        let mut frames = vec![frame(
-            frame_type::SNAPSHOT,
-            to_value(&self.snapshot),
-        )];
+        let mut frames = vec![frame(frame_type::SNAPSHOT, to_value(&self.snapshot))];
         if self.after == 0 {
             // 新进程：快照即全部；后续增量从快照 seq 之后照常推。
             self.cursor = self.snapshot.last_seq;
             return frames;
         }
         let epoch_mismatch = self.epoch != 0 && self.epoch != self.snapshot.epoch;
-        if epoch_mismatch || self.after > self.snapshot.last_seq || !self.ring.covers(self.after)
-        {
+        if epoch_mismatch || self.after > self.snapshot.last_seq || !self.ring.covers(self.after) {
             // 环不覆盖 / 换代：只发 resync（客户端无条件采纳快照，丢弃旧 seq）。
             frames.push(frame(frame_type::RESYNC, to_value(&self.snapshot)));
             self.cursor = self.snapshot.last_seq;
@@ -382,7 +391,6 @@ fn to_value<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
-
 // ------------------------------------------------------------ 连接写线程
 
 fn connection_loop<S>(
@@ -418,10 +426,7 @@ fn connection_loop<S>(
     drop(guard); // 停止流程靠连接计数归零判断 shutdown 帧已发完。
 }
 
-fn write_frames<S>(
-    ws: &mut tungstenite::WebSocket<S>,
-    frames: Vec<StreamFrame>,
-) -> bool
+fn write_frames<S>(ws: &mut tungstenite::WebSocket<S>, frames: Vec<StreamFrame>) -> bool
 where
     S: Read + Write + Send + 'static,
 {
@@ -429,10 +434,7 @@ where
         let Ok(text) = serde_json::to_string(&frame) else {
             continue;
         };
-        if ws
-            .write(tungstenite::Message::Text(text))
-            .is_err()
-        {
+        if ws.write(tungstenite::Message::Text(text)).is_err() {
             return false;
         }
     }

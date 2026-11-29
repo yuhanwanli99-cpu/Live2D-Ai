@@ -746,10 +746,10 @@ fn discovered_select_with_root(
         .reconcile(&desired_spawns(&rows, &selected));
     // S6：协议 2 的实例注册表与**实际绑定端口**（--http-port 0 时也不是 0，
     // 见 start_server 的 security 覆盖）；注入到子进程启动上下文。
-    let protocol2_host = crate::mod_external::Protocol2Host {
-        runtime: std::sync::Arc::clone(&ctx.mod_runtime),
-        port: ctx.security.port,
-    };
+    let protocol2_host = crate::mod_external::Protocol2Host::new(
+        std::sync::Arc::clone(&ctx.mod_runtime),
+        ctx.security.port,
+    );
     let (ext_started, ext_stopped, ext_failed) =
         crate::mod_external::reconcile_protocol(&rows, &selected, &protocol2_host);
     let mut started = report.started;

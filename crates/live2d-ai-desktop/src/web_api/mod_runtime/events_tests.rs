@@ -107,12 +107,21 @@ fn attach_drains_hub_into_ring_without_renumbering() {
         Some("s1".to_string()),
         Some(1),
     );
-    hub.publish(FrontendEventKind::VoiceStarted, 1, Some("s1".to_string()), Some(1));
+    hub.publish(
+        FrontendEventKind::VoiceStarted,
+        1,
+        Some("s1".to_string()),
+        Some(1),
+    );
     let deadline = Instant::now() + Duration::from_secs(2);
     while ring.latest_seq() < 2 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(ring.latest_seq(), 2, "环必须抄到 hub 的全局 seq（不重编号）");
+    assert_eq!(
+        ring.latest_seq(),
+        2,
+        "环必须抄到 hub 的全局 seq（不重编号）"
+    );
     let events = ring.replay_after(0);
     assert_eq!(events[0].seq, 1);
     assert_eq!(events[1].seq, 2);

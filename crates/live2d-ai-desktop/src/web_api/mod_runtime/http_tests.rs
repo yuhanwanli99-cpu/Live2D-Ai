@@ -8,9 +8,7 @@ use std::io::{Cursor, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use live2d_ai_mod_protocol::{
-    PROTOCOL_V2, capability, error_code, method, missing_required,
-};
+use live2d_ai_mod_protocol::{PROTOCOL_V2, capability, error_code, method, missing_required};
 use live2d_ai_mod_system::{
     FrontendEventKind, ModModelCatalog, ModPlayback, ModelCatalog, ModelCatalogEntry,
     PlaybackReading,
@@ -58,9 +56,7 @@ fn hello_body(mod_id: &str, protocol: &str) -> String {
 }
 
 fn spawn_instance(ctx: &ServerContext, id: &str) -> String {
-    ctx.mod_runtime
-        .begin_spawn(id, PROTOCOL_V2)
-        .token
+    ctx.mod_runtime.begin_spawn(id, PROTOCOL_V2).token
 }
 
 fn install_fake_caps(ctx: &ServerContext) {
@@ -69,7 +65,9 @@ fn install_fake_caps(ctx: &ServerContext) {
             playback_active: true,
             mouth_level: Some(0.25),
         })),
-        config_get: Some(Arc::new(|id: &str| json!({"skin": format!("{id}-default")}))),
+        config_get: Some(Arc::new(
+            |id: &str| json!({"skin": format!("{id}-default")}),
+        )),
         model_catalog: Some(ModModelCatalog::new(|| {
             Some(ModelCatalog {
                 root: PathBuf::from("/tmp/models"),
@@ -105,7 +103,12 @@ fn token_of_retired_instance_is_403_host_context_missing() {
     let ctx = ctx();
     let token = spawn_instance(&ctx, "desk-pet");
     ctx.mod_runtime.abort(&token);
-    let response = post(&ctx, HELLO_PATH, Some(&auth(&token)), &hello_body("desk-pet", PROTOCOL_V2));
+    let response = post(
+        &ctx,
+        HELLO_PATH,
+        Some(&auth(&token)),
+        &hello_body("desk-pet", PROTOCOL_V2),
+    );
     assert_eq!(response["error"]["code"], error_code::HOST_CONTEXT_MISSING);
 }
 
@@ -113,7 +116,12 @@ fn token_of_retired_instance_is_403_host_context_missing() {
 fn hello_with_protocol_1_is_409_protocol_incompatible() {
     let ctx = ctx();
     let token = spawn_instance(&ctx, "desk-pet");
-    let response = post(&ctx, HELLO_PATH, Some(&auth(&token)), &hello_body("desk-pet", "1"));
+    let response = post(
+        &ctx,
+        HELLO_PATH,
+        Some(&auth(&token)),
+        &hello_body("desk-pet", "1"),
+    );
     assert_eq!(response["ok"], false);
     assert_eq!(response["error"]["code"], error_code::PROTOCOL_INCOMPATIBLE);
     let message = response["error"]["message"].as_str().unwrap();
@@ -124,9 +132,19 @@ fn hello_with_protocol_1_is_409_protocol_incompatible() {
 fn hello_with_mismatched_mod_id_is_409_bad_request() {
     let ctx = ctx();
     let token = spawn_instance(&ctx, "desk-pet");
-    let response = post(&ctx, HELLO_PATH, Some(&auth(&token)), &hello_body("other-pet", PROTOCOL_V2));
+    let response = post(
+        &ctx,
+        HELLO_PATH,
+        Some(&auth(&token)),
+        &hello_body("other-pet", PROTOCOL_V2),
+    );
     assert_eq!(response["error"]["code"], error_code::BAD_REQUEST);
-    assert!(response["error"]["message"].as_str().unwrap().contains("desk-pet"));
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("desk-pet")
+    );
 }
 
 #[test]
@@ -142,7 +160,12 @@ fn hello_returns_full_welcome_snapshot() {
         Some(7),
     );
     let token = spawn_instance(&ctx, "desk-pet");
-    let welcome = post(&ctx, HELLO_PATH, Some(&auth(&token)), &hello_body("desk-pet", PROTOCOL_V2));
+    let welcome = post(
+        &ctx,
+        HELLO_PATH,
+        Some(&auth(&token)),
+        &hello_body("desk-pet", PROTOCOL_V2),
+    );
     assert_eq!(welcome["protocol"], PROTOCOL_V2);
     assert!(!welcome["host_version"].as_str().unwrap().is_empty());
     assert_eq!(welcome["mod_id"], "desk-pet");
@@ -162,7 +185,13 @@ fn hello_returns_full_welcome_snapshot() {
         .iter()
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
-    assert_eq!(granted, capability::ALL.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(
+        granted,
+        capability::ALL
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+    );
     assert!(missing_required(&granted).is_empty());
 }
 
@@ -170,7 +199,12 @@ fn hello_returns_full_welcome_snapshot() {
 fn hello_is_idempotent_and_does_not_reset_function_ready() {
     let ctx = ctx();
     let token = spawn_instance(&ctx, "desk-pet");
-    let first = post(&ctx, HELLO_PATH, Some(&auth(&token)), &hello_body("desk-pet", PROTOCOL_V2));
+    let first = post(
+        &ctx,
+        HELLO_PATH,
+        Some(&auth(&token)),
+        &hello_body("desk-pet", PROTOCOL_V2),
+    );
     assert_eq!(first["mod_id"], "desk-pet");
     let ready = post(
         &ctx,
@@ -179,7 +213,12 @@ fn hello_is_idempotent_and_does_not_reset_function_ready() {
         &json!({"window": {"opened": true, "width": 300, "height": 400}, "capabilities": capability::ALL}).to_string(),
     );
     assert_eq!(ready["ok"], true);
-    let again = post(&ctx, HELLO_PATH, Some(&auth(&token)), &hello_body("desk-pet", PROTOCOL_V2));
+    let again = post(
+        &ctx,
+        HELLO_PATH,
+        Some(&auth(&token)),
+        &hello_body("desk-pet", PROTOCOL_V2),
+    );
     assert_eq!(again["mod_id"], "desk-pet");
     let row = &ctx.mod_runtime.status_json()["mods"][0];
     assert_eq!(row["function_ready"], true, "重复 hello 不得重置功能就绪");
@@ -204,7 +243,12 @@ fn ready_before_hello_is_409_bad_request() {
 fn ready_after_hello_records_window_and_function_ready() {
     let ctx = ctx();
     let token = spawn_instance(&ctx, "desk-pet");
-    post(&ctx, HELLO_PATH, Some(&auth(&token)), &hello_body("desk-pet", PROTOCOL_V2));
+    post(
+        &ctx,
+        HELLO_PATH,
+        Some(&auth(&token)),
+        &hello_body("desk-pet", PROTOCOL_V2),
+    );
     let response = post(
         &ctx,
         READY_PATH,
@@ -223,24 +267,43 @@ fn ready_after_hello_records_window_and_function_ready() {
 fn error_report_is_visible_and_does_not_kill_instance() {
     let ctx = ctx();
     let token = spawn_instance(&ctx, "desk-pet");
-    post(&ctx, HELLO_PATH, Some(&auth(&token)), &hello_body("desk-pet", PROTOCOL_V2));
+    post(
+        &ctx,
+        HELLO_PATH,
+        Some(&auth(&token)),
+        &hello_body("desk-pet", PROTOCOL_V2),
+    );
     let response = post(
         &ctx,
         ERROR_PATH,
         Some(&auth(&token)),
-        &json!({"code": error_code::WINDOW_FAILED, "message": "创建窗口失败", "retryable": false}).to_string(),
+        &json!({"code": error_code::WINDOW_FAILED, "message": "创建窗口失败", "retryable": false})
+            .to_string(),
     );
     assert_eq!(response["ok"], true);
     let row = &ctx.mod_runtime.status_json()["mods"][0];
-    assert_eq!(row["handshake"], "ready", "error 上报不改变握手阶段（不杀进程）");
-    assert!(row["last_error"].as_str().unwrap().contains("window_failed"));
+    assert_eq!(
+        row["handshake"], "ready",
+        "error 上报不改变握手阶段（不杀进程）"
+    );
+    assert!(
+        row["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("window_failed")
+    );
 }
 
 #[test]
 fn close_report_marks_closed_without_killing() {
     let ctx = ctx();
     let token = spawn_instance(&ctx, "desk-pet");
-    post(&ctx, HELLO_PATH, Some(&auth(&token)), &hello_body("desk-pet", PROTOCOL_V2));
+    post(
+        &ctx,
+        HELLO_PATH,
+        Some(&auth(&token)),
+        &hello_body("desk-pet", PROTOCOL_V2),
+    );
     let response = post(
         &ctx,
         CLOSE_PATH,
@@ -256,7 +319,12 @@ fn close_report_marks_closed_without_killing() {
 fn call_returns_200_with_call_response_and_capability_errors() {
     let ctx = ctx();
     let token = spawn_instance(&ctx, "desk-pet");
-    post(&ctx, HELLO_PATH, Some(&auth(&token)), &hello_body("desk-pet", PROTOCOL_V2));
+    post(
+        &ctx,
+        HELLO_PATH,
+        Some(&auth(&token)),
+        &hello_body("desk-pet", PROTOCOL_V2),
+    );
     // event.snapshot 不依赖注入能力：恒可用（宿主 hub 就是权威）。
     let snapshot = post(
         &ctx,
@@ -276,7 +344,10 @@ fn call_returns_200_with_call_response_and_capability_errors() {
     );
     assert_eq!(unavailable["id"], 8);
     assert_eq!(unavailable["ok"], false);
-    assert_eq!(unavailable["error"]["code"], error_code::CAPABILITY_UNAVAILABLE);
+    assert_eq!(
+        unavailable["error"]["code"],
+        error_code::CAPABILITY_UNAVAILABLE
+    );
     // 未知方法 → unsupported_method。
     let unknown = post(
         &ctx,

@@ -29,17 +29,30 @@ fn token_is_32_hex_and_instance_is_monotonic() {
     let runtime = RuntimeRegistry::new();
     let first = lease(&runtime, "desk-pet");
     assert_eq!(first.token.len(), 32);
-    assert!(first.token.chars().all(|c| c.is_ascii_hexdigit()), "{}", first.token);
+    assert!(
+        first.token.chars().all(|c| c.is_ascii_hexdigit()),
+        "{}",
+        first.token
+    );
     assert_eq!(first.instance, 1);
     // 同一 id 再 spawn：旧令牌立即作废（退休），instance +1。
     let second = lease(&runtime, "desk-pet");
     assert_eq!(second.instance, 2);
     assert_ne!(second.token, first.token);
-    assert!(matches!(runtime.resolve(Some(&first.token)), Resolve::Stale));
-    assert!(matches!(runtime.resolve(Some(&second.token)), Resolve::Active { .. }));
+    assert!(matches!(
+        runtime.resolve(Some(&first.token)),
+        Resolve::Stale
+    ));
+    assert!(matches!(
+        runtime.resolve(Some(&second.token)),
+        Resolve::Active { .. }
+    ));
     // 未知 / 缺令牌 = 401 那一档。
     assert!(matches!(runtime.resolve(None), Resolve::Unauthorized));
-    assert!(matches!(runtime.resolve(Some("deadbeef")), Resolve::Unauthorized));
+    assert!(matches!(
+        runtime.resolve(Some("deadbeef")),
+        Resolve::Unauthorized
+    ));
 }
 
 #[test]
@@ -49,7 +62,8 @@ fn hello_gate_waits_for_mark_ready_without_holding_lock() {
     // 另一个线程等 hello；主线程 mark_ready 必须能拿到锁并唤醒它。
     let wait_runtime = Arc::clone(&runtime);
     let token = lease.token.clone();
-    let waiter = std::thread::spawn(move || wait_runtime.wait_hello(&token, Duration::from_secs(2)));
+    let waiter =
+        std::thread::spawn(move || wait_runtime.wait_hello(&token, Duration::from_secs(2)));
     std::thread::sleep(Duration::from_millis(30));
     runtime.mark_ready(&lease.token, Some(debug_window()));
     assert_eq!(waiter.join().unwrap(), Ok(()));
@@ -66,7 +80,8 @@ fn hello_gate_times_out_and_returns_error_state() {
     // 进程退出 → 等待方拿到具体原因。
     let wait_runtime = Arc::clone(&runtime);
     let token = lease.token.clone();
-    let waiter = std::thread::spawn(move || wait_runtime.wait_hello(&token, Duration::from_secs(2)));
+    let waiter =
+        std::thread::spawn(move || wait_runtime.wait_hello(&token, Duration::from_secs(2)));
     std::thread::sleep(Duration::from_millis(20));
     runtime.process_exited(&lease.token);
     let err = waiter.join().unwrap().unwrap_err();
@@ -125,7 +140,9 @@ fn status_log_tail_keeps_last_20_lines() {
     let runtime = RuntimeRegistry::new();
     let lease = lease(&runtime, "desk-pet");
     let lines = Arc::new(Mutex::new(
-        (1..=25).map(|n| format!("line-{n}")).collect::<Vec<String>>(),
+        (1..=25)
+            .map(|n| format!("line-{n}"))
+            .collect::<Vec<String>>(),
     ));
     runtime.mark_spawned(&lease.token, 4321, Arc::clone(&lines));
     let row = &runtime.status_json()["mods"][0];

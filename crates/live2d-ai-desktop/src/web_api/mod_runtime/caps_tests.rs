@@ -56,7 +56,10 @@ fn capabilities_are_honestly_unavailable_when_not_injected() {
         ),
         (call(3, method::MODEL_CATALOG, json!({})), "model_catalog"),
         (call(4, method::CONFIG_GET, json!({})), "config"),
-        (call(5, method::CONFIG_PATCH, json!({"patch": {"a": 1}})), "config"),
+        (
+            call(5, method::CONFIG_PATCH, json!({"patch": {"a": 1}})),
+            "config",
+        ),
         (call(6, method::APP_OPEN_SESSION, json!({})), "app"),
         (call(7, method::SESSION_SAY, json!({"text": "hi"})), "say"),
     ] {
@@ -156,7 +159,12 @@ fn speech_rejects_bad_container_and_bad_base64_without_upstream() {
     );
     assert_error(&bad_kind, error_code::SPEECH_FAILED);
     assert!(
-        bad_kind.error.as_ref().unwrap().message.starts_with("asr_invalid_input："),
+        bad_kind
+            .error
+            .as_ref()
+            .unwrap()
+            .message
+            .starts_with("asr_invalid_input："),
         "{:?}",
         bad_kind.error
     );
@@ -172,7 +180,12 @@ fn speech_rejects_bad_container_and_bad_base64_without_upstream() {
     );
     assert_error(&bad_base64, error_code::SPEECH_FAILED);
     assert!(
-        bad_base64.error.as_ref().unwrap().message.starts_with("asr_invalid_input：")
+        bad_base64
+            .error
+            .as_ref()
+            .unwrap()
+            .message
+            .starts_with("asr_invalid_input：")
     );
     // 容器类型映射本身也验一次（wav / ogg 都能走到识别）。
     let kinds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -225,7 +238,10 @@ fn model_catalog_maps_root_and_entries() {
     );
     assert!(response.ok, "{response:?}");
     assert_eq!(response.result["root"], "/tmp/assets/models");
-    assert_eq!(response.result["builtin_rel_path"], "bai/runtime/bai.model3.json");
+    assert_eq!(
+        response.result["builtin_rel_path"],
+        "bai/runtime/bai.model3.json"
+    );
     assert_eq!(response.result["entries"][0]["name"], "白");
 
     // 能力在但目录读不到 → model_unavailable（与「没注入」区分）。
@@ -233,7 +249,12 @@ fn model_catalog_maps_root_and_entries() {
         model_catalog: Some(ModModelCatalog::new(|| None)),
         ..Capabilities::default()
     };
-    let response = dispatch_call(&missing, &hub(), "desk-pet", &call(2, method::MODEL_CATALOG, json!({})));
+    let response = dispatch_call(
+        &missing,
+        &hub(),
+        "desk-pet",
+        &call(2, method::MODEL_CATALOG, json!({})),
+    );
     assert_error(&response, error_code::MODEL_UNAVAILABLE);
 }
 
@@ -253,7 +274,12 @@ fn config_get_and_patch_map_results_and_rejection() {
         })),
         ..Capabilities::default()
     };
-    let response = dispatch_call(&caps, &hub(), "desk-pet", &call(1, method::CONFIG_GET, json!({})));
+    let response = dispatch_call(
+        &caps,
+        &hub(),
+        "desk-pet",
+        &call(1, method::CONFIG_GET, json!({})),
+    );
     assert!(response.ok);
     assert_eq!(response.result["config"]["skin"], "desk-pet-skin");
 
@@ -290,7 +316,12 @@ fn app_open_session_maps_url_and_unavailable() {
         app_open_session: Some(Arc::new(|| Some("http://127.0.0.1:1/app/".to_string()))),
         ..Capabilities::default()
     };
-    let response = dispatch_call(&caps, &hub(), "desk-pet", &call(1, method::APP_OPEN_SESSION, json!({})));
+    let response = dispatch_call(
+        &caps,
+        &hub(),
+        "desk-pet",
+        &call(1, method::APP_OPEN_SESSION, json!({})),
+    );
     assert!(response.ok);
     assert_eq!(response.result["opened"], true);
     assert_eq!(response.result["url"], "http://127.0.0.1:1/app/");
@@ -299,7 +330,12 @@ fn app_open_session_maps_url_and_unavailable() {
         app_open_session: Some(Arc::new(|| None)),
         ..Capabilities::default()
     };
-    let response = dispatch_call(&unavailable, &hub(), "desk-pet", &call(2, method::APP_OPEN_SESSION, json!({})));
+    let response = dispatch_call(
+        &unavailable,
+        &hub(),
+        "desk-pet",
+        &call(2, method::APP_OPEN_SESSION, json!({})),
+    );
     assert_error(&response, error_code::APP_UNAVAILABLE);
 }
 
@@ -309,13 +345,28 @@ fn session_say_maps_accepted_flag() {
         say: Some(Arc::new(|text: String| text == "好")),
         ..Capabilities::default()
     };
-    let yes = dispatch_call(&caps, &hub(), "desk-pet", &call(1, method::SESSION_SAY, json!({"text": "好"})));
+    let yes = dispatch_call(
+        &caps,
+        &hub(),
+        "desk-pet",
+        &call(1, method::SESSION_SAY, json!({"text": "好"})),
+    );
     assert!(yes.ok);
     assert_eq!(yes.result["accepted"], true);
-    let no = dispatch_call(&caps, &hub(), "desk-pet", &call(2, method::SESSION_SAY, json!({"text": "不好"})));
+    let no = dispatch_call(
+        &caps,
+        &hub(),
+        "desk-pet",
+        &call(2, method::SESSION_SAY, json!({"text": "不好"})),
+    );
     assert!(no.ok);
     assert_eq!(no.result["accepted"], false);
-    let bad = dispatch_call(&caps, &hub(), "desk-pet", &call(3, method::SESSION_SAY, json!({"text": 1})));
+    let bad = dispatch_call(
+        &caps,
+        &hub(),
+        "desk-pet",
+        &call(3, method::SESSION_SAY, json!({"text": 1})),
+    );
     assert_error(&bad, error_code::BAD_REQUEST);
 }
 
@@ -330,9 +381,19 @@ fn event_snapshot_returns_hub_authority() {
         Some("session-1".to_string()),
         Some(5),
     );
-    hub.publish(FrontendEventKind::VoiceStarted, 3, Some("session-1".to_string()), Some(5));
+    hub.publish(
+        FrontendEventKind::VoiceStarted,
+        3,
+        Some("session-1".to_string()),
+        Some(5),
+    );
     let caps = Capabilities::default();
-    let response = dispatch_call(&caps, &hub, "desk-pet", &call(9, method::EVENT_SNAPSHOT, json!({})));
+    let response = dispatch_call(
+        &caps,
+        &hub,
+        "desk-pet",
+        &call(9, method::EVENT_SNAPSHOT, json!({})),
+    );
     assert!(response.ok, "{response:?}");
     assert_eq!(response.result["last_seq"], 2);
     assert_eq!(response.result["epoch"], 3);

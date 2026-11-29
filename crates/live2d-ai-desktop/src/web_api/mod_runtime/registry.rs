@@ -1,5 +1,13 @@
 //! 协议 2 实例注册表（S6，2026-11-29）。
 //!
+//! # 行数豁免（AGENTS.md「源码 ≤500 行，豁免 ≤1000 需头注理由」）
+//!
+//! 本文件约 530 行（>500、<1000）。理由：实例状态机的**锁内不变量**（令牌 ↔
+//! 实例双向映射、退休表决定 401 还是 403、Condvar 的唤醒时机、连接计数与
+//! shutdown latch 的生命周期）必须放在同一处才看得见「同一把锁管哪些字段」；
+//! 拆成 registry/state/lease 三个文件反而让这些不变量跨越模块边界。测试在
+//! 兄弟文件 `registry_tests.rs`（不计入本文件口径）。
+//!
 //! # 一张表管什么
 //!
 //! 每个协议 2 进程 = **一个实例**：一次性令牌（32 hex）、进程内单调 instance 号、
@@ -27,7 +35,6 @@
 //! 对「时间 + 进程 id + 进程内计数器」做 SipHash，拼出 128 bit / 32 hex。它只保护
 //! 回环端口上的一次性会话令牌，强度足够；**不是**长期凭据。
 
-use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -37,135 +44,15 @@ use serde_json::{Value, json};
 
 use super::caps::Capabilities;
 use super::events::EventRing;
+pub(crate) use super::state::Resolve;
+use super::state::{Handshake, InnerState, Instance, SpawnLease, StreamAccess};
+// ws.rs / http.rs / 测试仍从 registry 路径取这些类型（拆分前的 import 路径不变）。
+pub(crate) use super::state::{ConnGuard, ShutdownLatch};
 
 /// 退休令牌保留数：足够覆盖「停用后旧进程再重试几次」的窗口，又不会无限长。
 const RETIRED_TOKEN_KEEP: usize = 64;
 /// 停止时等待事件流连接退出的轮询步长（上限 2s 由调用方给）。
 const JOIN_POLL: Duration = Duration::from_millis(10);
-
-/// 握手阶段（协议 §3 状态机；对外字符串稳定）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Handshake {
-    /// 进程已拉起，还没 hello。
-    Spawned,
-    /// hello 成功（Welcome 已下发）。
-    Ready,
-    /// 失败（进程退出 / 启动门失败 / 上报错误后需要人工处理）。
-    Error,
-}
-
-impl Handshake {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Handshake::Spawned => "spawned",
-            Handshake::Ready => "ready",
-            Handshake::Error => "error",
-        }
-    }
-}
-
-/// 关停信号：宿主停用 / 卸载本实例前置原因，事件流线程发完 shutdown 帧退出。
-pub(crate) struct ShutdownLatch {
-    reason: Mutex<Option<String>>,
-    cond: Condvar,
-}
-
-impl ShutdownLatch {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            reason: Mutex::new(None),
-            cond: Condvar::new(),
-        })
-    }
-
-    /// 置关停请求（重复置位以第一次为准：原因不该被后来的覆盖）。
-    pub(crate) fn request(&self, reason: &str) {
-        let mut guard = self.reason.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = Some(reason.to_string());
-        }
-        self.cond.notify_all();
-    }
-
-    /// 当前关停原因（None = 继续跑）。
-    pub(crate) fn reason(&self) -> Option<String> {
-        self.reason
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-}
-
-struct Instance {
-    id: String,
-    token: String,
-    instance: u64,
-    pid: u32,
-    protocol: String,
-    handshake: Handshake,
-    function_ready: bool,
-    window: Option<WindowInfo>,
-    last_error: Option<String>,
-    closed: bool,
-    /// 子进程 stdout/stderr 行缓冲（与 ExternalProc 共享的 Arc）。
-    log_tail: Option<Arc<Mutex<Vec<String>>>>,
-    shutdown: Arc<ShutdownLatch>,
-    /// 当前事件流连接数（停止要等它归零 ≤2s，确保 shutdown 帧有机会写出）。
-    conns: Arc<AtomicUsize>,
-}
-
-#[derive(Default)]
-struct InnerState {
-    /// mod id → 实例（一个 id 同时只该有一个实例）。
-    instances: BTreeMap<String, Instance>,
-    /// 活跃令牌 → id。
-    by_token: HashMap<String, String>,
-    /// 退休令牌 → id（停用后仍能回 403 而不是 401）。
-    retired: BTreeMap<String, String>,
-}
-
-/// 令牌解析结果（HTTP / WS 鉴权复用）。
-pub(crate) enum Resolve {
-    /// 活跃实例。
-    Active { id: String },
-    /// 令牌存在但实例已停 / 已换代 → 403。
-    Stale,
-    /// 缺令牌 / 未知令牌 → 401。
-    Unauthorized,
-}
-
-/// 一次 spawn 预订：令牌与 instance 号在**进程拉起之前**分配（env 需要它们）。
-pub(crate) struct SpawnLease {
-    pub(crate) token: String,
-    pub(crate) instance: u64,
-}
-
-/// WS 事件流线程拿到的最小状态（令牌 + 关停信号 + 连接计数）。
-pub(crate) struct StreamAccess {
-    pub(crate) shutdown: Arc<ShutdownLatch>,
-    conns: Arc<AtomicUsize>,
-}
-
-impl StreamAccess {
-    /// 一条连接登记；Drop 时自动减计数（停止流程靠它判断 shutdown 帧发完）。
-    pub(crate) fn register(self) -> ConnGuard {
-        self.conns.fetch_add(1, Ordering::SeqCst);
-        ConnGuard {
-            conns: Arc::clone(&self.conns),
-        }
-    }
-}
-
-/// 事件流连接计数守卫。
-pub(crate) struct ConnGuard {
-    conns: Arc<AtomicUsize>,
-}
-
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        self.conns.fetch_sub(1, Ordering::SeqCst);
-    }
-}
 
 /// 协议 2 运行时注册表（ServerContext 上一个 Arc；全进程共享）。
 pub(crate) struct RuntimeRegistry {
@@ -208,10 +95,7 @@ impl RuntimeRegistry {
 
     /// 当前能力快照（每次请求 clone 一份，调用期间不持锁）。
     pub(crate) fn capabilities(&self) -> Capabilities {
-        self.caps
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.caps.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// 预订一次 spawn：分配令牌与 instance 号（同 id 旧实例立即作废）。
@@ -223,8 +107,7 @@ impl RuntimeRegistry {
         }
         let token = loop {
             let candidate = generate_token();
-            if !inner.by_token.contains_key(&candidate) && !inner.retired.contains_key(&candidate)
-            {
+            if !inner.by_token.contains_key(&candidate) && !inner.retired.contains_key(&candidate) {
                 break candidate;
             }
         };
@@ -256,12 +139,7 @@ impl RuntimeRegistry {
     }
 
     /// spawn 成功后补 pid 与日志缓冲（status 的 log_tail 来源）。
-    pub(crate) fn mark_spawned(
-        &self,
-        token: &str,
-        pid: u32,
-        log_tail: Arc<Mutex<Vec<String>>>,
-    ) {
+    pub(crate) fn mark_spawned(&self, token: &str, pid: u32, log_tail: Arc<Mutex<Vec<String>>>) {
         let mut inner = self.lock();
         if let Some(inst) = instance_mut(&mut inner, token) {
             inst.pid = pid;

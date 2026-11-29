@@ -93,10 +93,7 @@ mod tests {
             pick_program(dir, |path| path == launcher || path == desktop),
             Some(launcher.clone())
         );
-        assert_eq!(
-            pick_program(dir, |path| path == desktop),
-            Some(desktop)
-        );
+        assert_eq!(pick_program(dir, |path| path == desktop), Some(desktop));
         assert_eq!(pick_program(dir, |_| false), None);
     }
 
@@ -104,7 +101,11 @@ mod tests {
     fn session_args_match_flutter_launcher() {
         assert_eq!(
             session_args(18080),
-            vec!["--session".to_string(), "--port".to_string(), "18080".to_string()]
+            vec![
+                "--session".to_string(),
+                "--port".to_string(),
+                "18080".to_string()
+            ]
         );
         // 端口 0 = 未绑定：不拉起（否则会连到一个不存在的端口）。
         assert_eq!(open_native_session(0), None);

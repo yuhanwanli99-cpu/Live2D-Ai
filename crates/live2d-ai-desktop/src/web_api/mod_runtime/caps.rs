@@ -30,6 +30,15 @@ use serde_json::{Value, json};
 
 use super::events::snapshot_info;
 
+/// config.get 注入签名（read 当前 mods.<id>.config）。
+pub(crate) type ConfigGetFn = dyn Fn(&str) -> Value + Send + Sync;
+/// config.patch 注入签名（写回 + 同步等终态 ≤2s）。
+pub(crate) type ConfigPatchFn = dyn Fn(&str, Value) -> ConfigPatchOutcome + Send + Sync;
+/// 原生会话拉起签名。
+pub(crate) type AppOpenFn = dyn Fn() -> Option<String> + Send + Sync;
+/// 主链 say 签名（返回是否受理）。
+pub(crate) type SayFn = dyn Fn(String) -> bool + Send + Sync;
+
 /// 宿主注入的协议 2 能力集（缺省全 None = 全部 capability_unavailable）。
 ///
 /// 全部是可克隆的句柄（Mod system 能力 / Arc 闭包），调用期间不持注册表锁。
@@ -39,13 +48,13 @@ pub(crate) struct Capabilities {
     pub(crate) speech: Option<ModSpeechRecognizer>,
     pub(crate) model_catalog: Option<ModModelCatalog>,
     /// 读 mods.<id>.config（缺 = 空对象）；读不到不影响其它字段。
-    pub(crate) config_get: Option<Arc<dyn Fn(&str) -> Value + Send + Sync>>,
+    pub(crate) config_get: Option<Arc<ConfigGetFn>>,
     /// 写 mods.<id>.config 字段 patch；同步等终态由实现负责（≤2s）。
-    pub(crate) config_patch: Option<Arc<dyn Fn(&str, Value) -> ConfigPatchOutcome + Send + Sync>>,
+    pub(crate) config_patch: Option<Arc<ConfigPatchFn>>,
     /// 拉起原生会话；Some(url) = 已拉起，None = 本平台/本环境做不到。
-    pub(crate) app_open_session: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    pub(crate) app_open_session: Option<Arc<AppOpenFn>>,
     /// 文本 → 主链 say；返回是否受理。
-    pub(crate) say: Option<Arc<dyn Fn(String) -> bool + Send + Sync>>,
+    pub(crate) say: Option<Arc<SayFn>>,
 }
 
 /// config.patch 的同步终态（OwnConfigWriter 的账本判定的结果）。
@@ -63,7 +72,6 @@ struct SpeechParams {
     audio_base64: String,
     kind: String,
 }
-
 
 /// 执行一次能力调用，返回协议响应（恒 ok 外壳；方法级失败在 error）。
 ///
@@ -115,9 +123,7 @@ pub(crate) fn playback_snapshot_reading(playback: &ModPlayback) -> PlaybackSnaps
 }
 
 /// 模型目录 → 协议目录（Welcome 与 model.catalog 共用同一份映射）。
-pub(crate) fn model_catalog_info(
-    snapshot: live2d_ai_mod_system::ModelCatalog,
-) -> ModelCatalogInfo {
+pub(crate) fn model_catalog_info(snapshot: live2d_ai_mod_system::ModelCatalog) -> ModelCatalogInfo {
     ModelCatalogInfo {
         root: snapshot.root.to_string_lossy().into_owned(),
         builtin_rel_path: snapshot.builtin_rel_path,
@@ -163,7 +169,6 @@ fn speech_recognize(caps: &Capabilities, params: &Value) -> Result<Value, Protoc
     }
 }
 
-
 fn model_catalog(caps: &Capabilities) -> Result<Value, ProtocolError> {
     let Some(catalog) = caps.model_catalog.as_ref() else {
         return Err(unavailable("model_catalog"));
@@ -184,11 +189,7 @@ fn config_get(caps: &Capabilities, mod_id: &str) -> Result<Value, ProtocolError>
     Ok(json!({ "config": get(mod_id) }))
 }
 
-fn config_patch(
-    caps: &Capabilities,
-    mod_id: &str,
-    params: &Value,
-) -> Result<Value, ProtocolError> {
+fn config_patch(caps: &Capabilities, mod_id: &str, params: &Value) -> Result<Value, ProtocolError> {
     let patch = params
         .get("patch")
         .cloned()

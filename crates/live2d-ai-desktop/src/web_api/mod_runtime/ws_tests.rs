@@ -37,13 +37,17 @@ fn snapshot(last_seq: u64, epoch: u64) -> FrontendSnapshotInfo {
 /// 建一个带实例的运行时（拿 shutdown latch 与事件环）。
 fn runtime_parts() -> (
     std::sync::Arc<RuntimeRegistry>,
-    std::sync::Arc<super::super::registry::ShutdownLatch>,
+    std::sync::Arc<super::super::state::ShutdownLatch>,
     std::sync::Arc<super::super::events::EventRing>,
 ) {
     let runtime = RuntimeRegistry::new();
     let lease = runtime.begin_spawn("desk-pet", live2d_ai_mod_protocol::PROTOCOL_V2);
     let access = runtime.stream_access(&lease.token).expect("活跃实例");
-    (std::sync::Arc::clone(&runtime), access.shutdown, runtime.event_ring())
+    (
+        std::sync::Arc::clone(&runtime),
+        access.shutdown,
+        runtime.event_ring(),
+    )
 }
 
 #[test]
@@ -71,15 +75,7 @@ fn query_parser_reads_after_epoch_and_token() {
 fn after_zero_sends_snapshot_then_live_only() {
     let (_runtime, shutdown, ring) = runtime_parts();
     let now = Instant::now();
-    let mut session = StreamSession::new(
-        ring.clone(),
-        snapshot(0, 1),
-        0,
-        0,
-        shutdown,
-        None,
-        now,
-    );
+    let mut session = StreamSession::new(ring.clone(), snapshot(0, 1), 0, 0, shutdown, None, now);
     let frames = session.initial_frames();
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].frame_type, frame_type::SNAPSHOT);
@@ -102,15 +98,7 @@ fn after_n_replays_ring_without_duplicates() {
         ring.push(&event(seq));
     }
     let now = Instant::now();
-    let mut session = StreamSession::new(
-        ring.clone(),
-        snapshot(8, 1),
-        3,
-        1,
-        shutdown,
-        None,
-        now,
-    );
+    let mut session = StreamSession::new(ring.clone(), snapshot(8, 1), 3, 1, shutdown, None, now);
     let frames = session.initial_frames();
     assert_eq!(frames[0].frame_type, frame_type::SNAPSHOT);
     let replayed: Vec<u64> = frames
@@ -122,7 +110,8 @@ fn after_n_replays_ring_without_duplicates() {
     // 再 tick：不得重复发 ≤ cursor 事件。
     let tick = session.tick(now + Duration::from_millis(33));
     assert!(
-        tick.iter().all(|frame| frame.frame_type != frame_type::EVENT),
+        tick.iter()
+            .all(|frame| frame.frame_type != frame_type::EVENT),
         "续接后 tick 不得重发旧事件：{tick:?}"
     );
     // 新事件照常来。
@@ -144,20 +133,14 @@ fn gap_in_ring_requests_resync_instead_of_partial_replay() {
         ring.push(&event(seq));
     }
     let now = Instant::now();
-    let mut session = StreamSession::new(
-        ring.clone(),
-        snapshot(8, 1),
-        2,
-        1,
-        shutdown,
-        None,
-        now,
-    );
+    let mut session = StreamSession::new(ring.clone(), snapshot(8, 1), 2, 1, shutdown, None, now);
     let frames = session.initial_frames();
     assert_eq!(frames[0].frame_type, frame_type::SNAPSHOT);
     assert_eq!(frames[1].frame_type, frame_type::RESYNC);
     assert!(
-        frames.iter().all(|frame| frame.frame_type != frame_type::EVENT),
+        frames
+            .iter()
+            .all(|frame| frame.frame_type != frame_type::EVENT),
         "缺口时不得补发半截事件"
     );
 }
@@ -179,7 +162,11 @@ fn epoch_mismatch_and_ahead_after_request_resync() {
         now,
     );
     let frames = epoch_session.initial_frames();
-    assert!(frames.iter().any(|frame| frame.frame_type == frame_type::RESYNC));
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame.frame_type == frame_type::RESYNC)
+    );
 
     let (_runtime2, shutdown2, ring2) = runtime_parts();
     for seq in 1..=3 {
@@ -195,7 +182,11 @@ fn epoch_mismatch_and_ahead_after_request_resync() {
         now,
     );
     let frames = ahead.initial_frames();
-    assert!(frames.iter().any(|frame| frame.frame_type == frame_type::RESYNC));
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame.frame_type == frame_type::RESYNC)
+    );
 }
 
 #[test]
@@ -206,15 +197,7 @@ fn playback_is_30hz_with_100ms_keepalive() {
         mouth_level: Some(0.5),
     });
     let now = Instant::now();
-    let mut session = StreamSession::new(
-        ring,
-        snapshot(0, 1),
-        0,
-        0,
-        shutdown,
-        Some(playback),
-        now,
-    );
+    let mut session = StreamSession::new(ring, snapshot(0, 1), 0, 0, shutdown, Some(playback), now);
     assert!(session.initial_frames().len() == 1);
     // 第一个 tick：值从 None → Some，必发。
     let first = session.tick(now + Duration::from_millis(33));
