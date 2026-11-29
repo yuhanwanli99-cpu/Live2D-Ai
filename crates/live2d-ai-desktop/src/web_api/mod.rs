@@ -38,6 +38,10 @@
 //! - `GET /api/v1/logs/levels`（dev_mode=true） → `logs.levels`
 //! - `GET / POST / PATCH / DELETE /api/v1/models*` → `models`（D3 落地，2026-08-28）
 //! - `GET /ws/runtime` / `GET /ws/state` → WS 升级（独立处理，不经 dispatch）
+//! - `GET /api/v1/mod-runtime/events` → 协议 2 事件流 WS 升级（S6，Bearer 令牌）
+//! - `POST /api/v1/mod-runtime/{hello,ready,error,close,call}` → 协议 2 端点
+//!   （S6，Bearer 令牌；前置于 dispatch，见 [`mod_runtime`]）
+//! - `GET /api/v1/mods/runtime` → 协议 2 实例只读状态（S6，见 mod_runtime）
 //! - 其它（scripts）→ `not_implemented`（501；D4 填）
 //!
 //! 2026-09-11 用户裁决：「LLM 不暴露任何工具，只做对话」+「从前后端抹去相关
@@ -186,6 +190,9 @@ pub mod file_watcher;
 /// 通用前端宿主能力的宿主侧装配（desk-pet 拆分 M1，2026-11-21）。
 /// 契约类型在 mod-system；这里只做实现拼装，`cli_entry` 注入 HostChannels。
 pub(crate) mod mod_capabilities;
+/// S6（2026-11-29）：进程型 Mod 能力协议的宿主运行时（实例注册表 /
+/// /api/v1/mod-runtime/* HTTP 端点 / 事件流 WS / GET /api/v1/mods/runtime）。
+pub(crate) mod mod_runtime;
 
 // S6（2026-11-25）：`POST /api/v1/desk-pet/mode` 这条**专用路由**已删除。
 //
@@ -418,6 +425,13 @@ pub struct ServerContext {
     ///（与 `broadcaster` 同款处理）：supervisor 换代后前端订阅不需要重订。
     /// 无订阅者时 publish 接近 no-op。
     pub frontend_events_hub: std::sync::Arc<live2d_ai_mod_system::FrontendEventHub>,
+    /// S6（2026-11-29）：协议 2 实例注册表（令牌 → 实例 / 事件环 / 能力）。
+    ///
+    /// 缺省空注册表：没有协议 2 实例时端点一律 401；cli_entry 装配宿主能力
+    /// （playback / speech / 模型目录 / own_config / say / 原生会话）后
+    /// /hello 与 /call 才有真实语义。事件环订阅 `frontend_events_hub`，
+    /// 因此构造与 with_frontend_events_hub 两处都要 attach。
+    pub mod_runtime: std::sync::Arc<crate::web_api::mod_runtime::RuntimeRegistry>,
     /// M1R：Playback 能力源的晚绑定持有者。
     ///
     /// 启动装配与 PATCH 动态装配成功后都往这里 `set` 读数源；
@@ -445,6 +459,12 @@ impl ServerContext {
         config_path: String,
         dev_mode_override: Option<bool>,
     ) -> Self {
+        // M1：空 hub（无订阅者 = publish no-op）；cli_entry 装配真实通道。
+        let frontend_events_hub =
+            std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::new());
+        // S6：协议 2 事件环订阅同一个 hub（缺省无协议 2 实例 = 环空转）。
+        let mod_runtime = crate::web_api::mod_runtime::RuntimeRegistry::new();
+        mod_runtime.attach_hub(std::sync::Arc::clone(&frontend_events_hub));
         Self {
             status_ctx: Arc::new(StatusContext::new(settings, config_path, dev_mode_override)),
             capabilities_ctx: Arc::new(CapabilitiesContext::new()),
@@ -459,8 +479,9 @@ impl ServerContext {
             playback_gate: Arc::new(crate::web_api::playback_gate::PlaybackGate::new()),
             // M1：缺省 disabled；cli_entry 装配真实通道（见 with_readiness_signal）。
             readiness_signal: live2d_ai_mod_system::HostReadinessSignal::disabled(),
-            // M1：空 hub（无订阅者 = publish no-op）；cli_entry 装配真实通道。
-            frontend_events_hub: std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::new()),
+            frontend_events_hub,
+            // S6：协议 2 实例注册表（缺省空；cli_entry 装配能力）。
+            mod_runtime,
             // M1R：空持有者；装配路径（启动 / PATCH 动态）成功后 set 读数源。
             playback_source: crate::web_api::mod_capabilities::PlaybackSource::new(),
             // M1R4R-5：显式停止状态（停止流程在回收 supervisor **之前**置位）。
@@ -512,6 +533,8 @@ impl ServerContext {
         mut self,
         hub: std::sync::Arc<live2d_ai_mod_system::FrontendEventHub>,
     ) -> Self {
+        // S6：协议 2 事件环跟同一个 hub（换 hub = 环换代，旧抄写线程自行退出）。
+        self.mod_runtime.attach_hub(std::sync::Arc::clone(&hub));
         self.frontend_events_hub = hub;
         self
     }
@@ -741,6 +764,13 @@ pub fn run_request_loop(server: tiny_http::Server, ctx: ServerContext) {
         // 两者必须分开：路由是精确匹配，看见 `?limit=200` 就会掉进 501。
         let raw_url = request.url().to_string();
         let path = strip_query(&raw_url).to_string();
+        // S6（2026-11-29）：协议 2 事件流 WS——令牌 / Origin / 升级全在
+        // mod_runtime::ws 内完成；出错时它自己 respond 并走统一请求日志。
+        // 单独分支（不进 is_ws_path）：那是浏览器同源 WS 前门，语义不同。
+        if method == Method::Get && path == crate::web_api::mod_runtime::WS_PATH {
+            crate::web_api::mod_runtime::handle_events_ws(request, &method, &path, &ctx, &raw_url);
+            continue;
+        }
         if crate::web_api::ws::is_ws_path(&path) {
             if method == Method::Get {
                 // **D-P0B**：Origin 校验**先于** handle_ws_request——这样
@@ -831,6 +861,52 @@ pub fn run_request_loop(server: tiny_http::Server, ctx: ServerContext) {
             continue;
         }
         let body_str = read_body_from_request(&mut request);
+        // S6（2026-11-29）：协议 2 HTTP 端点（Bearer 令牌，见 mod_runtime::http
+        // 头注；前置于 dispatch，不进浏览器同源 API 面）。
+        if crate::web_api::mod_runtime::is_http_path(&path) {
+            let resp = crate::web_api::mod_runtime::handle_http(
+                &ctx,
+                &method,
+                &path,
+                auth_header.as_deref(),
+                &body_str,
+            );
+            respond_and_log(request, &method, &path, "mod.runtime", resp);
+            continue;
+        }
+        // S6：POST /api/v1/mods/discovered 的协议 2 启动门要等子进程 hello
+        //（HTTP 回调）。若在 accept 循环里同步等，hello 请求永远进不来 →
+        // 必然超时。故本请求交给独立线程处理并 respond，主循环继续收 hello /
+        // ready。协议 1 的启动 / 停止行为不变（只是从另一条线程回同一个响应）。
+        if method == Method::Post && path == crate::web_api::mods_routes::MODS_DISCOVERED_PATH {
+            let ctx_for = ctx.clone();
+            let body = body_str;
+            let origin = origin.clone();
+            let content_type = content_type.clone();
+            let method_for_log = method.clone();
+            let path_for_log = path.clone();
+            let spawned = std::thread::Builder::new()
+                .name("mods-discovered".to_string())
+                .spawn(move || {
+                    let resp = crate::web_api::mods_routes::handle_discovered_select(
+                        &ctx_for,
+                        &body,
+                        origin.as_deref(),
+                        content_type.as_deref(),
+                    );
+                    crate::web_api::respond_and_log(
+                        request,
+                        &method_for_log,
+                        &path_for_log,
+                        "mods.discovered",
+                        resp,
+                    );
+                });
+            if let Err(err) = spawned {
+                tracing::error!(target: "mod", "discovered 处理线程启动失败：{err}");
+            }
+            continue;
+        }
         // 0.4.6：A2A 前置路由经 `mod_front_routes` 编译期分派——缺省树是未挂载
         // 存根（两条路径都 404 `mod_disabled`，同步 respond）；打包树是真实宿主门
         // （GET card 在循环内直答，POST 派生工作线程等上游，见 packed_mods::a2a）。

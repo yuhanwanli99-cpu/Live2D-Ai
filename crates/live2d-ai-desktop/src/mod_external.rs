@@ -20,7 +20,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use live2d_ai_mod_protocol as protocol;
+
 use crate::mods_scan::DiscoveredMod;
+/// 协议 2 实例注册表（停用要先发 shutdown 帧再 kill，令牌在注册表里）。
+use crate::web_api::mod_runtime::RuntimeRegistry;
 
 /// 按已扫描的行把缺依赖和版本不符标成不可选。不启动任何程序。
 pub fn apply_dependency_gates(rows: &mut [DiscoveredMod]) {
@@ -276,18 +280,47 @@ fn copy_dir(src: &Path, dest: &Path) -> Result<(), String> {
 }
 
 /// 宿主进程里已经握手成功的 schema 2 进程。正式二进制从发现接口调用这里。
-fn running_table() -> &'static Mutex<HashMap<String, ExternalProc>> {
-    static TABLE: std::sync::OnceLock<Mutex<HashMap<String, ExternalProc>>> =
+///
+/// 协议 2 的条目额外记令牌与注册表：停用 / 卸载时要**先发 shutdown 帧、
+/// 等 ≤2s 再 kill**（协议 §3），令牌随之作废。
+struct RunningProc {
+    proc: ExternalProc,
+    token: Option<String>,
+    runtime: Option<Arc<RuntimeRegistry>>,
+}
+
+fn running_table() -> &'static Mutex<HashMap<String, RunningProc>> {
+    static TABLE: std::sync::OnceLock<Mutex<HashMap<String, RunningProc>>> =
         std::sync::OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 勾选里的 schema 2 包：创建进程后要见到 `READY` 才记入已启动。
+/// 协议 2 启动门需要的宿主侧上下文（真实端口 + 实例注册表）。
+///
+/// 从 ServerContext 现取：ctx.mod_runtime + ctx.security.port（bind 后的
+/// 实际端口，--http-port 0 时也不是 0）。
+pub struct Protocol2Host {
+    pub runtime: Arc<RuntimeRegistry>,
+    pub port: u16,
+}
+
+/// 协议 1 的 READY 等待上限（既有语义，逐字不变）。
+const READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// 协议 2 的 hello 握手等待上限（协议 §3：与 READY 各自 5s）。
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 勾选里的 schema 2 包：创建进程后要见到 READY 才记入已启动。
+///
+/// 协议 1：只等 stdout READY（pull 路径逐字不变）。
+/// 协议 2：READY 之后还要等 hello 握手（两者都过才进 started[]，否则 kill、
+/// 清理实例、进 failed[].reason）。不支持的协议串在 spawn **之前**拒绝，
+/// 原因用协议 crate 的 incompatible_message。
 ///
 /// 不再勾选的、本进程起过的那些包在这里结束。schema 1 不进这张表。
 pub fn reconcile_protocol(
     rows: &[DiscoveredMod],
     selected: &[String],
+    host: &Protocol2Host,
 ) -> (Vec<String>, Vec<String>, Vec<(String, String)>) {
     let mut started = Vec::new();
     let mut stopped = Vec::new();
@@ -303,13 +336,18 @@ pub fn reconcile_protocol(
         .collect();
     let wanted_ids: Vec<String> = wanted.iter().map(|row| row.id.clone()).collect();
     // 2026-11-28（验收修复）：先回收**已经退出**的进程槽。
-    // 原来 running_table 只看 id 在不在表里，子进程退出后仍被当成「运行中」，
-    // 于是再次勾选不会重启（HTTP 200 但进程不见了）。
+    // 协议 2：进程退出要同步进实例状态（handshake=error + 原因），
+    // GET /api/v1/mods/runtime 才看得见「进程没了」。
     if let Ok(mut guard) = running_table().lock() {
-        guard.retain(|id, proc| {
-            if proc.is_alive() {
+        guard.retain(|id, running| {
+            if running.proc.is_alive() {
                 true
             } else {
+                if let (Some(token), Some(runtime)) =
+                    (running.token.as_deref(), running.runtime.as_ref())
+                {
+                    runtime.process_exited(token);
+                }
                 tracing::info!(target: "mod", mod_id = %id, "外置 Mod 进程已退出，回收运行槽");
                 false
             }
@@ -325,15 +363,24 @@ pub fn reconcile_protocol(
         if running_ids().iter().any(|id| id == &row.id) {
             continue;
         }
-        let Some(program) = row.program.as_ref() else {
-            continue;
-        };
-        match start_ready(&row.id, program, &row.dir) {
+        match start_one(row, host) {
             Ok(()) => started.push(row.id.clone()),
             Err(err) => failed.push((row.id.clone(), err)),
         }
     }
     (started, stopped, failed)
+}
+
+/// 按清单协议串分流：1 = 基础进程包（逐字不变），2 = 能力协议。
+fn start_one(row: &DiscoveredMod, host: &Protocol2Host) -> Result<(), String> {
+    let Some(program) = row.program.as_ref() else {
+        return Err("清单没有可执行入口".to_string());
+    };
+    match row.protocol.as_str() {
+        protocol::PROTOCOL_V1 => start_ready_v1(&row.id, program, &row.dir),
+        protocol::PROTOCOL_V2 => start_ready_v2(&row.id, &row.version, program, &row.dir, host),
+        other => Err(protocol::incompatible_message(other)),
+    }
 }
 
 pub fn running_ids() -> Vec<String> {
@@ -344,25 +391,137 @@ pub fn running_ids() -> Vec<String> {
 }
 
 pub fn stop_installed(id: &str) -> bool {
-    running_table()
+    let running = running_table()
         .lock()
         .ok()
-        .and_then(|mut guard| guard.remove(id))
-        .is_some()
+        .and_then(|mut guard| guard.remove(id));
+    let Some(running) = running else {
+        return false;
+    };
+    if let (Some(token), Some(runtime)) = (running.token.as_deref(), running.runtime.as_ref()) {
+        // 协议 §3：先发 WS shutdown 帧，等连接退出 ≤2s，再 kill。
+        runtime.request_shutdown(token, "host_stop");
+        if !runtime.wait_streams_closed(token, Duration::from_secs(2)) {
+            tracing::warn!(
+                target: "mod",
+                mod_id = %id,
+                "事件流连接未在 2s 内退出，直接 kill 进程"
+            );
+        }
+        runtime.finish_shutdown(token);
+    }
+    // Drop ExternalProc → kill + wait（协议 1 的停止路径逐字不变）。
+    drop(running);
+    true
 }
 
-fn start_ready(id: &str, program: &Path, dir: &Path) -> Result<(), String> {
+/// 协议 1：spawn + 等 stdout READY（逐字保持既有行为）。
+fn start_ready_v1(id: &str, program: &Path, dir: &Path) -> Result<(), String> {
     let mut proc = ExternalProc::spawn(program, dir)?;
-    match proc.wait_ready(Duration::from_secs(5)) {
+    match proc.wait_ready(READY_TIMEOUT) {
         Handshake::Ready => {
             if let Ok(mut guard) = running_table().lock() {
-                guard.insert(id.to_string(), proc);
+                guard.insert(
+                    id.to_string(),
+                    RunningProc {
+                        proc,
+                        token: None,
+                        runtime: None,
+                    },
+                );
             }
             Ok(())
         }
         Handshake::Failed(message) => Err(message),
         Handshake::Starting => Err("时限内没有 READY".to_string()),
     }
+}
+
+/// 协议 2：注入启动上下文 → spawn → READY(5s) 与 hello(5s) 双门。
+///
+/// 失败路径统一 **kill + 清理实例**：不把半启动的进程或令牌留在运行表里
+///（否则下次勾选会被「已在运行」挡住，或者旧令牌还能打端点）。
+fn start_ready_v2(
+    id: &str,
+    version: &str,
+    program: &Path,
+    dir: &Path,
+    host: &Protocol2Host,
+) -> Result<(), String> {
+    if host.port == 0 {
+        return Err("宿主 HTTP 端口尚未绑定，拒绝注入启动上下文".to_string());
+    }
+    let lease = host.runtime.begin_spawn(id, protocol::PROTOCOL_V2);
+    let context = protocol::LaunchContext {
+        host_url: format!("http://127.0.0.1:{}", host.port),
+        token: lease.token.clone(),
+        mod_id: id.to_string(),
+        mod_version: version.to_string(),
+        protocol: protocol::PROTOCOL_V2.to_string(),
+        instance: lease.instance,
+    };
+    let mut proc = match ExternalProc::spawn_with_env(program, dir, &launch_env(&context)) {
+        Ok(proc) => proc,
+        Err(err) => {
+            host.runtime.abort(&lease.token);
+            return Err(err);
+        }
+    };
+    host.runtime
+        .mark_spawned(&lease.token, proc.pid(), proc.log_sink());
+    match proc.wait_ready(READY_TIMEOUT) {
+        Handshake::Ready => {}
+        Handshake::Failed(message) => {
+            proc.stop();
+            host.runtime.abort(&lease.token);
+            return Err(format!("handshake_timeout：READY 门未通过（{message}）"));
+        }
+        Handshake::Starting => {
+            proc.stop();
+            host.runtime.abort(&lease.token);
+            return Err("handshake_timeout：READY 门未通过（时限内没有 READY）".to_string());
+        }
+    }
+    if let Err(reason) = host.runtime.wait_hello(&lease.token, HELLO_TIMEOUT) {
+        proc.stop();
+        host.runtime.abort(&lease.token);
+        return Err(format!("handshake_timeout：hello 门未通过（{reason}）"));
+    }
+    if let Ok(mut guard) = running_table().lock() {
+        guard.insert(
+            id.to_string(),
+            RunningProc {
+                proc,
+                token: Some(lease.token),
+                runtime: Some(Arc::clone(&host.runtime)),
+            },
+        );
+    }
+    Ok(())
+}
+
+/// 协议 2 启动上下文 → 环境变量（纯函数：单测钉住六个变量名与取值）。
+pub fn launch_env(context: &protocol::LaunchContext) -> Vec<(String, String)> {
+    vec![
+        (
+            protocol::env::HOST_URL.to_string(),
+            context.host_url.clone(),
+        ),
+        (protocol::env::TOKEN.to_string(), context.token.clone()),
+        (protocol::env::MOD_ID.to_string(), context.mod_id.clone()),
+        (
+            protocol::env::MOD_VERSION.to_string(),
+            context.mod_version.clone(),
+        ),
+        (
+            protocol::env::PROTOCOL.to_string(),
+            context.protocol.clone(),
+        ),
+        (
+            protocol::env::INSTANCE.to_string(),
+            context.instance.to_string(),
+        ),
+    ]
 }
 
 /// 握手结果。`Starting` 表示进程已创建但还没有 `READY`。
@@ -382,13 +541,28 @@ pub struct ExternalProc {
 impl ExternalProc {
     /// 启动清单里的程序。不等待就绪。
     pub fn spawn(program: &Path, dir: &Path) -> Result<Self, String> {
-        let mut child = Command::new(program)
+        Self::spawn_with_env(program, dir, &[])
+    }
+
+    /// 启动程序并**追加**注入环境变量（协议 2 的启动上下文；协议 1 传空表）。
+    ///
+    /// 其余环境继承宿主进程：Mod 需要 PATH / TEMP 等系统变量才能跑；
+    /// 这里只追加六个 LIVE2D_MOD_* 变量，不覆盖系统变量。
+    pub fn spawn_with_env(
+        program: &Path,
+        dir: &Path,
+        envs: &[(String, String)],
+    ) -> Result<Self, String> {
+        let mut command = Command::new(program);
+        command
             .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("启动失败：{e}"))?;
+            .stderr(Stdio::piped());
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().map_err(|e| format!("启动失败：{e}"))?;
         let lines = Arc::new(Mutex::new(Vec::new()));
         if let Some(out) = child.stdout.take() {
             let sink = Arc::clone(&lines);
@@ -413,6 +587,16 @@ impl ExternalProc {
             });
         }
         Ok(Self { child, lines })
+    }
+
+    /// 子进程 pid（协议 2 启动上下文 / 状态端点用；协议 1 不读它）。
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// stdout/stderr 行缓冲句柄（status 的 log_tail 读同一份；协议 1 不读）。
+    pub fn log_sink(&self) -> Arc<Mutex<Vec<String>>> {
+        Arc::clone(&self.lines)
     }
 
     /// 子进程是否还活着（已退出 = false；不改变就绪判定）。
@@ -502,6 +686,14 @@ mod tests {
         let mut perm = fs::metadata(path).unwrap().permissions();
         perm.set_mode(0o755);
         fs::set_permissions(path, perm).unwrap();
+    }
+
+    /// 协议 2 启动门的宿主上下文（端口 0 = 未绑定，用来验证拒绝路径）。
+    fn test_host() -> Protocol2Host {
+        Protocol2Host {
+            runtime: RuntimeRegistry::new(),
+            port: 0,
+        }
     }
 
     /// 写一份最小可安装包。目录名可与清单 id 不同（模拟 rc.2 支持的版本目录）。
@@ -740,11 +932,12 @@ mod tests {
         )
         .unwrap();
         let rows = scan(&root.join("mods"), &[]);
-        let (started, _, failed) = reconcile_protocol(&rows, &["sample-tool".to_string()]);
+        let host = test_host();
+        let (started, _, failed) = reconcile_protocol(&rows, &["sample-tool".to_string()], &host);
         assert!(failed.is_empty(), "{failed:?}");
         assert_eq!(started, vec!["sample-tool".to_string()]);
         assert!(running_ids().iter().any(|id| id == "sample-tool"));
-        let (started_again, stopped, failed) = reconcile_protocol(&rows, &[]);
+        let (started_again, stopped, failed) = reconcile_protocol(&rows, &[], &host);
         assert!(started_again.is_empty(), "{started_again:?}");
         assert!(failed.is_empty(), "{failed:?}");
         assert_eq!(stopped, vec!["sample-tool".to_string()]);
@@ -869,4 +1062,62 @@ mod tests {
         assert!(staging_leftovers(&mods).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
+    /// 协议 2 启动上下文：六个环境变量名与取值逐字对应（不 spawn 进程）。
+    #[test]
+    fn launch_env_maps_all_six_context_variables() {
+        use live2d_ai_mod_protocol::{LaunchContext, PROTOCOL_V2, env};
+        let context = LaunchContext {
+            host_url: "http://127.0.0.1:18080".to_string(),
+            token: "0123456789abcdef0123456789abcdef".to_string(),
+            mod_id: "desk-pet".to_string(),
+            mod_version: "1.2.3".to_string(),
+            protocol: PROTOCOL_V2.to_string(),
+            instance: 7,
+        };
+        let envs = launch_env(&context);
+        let get = |key: &str| envs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        assert_eq!(envs.len(), 6, "{envs:?}");
+        assert_eq!(get(env::HOST_URL), Some("http://127.0.0.1:18080"));
+        assert_eq!(get(env::TOKEN), Some(context.token.as_str()));
+        assert_eq!(get(env::MOD_ID), Some("desk-pet"));
+        assert_eq!(get(env::MOD_VERSION), Some("1.2.3"));
+        assert_eq!(get(env::PROTOCOL), Some("2"));
+        assert_eq!(get(env::INSTANCE), Some("7"));
+    }
+
+    /// 清单协议串不在支持范围：spawn **之前**拒绝，failed 原因 = incompatible_message。
+    ///
+    /// 这条守的是「协议不兼容独立复验」（DESIGN 验收要点 3）：失败必须出现在
+    /// failed[].reason 里且可读，而不是冒出一个看不懂的进程启动错误。
+    #[test]
+    fn unsupported_protocol_is_rejected_before_spawn() {
+        let root = std::env::temp_dir().join(format!("l2d-proto3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("mods").join("future-tool");
+        write_exec(&dir.join("run.sh"), "#!/bin/sh\necho SHOULD_NOT_RUN\n");
+        fs::write(
+            dir.join("mod.toml"),
+            "schema = 2\nid = \"future-tool\"\nname = \"future\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"run.sh\"\nprotocol = \"3\"\n",
+        )
+        .unwrap();
+        let rows = scan(&root.join("mods"), &[]);
+        let row = rows.iter().find(|row| row.id == "future-tool").unwrap();
+        assert!(row.selectable, "{:?}", row.reason);
+        let host = Protocol2Host {
+            runtime: RuntimeRegistry::new(),
+            port: 18080,
+        };
+        let (started, stopped, failed) =
+            reconcile_protocol(&rows, &["future-tool".to_string()], &host);
+        assert!(started.is_empty(), "协议 3 不得进入 started：{started:?}");
+        assert!(stopped.is_empty(), "{stopped:?}");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        let (id, reason) = &failed[0];
+        assert_eq!(id, "future-tool");
+        assert!(reason.contains("协议不兼容"), "{reason}");
+        assert!(reason.contains("\"3\""), "{reason}");
+        assert!(!running_ids().iter().any(|id| id == "future-tool"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
 }

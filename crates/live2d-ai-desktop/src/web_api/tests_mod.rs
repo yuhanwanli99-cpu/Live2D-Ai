@@ -302,7 +302,10 @@ fn dispatch_chat_wrong_method_returns_405() {
 /// 判据是 mod.rs **生产段**里的调用形状，不是「提到过这个名字」：注释先剥掉
 /// （本仓习惯把「为什么」写进注释，不剥会被自己的说明文字判红）。
 ///
-/// - respond_and_log( 恰好 **11** 次 = 1 处定义 + 10 处调用（2026-11-27 C9 新增
+/// - respond_and_log( 恰好 **13** 次 = 1 处定义 + 12 处调用（2026-11-29 S6 新增两条：
+///   协议 2 HTTP 端点前置分支、POST /api/v1/mods/discovered 的启动门独立线程——后者
+///   等子进程 hello，不能占住 accept 循环，但出口仍是同一个 respond_and_log，保证
+///   分级日志不丢；2026-11-27 C9 新增
 ///   GET /api/v1/render/state 只读诊断一处；API 前置路由
 ///   chat draft / chat session / external chat / voice transcript / voice asr / mods +
 ///   WS Origin 拒绝 + WS 方法/路径错 + A2A 一处：2026-10-19 起两条 A2A 路径
@@ -327,8 +330,8 @@ fn pre_dispatch_responses_go_through_respond_and_log() {
     let calls = code.matches("respond_and_log(").count();
     let direct = code.matches("request.respond(").count();
     assert!(
-        calls == 11,
-        "respond_and_log 的调用形状变了：期望 11（1 定义 + 10 调用；含 C9 render.state）；新增一条前置路由就把它一起改大 —— 直接 request.respond 会让响应绕过 dispatch 的分级日志（F-0001-01）。当前={calls}"
+        calls == 13,
+        "respond_and_log 的调用形状变了：期望 13（1 定义 + 12 调用；含 C9 render.state 与 S6 协议 2 两条）；新增一条前置路由就把它一起改大 —— 直接 request.respond 会让响应绕过 dispatch 的分级日志（F-0001-01）。当前={calls}"
     );
     assert!(
         direct == 4,

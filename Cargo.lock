@@ -1889,6 +1889,7 @@ dependencies = [
  "l2d-preset",
  "live2d-ai-core",
  "live2d-ai-mod-director",
+ "live2d-ai-mod-protocol",
  "live2d-ai-mod-system",
  "live2d-ai-runtime",
  "notify",

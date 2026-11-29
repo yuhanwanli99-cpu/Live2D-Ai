@@ -48,7 +48,11 @@ use super::ModRegistry;
 const QUEUE_CAPACITY: usize = 64;
 
 /// 一份入队请求：`(mod_id, 提交序号, 字段 patch)`。
-type PatchMsg = (&'static str, u64, serde_json::Value);
+///
+/// S6（2026-11-29）起 mod id 是 `String` 而不是 `&'static str`：协议 2 的
+/// Mod id 来自扫描到的清单（运行期才知道），不能要求它被泄漏成 'static。
+/// 既有 `for_mod(&'static str)` 入口不变，内部统一转成 `String` 键。
+type PatchMsg = (String, u64, serde_json::Value);
 
 /// registry 句柄经握手通道的传输形态：**Weak**（M1R3）——writer 线程不得
 /// 强持 registry，否则 registry ⇄ writer 成环，宿主拆除后线程永不退出。
@@ -75,7 +79,7 @@ struct ModWriteState {
 pub struct OwnConfigWriter {
     tx: SyncSender<PatchMsg>,
     registry_tx: Sender<RegistryHandle>,
-    shared: Arc<Mutex<BTreeMap<&'static str, ModWriteState>>>,
+    shared: Arc<Mutex<BTreeMap<String, ModWriteState>>>,
     /// M1R2：writer 线程退出标志——宿主拆除（所有入队端 + registry 全部
     /// drop）后线程必须真的退出，本标志让生命周期闭合**可测**。
     exited: Arc<AtomicBool>,
@@ -139,6 +143,25 @@ impl OwnConfigWriter {
         }
     }
 
+    /// 动态 id 的提交入口（协议 2 运行时用；id 来自 manifest，不是编译期常量）。
+    ///
+    /// 语义与 `for_mod(...).submit(patch)` **完全一致**：同一条队列、同一份
+    /// per-id 状态、同一个单在飞合同、同一套序号。区别只有 id 生命周期——
+    /// 本模块不要求 'static，因为协议 2 的 Mod 是扫描出来的。
+    pub fn submit_runtime(&self, mod_id: &str, patch: serde_json::Value) -> Option<u64> {
+        submit_via(&self.tx, &self.shared, mod_id, patch)
+    }
+
+    /// 动态 id 的写回状态（同 `for_mod(...).status()`）。
+    pub fn status_runtime(&self, mod_id: &str) -> OwnConfigStatus {
+        status_via(&self.shared, mod_id)
+    }
+
+    /// 动态 id 的逐笔终态账本（同 `for_mod(...).ledger()`）。
+    pub fn ledger_runtime(&self, mod_id: &str) -> OwnConfigLedger {
+        ledger_via(&self.shared, mod_id)
+    }
+
     /// Mod 侧能力句柄（绑定 `mod_id`；`make_services` 用）。
     ///
     /// **M1R：不捕获 `Arc<Self>`**——能力闭包只拿 `tx` / `shared` 的 clone，
@@ -167,19 +190,19 @@ impl OwnConfigWriter {
 ///（M1R4R 追加式 API）；`confirmed_version` 只表示「最近一次成功」。
 fn submit_via(
     tx: &SyncSender<PatchMsg>,
-    shared: &Arc<Mutex<BTreeMap<&'static str, ModWriteState>>>,
-    mod_id: &'static str,
+    shared: &Arc<Mutex<BTreeMap<String, ModWriteState>>>,
+    mod_id: &str,
     patch: serde_json::Value,
 ) -> Option<u64> {
     let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-    let st = shared.entry(mod_id).or_default();
+    let st = shared.entry(mod_id.to_string()).or_default();
     if st.pending > 0 {
         tracing::warn!(target: "mod", mod_id, pending = st.pending,
             "own_config 单在飞：上一笔尚未落定，本次提交被拒（UI 应合并或等待）");
         return None;
     }
     let seq = st.next_seq.wrapping_add(1);
-    if tx.try_send((mod_id, seq, patch)).is_err() {
+    if tx.try_send((mod_id.to_string(), seq, patch)).is_err() {
         // 队列满/关闭：**不消耗序号**——被拒的提交没有进入任何队列；
         // 序号只在真正入队时分配（`submit` 返回的 None 即「未受理」）。
         tracing::warn!(target: "mod", mod_id, "own_config 队列满或已关闭：patch 被拒绝");
@@ -192,8 +215,8 @@ fn submit_via(
 
 /// [`OwnConfigWriter::for_mod`] 的状态内核（自由函数：闭包不持 writer Arc）。
 fn status_via(
-    shared: &Arc<Mutex<BTreeMap<&'static str, ModWriteState>>>,
-    mod_id: &'static str,
+    shared: &Arc<Mutex<BTreeMap<String, ModWriteState>>>,
+    mod_id: &str,
 ) -> OwnConfigStatus {
     let shared = shared.lock().unwrap_or_else(|e| e.into_inner());
     shared
@@ -209,8 +232,8 @@ fn status_via(
 /// [`OwnConfigWriter::for_mod`] 的逐笔终态账本内核（M1R4R；与 `status_via`
 /// 同源、同一次锁内读，二者不会互相矛盾）。
 fn ledger_via(
-    shared: &Arc<Mutex<BTreeMap<&'static str, ModWriteState>>>,
-    mod_id: &'static str,
+    shared: &Arc<Mutex<BTreeMap<String, ModWriteState>>>,
+    mod_id: &str,
 ) -> OwnConfigLedger {
     let shared = shared.lock().unwrap_or_else(|e| e.into_inner());
     shared
@@ -232,7 +255,7 @@ fn ledger_via(
 fn writer_loop(
     registry_rx: Receiver<RegistryHandle>,
     rx: Receiver<PatchMsg>,
-    shared: Arc<Mutex<BTreeMap<&'static str, ModWriteState>>>,
+    shared: Arc<Mutex<BTreeMap<String, ModWriteState>>>,
 ) {
     let registry = match registry_rx.recv() {
         Ok(r) => r,
@@ -250,15 +273,15 @@ fn writer_loop(
         //   宿主单写者纪律不被旁路。
         let result = match registry.upgrade() {
             Some(reg) => match reg.lock() {
-                Ok(mut guard) => apply_patch_by_registration(&mut guard, mod_id, patch),
+                Ok(mut guard) => apply_patch_by_registration(&mut guard, &mod_id, patch),
                 Err(poisoned) => {
-                    apply_patch_by_registration(&mut poisoned.into_inner(), mod_id, patch)
+                    apply_patch_by_registration(&mut poisoned.into_inner(), &mod_id, patch)
                 }
             },
             None => Err("宿主 registry 已回收，无法落盘".to_string()),
         };
         let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-        let st = shared.entry(mod_id).or_default();
+        let st = shared.entry(mod_id.clone()).or_default();
         st.pending = st.pending.saturating_sub(1);
         // M1R4：每笔落定都进**终态保留窗**（旧 → 新，超窗丢最旧）——
         // 跨提交迟读的可判定依据：单在飞下「#1 失败 → #2 成功」会把
@@ -290,7 +313,7 @@ fn writer_loop(
 /// 按「id 是否在注册表」分流到对应的写盘内核。
 fn apply_patch_by_registration(
     registry: &mut ModRegistry,
-    mod_id: &'static str,
+    mod_id: &str,
     patch: serde_json::Value,
 ) -> Result<(), String> {
     if registry.contains(mod_id) {

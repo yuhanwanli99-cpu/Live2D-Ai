@@ -1029,7 +1029,7 @@ fn external_process_death_is_reaped_and_next_enable_restarts() {
         mod_dir.join("mod.toml"),
         format!(
             "schema = 2\nid = \"{id}\"\nname = \"restart\"\nversion = \"0.1.0\"\n\
-             api_version = 1\nkind = \"process\"\nentry = \"run.sh\"\nprotocol = \"t/1\"\n"
+             api_version = 1\nkind = \"process\"\nentry = \"run.sh\"\nprotocol = \"1\"\n"
         ),
     )
     .expect("清单");

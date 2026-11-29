@@ -41,6 +41,9 @@ l2d-preset = { path = "../l2d-preset" }
 live2d-ai-core = { path = "../live2d-ai-core" }
 # 节点 E E4：Mod 系统（trait/factory/registry/services/status/topics）。
 live2d-ai-mod-system = { path = "../live2d-ai-mod-system" }
+# S6（2026-11-29）：进程型 Mod 能力协议 2 的编译期数据形状（宿主编译期共享物；
+# 形状冻结，只增不改——见 crates/live2d-ai-mod-protocol/src/lib.rs）。
+live2d-ai-mod-protocol = { path = "../live2d-ai-mod-protocol" }
 # 2026-10-19（一 Mod 一本地仓库）：七个 Mod 实现（external-input / persona /
 # voice-input / memory / local-tts / local-engine / a2a）的依赖已全部删除——
 # 主仓缺省**不编译进任何 Mod 实现**，AVAILABLE_MOD_FACTORIES 为空，对应前置

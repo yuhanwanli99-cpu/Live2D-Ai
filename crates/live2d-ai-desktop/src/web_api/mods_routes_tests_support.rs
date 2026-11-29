@@ -34,6 +34,8 @@ pub(super) fn dummy_ctx(sec: SecurityContext) -> ServerContext {
         frontend_events_hub: std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::new()),
         // M1R：测试上下文用空持有者。
         playback_source: crate::web_api::mod_capabilities::PlaybackSource::new(),
+        // S6：协议 2 实例注册表（空表；需要实例的测试自己 begin_spawn）。
+        mod_runtime: crate::web_api::mod_runtime::RuntimeRegistry::new(),
         shutdown: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         // 0.4.6：打包树（feature packed-mods）下 ServerContext 多这一个字段；
         // 缺省树该字段不存在，本行整行不参与编译。
