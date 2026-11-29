@@ -21,6 +21,8 @@
 
 2026-11-28 维护者验收：M2/M3/M5 通过、M1 冒烟通过；M4 未签收并另立 S6 任务（`D:/live2dai/plan/TASK-S6-desk-pet-process-2026-11-28.md`）。独立复验证据 `D:/live2dai/artifacts/acceptance-0.8.0-rc.3-20261128/`；宿主串行 786/786、Flutter 安装定向 10/10。按验收意见重打包基础 ZIP：包内清单不再记录自身 `base.zip_sha256`，外部 `windows/pack-manifest.json` 记录 ZIP 与关键文件哈希；新 base zip SHA `b1403d19…`，关键文件不变，M1 冒烟在新 ZIP 复跑通过。
 
+2026-11-29 M4 自验（0.8.0-rc.4，S6）：新增协议 crate live2d-ai-mod-protocol 与宿主 /api/v1/mod-runtime/* + /events WS + GET /api/v1/mods/runtime；桌宠仓把原 Caps 五能力接到协议客户端后复用真实 Live2D 窗（气泡/穿透/菜单/换肤/OBS/按住说话），协议 2 功能包为 2.0.0。最终 ZIP 上生命周期/特性/断线/协议探针合计 50/50 通过；M4 提交维护者复验。协议 1 与 schema 1 路径逐字不变。证据 D:/live2dai/artifacts/s6-desk-pet/；发布物 D:/live2dai/release/v0.8.0-rc.4/；契约见 docs/architecture/mod-process-protocol-v2.md。
+
 2026-11-27 维护者确认下一产品形状是 [0.8 路线](../versions/0.8.md)（原生启动器、原生会话、桌宠外置进程包）。本节其余句子是 0.7 已落地事实。网页启动器、静态链接桌宠、`desk-pet` 保留 ID 都还在代码里，它们不是下一轮验收。
 
 当前裸宿主的静态工厂数为 0。0.7 组合包在打包时静态链接 `external-input`、`local-tts`、`local-engine`、`a2a`、`cosyvoice3-tts`、`desk-pet`。桌宠窗口实现已迁至 Mod 仓，验收包中默认停用，Windows 服务就绪仍会打开网页启动器。文件夹进程 Mod 按清单拉起；`desk-pet` 当前属于保留 ID。`persona`、`memory`、`voice-input` 三仓留盘，出厂提示词和语音分档见 0.7 记录。
