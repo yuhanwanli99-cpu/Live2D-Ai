@@ -194,18 +194,26 @@ class _SessionBodyState extends State<SessionBody> {
         Space.s3,
         Space.s2,
       ),
+      // C3（2026-12-06）：420 dip 窗口 + 200% 字号时，标题 + 4 个状态药丸
+      // 的固定 Row 会向右溢出（实测 102 px）。状态信息改用 Wrap 自然换行，
+      // 设置按钮钉在右侧；窗口足够宽时仍是单行，观感不变。
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: <Widget>[
-          Text('会话', style: text.titleMedium),
-          const SizedBox(width: Space.s3),
-          _chip(client.connected ? '已连接' : '连接中'),
-          const SizedBox(width: Space.s2),
-          _chip(turn),
-          const SizedBox(width: Space.s2),
-          _chip(clock),
-          const SizedBox(width: Space.s2),
-          _chip(_presetLabel()),
-          const Spacer(),
+          Expanded(
+            child: Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: Space.s2,
+              runSpacing: Space.s2,
+              children: <Widget>[
+                Text('会话', style: text.titleMedium),
+                _chip(client.connected ? '已连接' : '连接中'),
+                _chip(turn),
+                _chip(clock),
+                _chip(_presetLabel()),
+              ],
+            ),
+          ),
           IconButton(
             tooltip: '设置',
             onPressed: _openSettings,

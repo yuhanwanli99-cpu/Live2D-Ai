@@ -18,6 +18,14 @@ namespace {
 
 constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
 
+/// 会话/启动器窗口的最小逻辑尺寸（100% 缩放下的 dip 等效值）。
+///
+/// 交接 C 的窗口矩阵以 420x320 为下限：再小输入区、发送按钮和工具栏会互相挤压。
+/// 实际比较的是 GetClientArea 之前的窗口尺寸；WM_GETMINMAXINFO 里按窗口 DPI
+/// 缩放成物理像素，保证 150%/200% 缩放下「最小逻辑尺寸」不变。
+constexpr int kMinWindowWidthDip = 420;
+constexpr int kMinWindowHeightDip = 320;
+
 /// Registry key for app theme preference.
 ///
 /// A value of 0 indicates apps should use dark mode. A non-zero or missing
@@ -186,6 +194,19 @@ Win32Window::MessageHandler(HWND hwnd,
         PostQuitMessage(0);
       }
       return 0;
+
+    case WM_GETMINMAXINFO: {
+      auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
+      UINT dpi = GetDpiForWindow(hwnd);
+      if (dpi == 0) {
+        dpi = 96;
+      }
+      info->ptMinTrackSize.x =
+          MulDiv(kMinWindowWidthDip, static_cast<int>(dpi), 96);
+      info->ptMinTrackSize.y =
+          MulDiv(kMinWindowHeightDip, static_cast<int>(dpi), 96);
+      return 0;
+    }
 
     case WM_DPICHANGED: {
       auto newRectSize = reinterpret_cast<RECT*>(lparam);
