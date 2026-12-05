@@ -1,0 +1,157 @@
+name: Release (native Windows)
+
+# 0.8 起 Windows 原生包的唯一正式构建入口（workflow_dispatch；不建 Release、不推 tag）。
+# - runner 是 windows-2022（Windows Server），只是构建环境；产品支持口径仍是 Win11 x64，
+#   干净机安装/运行验收另做。
+# - 宿主保持与本机验收一致的 x86_64-pc-windows-gnu（MSYS2 mingw64），
+#   启动器用 Windows Flutter 3.50.1 构建（入口必须是 lib/launcher_main.dart）。
+# - 产物：便携 ZIP、setup.exe、包内 pack-manifest.json、包外 SHA256SUMS.txt。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "产品版本（如 0.8.0-rc.5）"
+        required: true
+        type: string
+      variant:
+        description: "变体（noskin / with-desk-pet）"
+        required: false
+        default: noskin
+        type: string
+      build_setup:
+        description: "同时构建 setup.exe"
+        required: false
+        default: true
+        type: boolean
+      built_at:
+        description: "ISO-8601 构建时间；留空使用当前时间"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-native-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  native-windows:
+    name: build native windows package
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 (mingw64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+
+      - name: Setup Rust 1.98.1 (windows-gnu target)
+        uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Setup Flutter 3.50.1
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.50.1
+          channel: stable
+          cache: true
+
+      - name: Rust contract tests (native host)
+        shell: pwsh
+        run: |
+          cargo test -p live2d-ai-desktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build host (x86_64-pc-windows-gnu)
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\msys64\mingw64\bin;" + $env:PATH
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "C:\msys64\mingw64\bin\x86_64-w64-mingw32-gcc.exe"
+          $env:CC_x86_64_pc_windows_gnu = "C:\msys64\mingw64\bin\x86_64-w64-mingw32-gcc.exe"
+          cargo build -p live2d-ai-desktop --release --target x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Flutter deps and analyze
+        working-directory: shell/flutter
+        shell: pwsh
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build launcher (Flutter Windows)
+        working-directory: shell/flutter
+        shell: pwsh
+        run: |
+          flutter build windows --release -t lib/launcher_main.dart
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Fetch 7-Zip SFX module
+        shell: pwsh
+        run: |
+          $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+          if (-not (Test-Path $sevenZip)) {
+            choco install 7zip -y --no-progress
+            $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+          }
+          if (-not (Test-Path $sevenZip)) { throw "7z.exe not found" }
+          New-Item -ItemType Directory -Path build\native -Force | Out-Null
+          $sdk = "build\native\lzma2602.7z"
+          Invoke-WebRequest -Uri "https://www.7-zip.org/a/lzma2602.7z" -OutFile $sdk
+          $hash = (Get-FileHash -LiteralPath $sdk -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne "2878c85f5f43a4a4e0952b1fd4e5fe097c1c143997a8047c7e1e788892aa9357") {
+            throw "lzma2602.7z sha256 mismatch: $hash"
+          }
+          New-Item -ItemType Directory -Path build\native\sfx -Force | Out-Null
+          & $sevenZip e $sdk "bin\7zSD.sfx" -obuild\native\sfx -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "SEVEN_ZIP=" + $sevenZip | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SFX_MODULE=" + (Resolve-Path "build\native\sfx\7zSD.sfx").Path | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Pack portable ZIP and setup.exe
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+          VARIANT: ${{ inputs.variant }}
+          BUILD_AT: ${{ inputs.built_at }}
+          BUILD_SETUP: ${{ inputs.build_setup }}
+        run: |
+          $packArgs = @(
+            "-Version", $env:VERSION,
+            "-Variant", $env:VARIANT,
+            "-HostExe", "target\x86_64-pc-windows-gnu\release\live2d-ai-desktop.exe",
+            "-LauncherDir", "shell\flutter\build\windows\x64\runner\Release",
+            "-OutDir", "build\native\out",
+            "-RustcVersion", (rustc --version),
+            "-FlutterVersion", "3.50.1",
+            "-SourceHost", "${{ github.sha }}",
+            "-SourceLauncher", "${{ github.sha }}",
+            "-Python", "python",
+            "-SevenZipPath", $env:SEVEN_ZIP,
+            "-SfxModulePath", $env:SFX_MODULE
+          )
+          if ($env:BUILD_AT) { $packArgs += @("-BuiltAt", $env:BUILD_AT) }
+          if ($env:BUILD_SETUP -eq "true") { $packArgs += "-BuildSetup" }
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\pack-native-windows.ps1 @packArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content build\native\out\SHA256SUMS.txt
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: live2d-ai-native-windows
+          path: |
+            build/native/out/*.zip
+            build/native/out/*setup.exe
+            build/native/out/SHA256SUMS.txt
+            build/native/out/payload/pack-manifest.json
+          if-no-files-found: error
+          retention-days: 14

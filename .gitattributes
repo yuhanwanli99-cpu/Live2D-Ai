@@ -10,6 +10,8 @@
 *.ps1 text eol=lf
 *.sh text eol=lf
 *.bat text eol=lf
+# Windows 安装/启动入口必须 CRLF（cmd.exe 批处理兼容）
+*.cmd text eol=crlf
 *.properties text eol=lf
 *.gradle text eol=lf
 *.c text eol=lf

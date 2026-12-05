@@ -73,6 +73,8 @@ param(
   [string]$RustcVersion = '',
   [string]$FlutterVersion = '',
   [string]$Variant = 'noskin',
+  [string]$HostTarget = 'x86_64-pc-windows-gnu',
+  [string]$WorktreeDirty = '',
   [switch]$BuildSetup,
   [string]$SevenZipPath = '',
   [string]$SfxModulePath = ''
@@ -277,7 +279,15 @@ if (-not $hostCommit) { Fail '缺宿主源码提交：`-SourceHost <commit>`，�
 if (-not $launcherCommit) { Fail '缺启动器源码提交：`-SourceLauncher <commit>`（原因同上）' }
 # 工作树是否干净进 manifest：发布物必须能区分「从提交构建」与「带未提交改动构建」。
 $dirty = (& git -C $repo status --porcelain 2>$null)
-$dirtyText = if ($LASTEXITCODE -ne 0) { 'unknown' } elseif ($dirty) { 'true' } else { 'false' }
+if ($WorktreeDirty) {
+  $dirtyText = $WorktreeDirty
+} elseif ($LASTEXITCODE -ne 0) {
+  $dirtyText = 'unknown'
+} elseif ($dirty) {
+  $dirtyText = 'true'
+} else {
+  $dirtyText = 'false'
+}
 if (-not $RustcVersion) { Write-Warning '未给 -RustcVersion，包内 manifest 记为 unknown'; $RustcVersion = 'unknown' }
 if (-not $FlutterVersion) { Write-Warning '未给 -FlutterVersion，包内 manifest 记为 unknown'; $FlutterVersion = 'unknown' }
 if (-not $BuiltAt) { $BuiltAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
@@ -294,7 +304,7 @@ $pyArgs = @(
   '--source', "host=$hostCommit",
   '--source', "launcher=$launcherCommit",
   '--source', "worktree_dirty=$dirtyText",
-  '--source', 'host_target=x86_64-pc-windows-gnu',
+  '--source', "host_target=$HostTarget",
   '--source', 'launcher_entry=lib/launcher_main.dart',
   '--toolchain', "rustc=$RustcVersion",
   '--toolchain', "flutter=$FlutterVersion",
