@@ -1,0 +1,203 @@
+"""scripts/native_pack.py 回归：身份、安全、确定性、UTF-8。
+
+这些用例不构建产品、不运行安装包：只验证「把 payload 打成可审计发行物」这一层
+的契约。产品级真机验收另见发布检查表。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from scripts import native_pack as pack
+
+DOCS = ["README.txt", "RELEASE_NOTES.md", "VERSION-COMPAT.md"]
+ZIP_NAME = "live2d-ai-0.8.0-rc.5-windows-noskin.zip"
+
+
+def _write(root: Path, relative: str, data: bytes) -> None:
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def make_payload(tmp_path: Path, extra: dict[str, bytes] | None = None) -> Path:
+    root = tmp_path / "payload"
+    base: dict[str, bytes] = {
+        "live2d-ai-launcher.exe": b"MZ launcher",
+        "live2d-ai-desktop.exe": b"MZ host",
+        "flutter_windows.dll": b"dll",
+        "msvcp140.dll": b"dll",
+        "vcruntime140.dll": b"dll",
+        "data/app.so": b"so",
+        "data/flutter_assets/AssetManifest.bin": b"bin",
+        "assets/actions/presets.json": b"{}",
+        "assets/models/README.txt": "模型说明".encode("utf-8"),
+        "live2d-ai.toml": b"[llm]",
+        "README.txt": b"readme",
+        "RELEASE_NOTES.md": b"notes",
+        "VERSION-COMPAT.md": b"compat",
+        "启动 Live2D-Ai.cmd": b"@echo off\n",
+    }
+    base.update(extra or {})
+    for relative, data in base.items():
+        _write(root, relative, data)
+    return root
+
+
+def pack_once(payload: Path, out: Path, **overrides) -> dict:
+    kwargs = dict(
+        payload=payload,
+        out_dir=out,
+        version="0.8.0-rc.5",
+        variant="noskin",
+        built_at="2026-12-05T00:00:00Z",
+        sources={"host": "68a14cae", "launcher": "68a14cae"},
+        toolchain={"rustc": "1.98.1", "flutter": "3.50.1"},
+        docs=DOCS,
+        zip_name=ZIP_NAME,
+    )
+    kwargs.update(overrides)
+    return pack.pack(**kwargs)
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_pack_writes_manifest_zip_and_external_sums(tmp_path: Path) -> None:
+    payload = make_payload(tmp_path)
+    setup = tmp_path / "Live2D-Ai-0.8.0-rc.5-windows-noskin-setup.exe"
+    setup.write_bytes(b"MZ setup")
+    out = tmp_path / "out"
+
+    summary = pack_once(payload, out, setup_path=setup)
+    zip_path = out / ZIP_NAME
+    assert zip_path.is_file()
+    assert summary["zip_sha256"] == sha256(zip_path)
+
+    sums = (out / pack.SUMS_NAME).read_text(encoding="utf-8").splitlines()
+    assert f"{sha256(zip_path)}  {ZIP_NAME}" in sums
+    assert f"{sha256(setup)}  {setup.name}" in sums
+
+    manifest = json.loads((payload / pack.MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert manifest["product"] == "Live2D-Ai"
+    assert manifest["version"] == "0.8.0-rc.5"
+    assert manifest["variant"] == "noskin"
+    assert manifest["sources"] == {"host": "68a14cae", "launcher": "68a14cae"}
+    assert manifest["toolchain"]["rustc"] == "1.98.1"
+    assert manifest["hosted_protocols"] == ["1", "2"]
+    assert "flutter_windows.dll" in manifest["runtime_components"]
+    # 逐文件身份：与磁盘实算一致；manifest 自己不在清单里。
+    listed = {entry["path"]: entry for entry in manifest["files"]}
+    assert pack.MANIFEST_NAME not in listed
+    for relative, entry in listed.items():
+        assert entry["sha256"] == sha256(payload / relative)
+        assert entry["bytes"] == (payload / relative).stat().st_size
+    # 不嵌自身 ZIP 的 SHA（身份不随归档格式漂移）。
+    assert "zip_sha256" not in manifest
+    assert manifest["policy"]["self_zip_sha256_included"] is False
+
+
+def test_zip_names_sorted_and_utf8_flag(tmp_path: Path) -> None:
+    payload = make_payload(tmp_path)
+    out = tmp_path / "out"
+    pack_once(payload, out)
+    with zipfile.ZipFile(out / ZIP_NAME) as zf:
+        names = zf.namelist()
+        assert names == sorted(names)
+        chinese = zf.getinfo("启动 Live2D-Ai.cmd")
+        assert chinese.flag_bits & 0x800, "中文文件名必须带 UTF-8 标志"
+        assert zf.testzip() is None
+
+
+def test_pack_is_deterministic_for_same_inputs(tmp_path: Path) -> None:
+    payload = make_payload(tmp_path)
+    first = pack_once(payload, tmp_path / "out1")
+    second = pack_once(payload, tmp_path / "out2")
+    assert first["zip_sha256"] == second["zip_sha256"]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {".env": b"DEEPSEEK_API_KEY=x"},
+        {"assets/models/bai/runtime/bai.moc3": b"MOC3"},
+        {"assets/models/bai/runtime/bai.model3.json": b"{}"},
+        {"web/index.html": b"<html>"},
+        {"web/render/index.html": b"<html>"},
+        {"data/render.wasm": b"wasm"},
+        {"logs/run.log": b"log"},
+    ],
+)
+def test_payload_rejects_models_web_keys_and_runtime_data(
+    tmp_path: Path, extra: dict[str, bytes]
+) -> None:
+    payload = make_payload(tmp_path, extra)
+    with pytest.raises(pack.PackError):
+        pack_once(payload, tmp_path / "out")
+
+
+def test_payload_requires_docs_and_programs(tmp_path: Path) -> None:
+    programs_only = tmp_path / "programs-only"
+    programs_only.mkdir()
+    (programs_only / "live2d-ai-launcher.exe").write_bytes(b"MZ")
+    (programs_only / "live2d-ai-desktop.exe").write_bytes(b"MZ")
+    with pytest.raises(pack.PackError, match="文档"):
+        pack.pack(payload=programs_only, out_dir=tmp_path / "out", version="0.8.0", variant="x")
+
+    docs_only = tmp_path / "docs-only"
+    docs_only.mkdir()
+    for name in DOCS:
+        (docs_only / name).write_text("x", encoding="utf-8")
+    with pytest.raises(pack.PackError, match="必需程序"):
+        pack.pack(payload=docs_only, out_dir=tmp_path / "out2", version="0.8.0", variant="x")
+
+
+def test_function_package_manifest_and_files(tmp_path: Path) -> None:
+    payload = make_payload(
+        tmp_path,
+        {
+            "mods-packages/desk-pet/desk-pet.exe": b"MZ pet",
+            "mods-packages/desk-pet/mod.toml": b"[package]",
+        },
+    )
+    summary = pack_once(
+        payload,
+        tmp_path / "out",
+        desk_pet=("mods-packages/desk-pet", "desk-pet", "2.0.0"),
+    )
+    assert summary["function_packages"] == ["desk-pet"]
+    manifest = json.loads((payload / pack.MANIFEST_NAME).read_text(encoding="utf-8"))
+    package = manifest["function_packages"][0]
+    assert package["id"] == "desk-pet"
+    assert package["version"] == "2.0.0"
+    assert package["protocol"] == "2"
+    paths = {entry["path"] for entry in package["files"]}
+    assert "mods-packages/desk-pet/desk-pet.exe" in paths
+    # 功能包独立版本打进去，但基础文件仍然逐条有哈希。
+    assert "mods-packages/desk-pet/mod.toml" in paths
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows 建 symlink 需要额外权限")
+def test_payload_rejects_symlinks(tmp_path: Path) -> None:
+    payload = make_payload(tmp_path)
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"secret")
+    (payload / "extra.bin").symlink_to(outside)
+    with pytest.raises(pack.PackError, match="符号链接"):
+        pack_once(payload, tmp_path / "out")
+
+
+def test_cli_returns_two_on_validation_error(tmp_path: Path, capsys) -> None:
+    payload = make_payload(tmp_path, {".env": b"secret"})
+    code = pack.main(
+        ["pack", "--payload", str(payload), "--out", str(tmp_path / "out"), "--version", "0.8.0", "--variant", "noskin"]
+    )
+    assert code == 2
+    assert "失败" in capsys.readouterr().err
