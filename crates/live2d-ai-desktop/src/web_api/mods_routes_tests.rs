@@ -776,7 +776,11 @@ fn post_select(
 #[cfg(unix)]
 #[test]
 fn discovered_select_spawns_checked_process_and_stops_when_unchecked() {
-    let (root, manifest) = spawn_tree("spawn");
+    // 与 mod_external 的协议 2 包用例共享全局外部进程表：串行化，避免 reconcile 停掉对方的包。
+    let (_serial, (root, manifest)) = (
+        crate::mod_external::test_serial_guard(),
+        spawn_tree("spawn"),
+    );
     let mods_root = root.join("mods");
     let mod_dir = mods_root.join("demo-mod");
     std::fs::create_dir_all(&mod_dir).expect("mod 目录");
@@ -829,7 +833,10 @@ fn discovered_select_spawns_checked_process_and_stops_when_unchecked() {
 #[cfg(unix)]
 #[test]
 fn discovered_select_skips_on_demand_and_reports_start_failure() {
-    let (root, manifest) = spawn_tree("mixed");
+    let (_serial, (root, manifest)) = (
+        crate::mod_external::test_serial_guard(),
+        spawn_tree("mixed"),
+    );
     let mods_root = root.join("mods");
     let lazy = mods_root.join("lazy-mod");
     std::fs::create_dir_all(lazy.join("bin")).expect("lazy 目录");

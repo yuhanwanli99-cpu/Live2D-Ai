@@ -25,13 +25,29 @@ fn dev_sec() -> super::security::SecurityContext {
     super::security::SecurityContext::new(18080, true)
 }
 
+/// 每个 ctx 用**独立**临时配置路径。
+///
+/// 从前全部写死 /tmp/cfg.toml：PATCH 用例并行写同一文件会互相干扰，
+/// 表现为随机 500（配置写盘冲突）。测试隔离必须是每 ctx 一条路径。
+fn unique_cfg_path(tag: &str) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir()
+        .join(format!(
+            "live2d-ai-sec-e2e-{tag}-{}-{seq}.toml",
+            std::process::id()
+        ))
+        .display()
+        .to_string()
+}
+
 fn strict_ctx() -> super::ServerContext {
-    super::ServerContext::new(AppSettings::default(), "/tmp/cfg.toml".into(), None)
+    super::ServerContext::new(AppSettings::default(), unique_cfg_path("strict"), None)
         .with_security(strict_sec())
 }
 
 fn dev_flag_ctx() -> super::ServerContext {
-    super::ServerContext::new(AppSettings::default(), "/tmp/cfg.toml".into(), None)
+    super::ServerContext::new(AppSettings::default(), unique_cfg_path("dev"), None)
         .with_security(dev_sec())
 }
 

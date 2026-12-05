@@ -32,9 +32,19 @@
 //! ShutdownLatch，本线程下一次 tick 发 shutdown 帧后退出。
 
 use std::io::{Read, Write};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::web_api::task_limit::TaskLimiter;
+
+/// 协议 2 事件流连接上限。
+///
+/// 每连接一个写线程 + 事件环订阅；不设上限时本机进程可用连接洪峰耗尽线程/内存。
+/// 超限在 101 升级**之前**回 503（客户端可重试），不进入连接循环。
+const MAX_EVENT_STREAM_CONNECTIONS: usize = 32;
+static EVENT_STREAM_LIMITER: LazyLock<Arc<TaskLimiter>> =
+    LazyLock::new(|| TaskLimiter::new(MAX_EVENT_STREAM_CONNECTIONS));
 
 use live2d_ai_mod_protocol::{
     FrontendEventInfo, FrontendSnapshotInfo, PlaybackSnapshot, StreamFrame, frame_type,
@@ -188,6 +198,18 @@ pub(crate) fn handle_events_ws(
             return;
         }
     };
+    // 4.5) 有界连接：超过上限在升级前回 503，不进入连接循环。
+    let Some(permit) = EVENT_STREAM_LIMITER.try_acquire() else {
+        let resp = json_error(
+            503,
+            error_body(
+                "event_stream_busy",
+                &format!("事件流连接过多（上限 {MAX_EVENT_STREAM_CONNECTIONS}），请稍后重试"),
+            ),
+        );
+        crate::web_api::respond_and_log(request, method, path, "mod.runtime.events", resp);
+        return;
+    };
     // 5) 取连接登记（在升级**之前**，确保停止流程一定等得到 shutdown 帧）。
     let Some(access) = ctx.mod_runtime.stream_access(&token) else {
         let resp = json_error(403, error_body("host_context_missing", "实例已回收"));
@@ -214,7 +236,10 @@ pub(crate) fn handle_events_ws(
     );
     let spawned = thread::Builder::new()
         .name("mod-runtime-ws".to_string())
-        .spawn(move || connection_loop(ws, session, guard));
+        .spawn(move || {
+            let _permit = permit;
+            connection_loop(ws, session, guard);
+        });
     if let Err(err) = spawned {
         tracing::error!(target: "mod", "事件流连接线程启动失败：{err}");
     }
@@ -454,3 +479,13 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 #[cfg(test)]
 #[path = "ws_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod event_stream_limit_tests {
+    use super::*;
+
+    #[test]
+    fn event_stream_connection_cap_is_bounded() {
+        assert_eq!(EVENT_STREAM_LIMITER.limit(), MAX_EVENT_STREAM_CONNECTIONS);
+    }
+}

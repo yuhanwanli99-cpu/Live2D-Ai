@@ -916,7 +916,6 @@ fn redacted_config(
 }
 
 #[cfg(test)]
-#[cfg(test)]
 #[path = "mods_routes_tests_support.rs"]
 mod tests_support;
 
