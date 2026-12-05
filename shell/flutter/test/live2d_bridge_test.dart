@@ -28,6 +28,7 @@ class _FakeTransport implements Live2DTransport {
 
 void main() {
   _mainSwapModelTests();
+  _mainNativeHostBridgeTests();
   test('ready 前命令入队，ready 后按序 flush', () async {
     final transport = _FakeTransport();
     final bridge = Live2DBridge(transport);
@@ -278,6 +279,81 @@ void _mainSwapModelTests() {
       timeout: const Duration(seconds: 5),
     );
     expect(ok, isFalse);
+    bridge.dispose();
+  });
+}
+
+// ── 原生桌面宿主（/ws/render）：根级信封 + 无模型态 + 宿主自行热重载 ──
+//
+// 桌面宿主与 web 渲染面共用 Live2DBridge，但消息是根级字段（没有 payload
+// 信封）。这几条钉住「loaded/error 不被丢掉」「无模型不是错误」「activate 后
+// 宿主自行重载的 loaded 能让 swapModel 立刻成功，而不是白等 15s 超时」。
+void _mainNativeHostBridgeTests() {
+  test("根级 loaded：解析 model:{id,url} 与根级 url（原生宿主信封）", () async {
+    final transport = _FakeTransport();
+    final bridge = Live2DBridge(transport);
+    transport.emit('{"type":"ready"}');
+    await Future<void>.delayed(Duration.zero);
+    transport.emit(
+      '{"type":"loaded","model":{"id":"neko","url":"/models/neko/runtime/neko.model3.json"},"url":"/models/neko/runtime/neko.model3.json"}',
+    );
+    await Future<void>.delayed(Duration.zero);
+
+    expect(bridge.phase, Live2DBridgePhase.ready);
+    expect(bridge.model, "/models/neko/runtime/neko.model3.json");
+    expect(bridge.modelId, "neko");
+    expect(bridge.lastLoaded?.url, "/models/neko/runtime/neko.model3.json");
+    bridge.dispose();
+  });
+
+  test("无模型 / 文件缺失是非错误提示；loaded 后自动清除", () async {
+    final transport = _FakeTransport();
+    final bridge = Live2DBridge(transport);
+    transport.emit('{"type":"ready"}');
+    transport.emit(
+      '{"type":"no-model","message":"未导入模型：请导入并激活"}',
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(bridge.phase, Live2DBridgePhase.ready);
+    expect(bridge.errorMessage, isNull);
+    expect(bridge.stageNotice, contains("未导入模型"));
+
+    transport.emit('{"type":"loading","model":{"id":"neko","url":"/models/neko/x.model3.json"}}');
+    await Future<void>.delayed(Duration.zero);
+    expect(bridge.phase, Live2DBridgePhase.loading);
+
+    transport.emit('{"type":"loaded","url":"/models/neko/x.model3.json"}');
+    await Future<void>.delayed(Duration.zero);
+    expect(bridge.phase, Live2DBridgePhase.ready);
+    expect(bridge.stageNotice, isNull);
+    expect(bridge.model, "/models/neko/x.model3.json");
+    bridge.dispose();
+  });
+
+  test("宿主自行热重载已完成：swapModel 立即 true（不等回执）", () async {
+    final transport = _FakeTransport();
+    final bridge = Live2DBridge(transport);
+    transport.emit('{"type":"ready"}');
+    transport.emit('{"type":"loaded","url":"/models/neko/x.model3.json"}');
+    await Future<void>.delayed(Duration.zero);
+    final int sentBefore = transport.sent.length;
+
+    final bool ok = await bridge.swapModel("/models/neko/x.model3.json");
+    expect(ok, isTrue);
+    expect(transport.sent.length, sentBefore, reason: "已装好时不必再发 sync");
+    bridge.dispose();
+  });
+
+  test("根级 loaded 到达时结束 swapModel 等待", () async {
+    final transport = _FakeTransport();
+    final bridge = Live2DBridge(transport);
+    transport.emit('{"type":"ready"}');
+    await Future<void>.delayed(Duration.zero);
+
+    final Future<bool> pending = bridge.swapModel("/models/neko/x.model3.json");
+    await Future<void>.delayed(Duration.zero);
+    transport.emit('{"type":"loaded","url":"/models/neko/x.model3.json"}');
+    expect(await pending, isTrue);
     bridge.dispose();
   });
 }

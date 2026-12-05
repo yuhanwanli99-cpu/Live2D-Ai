@@ -244,6 +244,9 @@ class Live2DBridge extends ChangeNotifier {
 
   Live2DBridgePhase _phase = Live2DBridgePhase.loading;
   String? _errorMessage;
+
+  /// 舞台提示（无模型 / active 文件缺失等**非错误**状态；loaded 后清空）。
+  String? _stageNotice;
   String? _model;
   double? _progress;
   int? _fps;
@@ -263,6 +266,9 @@ class Live2DBridge extends ChangeNotifier {
 
   Live2DBridgePhase get phase => _phase;
   String? get errorMessage => _errorMessage;
+
+  /// 舞台提示（见 [_stageNotice]）；空 = 无提示。
+  String? get stageNotice => _stageNotice;
   String? get model => _model;
   double? get progress => _progress;
   int? get fps => _fps;
@@ -285,7 +291,15 @@ class Live2DBridge extends ChangeNotifier {
     String url, {
     Duration timeout = const Duration(seconds: 15),
   }) async {
-    if (url.isEmpty || _disposed || _phase == Live2DBridgePhase.error) {
+    if (url.isEmpty || _disposed) {
+      return false;
+    }
+    // 原生桌面的宿主会在 activate 后**自行热重载**并广播 loaded：同一 URL
+    // 若已经装好，直接算成功（否则会白等超时并误报「没换成」）。
+    if (_phase != Live2DBridgePhase.error && _lastLoaded?.url == url) {
+      return true;
+    }
+    if (_phase == Live2DBridgePhase.error) {
       return false;
     }
     // 同一时刻只允许一个换模请求：第二次点击不得抢走第一条的等回执权。
@@ -294,10 +308,17 @@ class Live2DBridge extends ChangeNotifier {
     _pendingSwap = pending;
     _pendingSwapUrl = url;
     _lastSwapError = null;
+    // 先挂等待再发：loaded 可能比 send 还快（原生宿主尤其如此）。
+    final Future<bool> loadedWait = _modelLoadedEvents.stream
+        .firstWhere((ModelLoadedInfo info) => info.url == url)
+        .then((_) => true)
+        .timeout(timeout, onTimeout: () => false);
     try {
-      // 先挂等待再发：本地 iframe 的回执可能比 await 还快。
       await sendSync(model: url);
-      return await pending.future.timeout(timeout, onTimeout: () => false);
+      return await Future.any<bool>(<Future<bool>>[
+        pending.future,
+        loadedWait,
+      ]);
     } on TimeoutException {
       return false;
     } finally {
@@ -581,50 +602,81 @@ class Live2DBridge extends ChangeNotifier {
     if (type is! String) return; // 容忍无 type / 无 version 的遗留帧
 
     final rawPayload = frame['payload'];
+    // web 渲染面带 {version,type,payload} 信封；原生桌面宿主把字段直接挂在根上
+    // （ready/loading/loaded/fps/error/ack）。payload 缺失时回退到整帧，
+    // 两边同一套解析，不再让原生端的 loaded/error 字段被丢弃。
     final payload = rawPayload is Map
         ? Map<String, Object?>.from(rawPayload)
-        : const <String, Object?>{};
+        : frame;
 
     switch (type) {
       case 'ready':
         _phase = Live2DBridgePhase.ready;
         _errorMessage = null;
+        _stageNotice = null;
         _readyTimer?.cancel();
         notifyListeners();
         unawaited(_flush());
+      case 'loading':
+        // 原生宿主在（重新）装载模型；失败会走 error，成功随后 loaded。
+        if (_phase != Live2DBridgePhase.error) {
+          _phase = Live2DBridgePhase.loading;
+          _progress = null;
+          _stageNotice = null;
+          notifyListeners();
+        }
+      case 'no-model':
+      case 'model-missing':
+        // 无模型 / active 文件缺失**不是错误**：舞台空着，聊天/音频/Mod 照常。
+        // 提示语给用户一条可操作路径；收到 loaded 后自动清除。
+        _stageNotice = _stringOrNull(payload['message']) ?? '舞台暂无模型';
+        _modelLoaded = false;
+        _errorMessage = null;
+        _progress = null;
+        _phase = Live2DBridgePhase.ready;
+        notifyListeners();
       case 'loaded':
         // **旧 epoch 的 loaded 是迟到帧**（0.3.6 T2）：既不得改模型身份 /
         // 采纳 epoch，也不得结束当前这次换模；整帧丢弃。字段缺失 = legacy 照收。
         if (!_isCurrentModelEpoch(_intOrNull(payload['model_epoch']))) {
           return;
         }
-        // 渲染端历史上发 model，当前发 url；两者都接受。
-        final name = payload['model'] ?? payload['url'];
-        if (name is String) {
+        // 渲染端形态：历史 model 字符串 / 当前 url / 原生宿主 model:{id,url}+根级 url。
+        final Object? modelField = payload['model'];
+        final String? loadedUrl = _stringOrNull(payload['url']) ??
+            (modelField is Map ? _stringOrNull(modelField['url']) : null) ??
+            (modelField is String ? modelField : null);
+        final String? loadedModelId = _stringOrNull(payload['model_id']) ??
+            (modelField is Map ? _stringOrNull(modelField['id']) : null);
+        if (loadedUrl != null) {
           _modelLoaded = true;
           final int? modelEpoch = _intOrNull(payload['model_epoch']);
-          final String? modelId = _stringOrNull(payload['model_id']);
           final FieldMapInfo? fieldMap = _parseFieldMap(payload['field_map']);
-          // 采纳渲染面的身份：epoch 由渲染面自增（成功换模才 +1），这里只跟随。
           if (modelEpoch != null) _modelEpoch = modelEpoch;
-          if (modelId != null) _modelId = modelId;
+          if (loadedModelId != null) _modelId = loadedModelId;
           if (fieldMap != null) _fieldMap = fieldMap;
-          _model = name;
+          _model = loadedUrl;
           _lastLoaded = ModelLoadedInfo(
-            url: name,
+            url: loadedUrl,
             modelId: _modelId,
             modelEpoch: _modelEpoch,
             fieldMap: _fieldMap,
           );
-          if (!_modelLoads.isClosed) _modelLoads.add(name);
+          if (!_modelLoads.isClosed) _modelLoads.add(loadedUrl);
           if (!_modelLoadedEvents.isClosed) {
             _modelLoadedEvents.add(_lastLoaded!);
           }
+          // 原生宿主会在导入/激活后自行热重载：成功 loaded 清掉「无模型/缺失」
+          // 的非错误态，也允许从旧 error 覆盖层恢复（不用重连）。
+          _stageNotice = null;
+          _errorMessage = null;
+          // 首次装载（loading→loaded）与从旧 error 覆盖层恢复都要回到 ready。
+          _phase = Live2DBridgePhase.ready;
           // 只有**匹配当前请求 URL** 的 loaded 才算换模成功。旧帧 / 错帧
           // 一律忽略并继续等（0.3.5：不能再把上一轮的 loaded 当本轮回执）。
           if (_pendingSwap != null &&
               !_pendingSwap!.isCompleted &&
-              name == _pendingSwapUrl) {
+              loadedUrl == _pendingSwapUrl) {
             _lastSwapError = null;
             _pendingSwap!.complete(true);
           }
