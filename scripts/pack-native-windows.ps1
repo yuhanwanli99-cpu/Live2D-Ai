@@ -50,6 +50,10 @@
        flutter build windows --release -t lib/launcher_main.dart
   然后把 build\windows\x64\runner\Release 作为 -LauncherDir，宿主 exe 作为 -HostExe。
   注意：Flutter 3.47/3.50 的锁文件解析不同，正式发布前需要把 CI 与发布工具链对齐（B4c）。
+  安装程序（-BuildSetup）额外需要 7z.exe 与 7zSD.sfx（7-Zip extra 包里的 SFX 模块）：
+    - 7z.exe 缺省从 Program Files\7-Zip 找，或用 -SevenZipPath 指定；
+    - 7zSD.sfx 用 -SfxModulePath 指定（CI 从官方 7-Zip extra 包下载并校验哈希）。
+  输出：便携 ZIP、setup.exe、pack-manifest.json、SHA256SUMS.txt（含 ZIP 与 setup 两条哈希）。
 #>
 [CmdletBinding()]
 param(
@@ -69,7 +73,9 @@ param(
   [string]$RustcVersion = '',
   [string]$FlutterVersion = '',
   [string]$Variant = 'noskin',
-  [switch]$BuildSetup
+  [switch]$BuildSetup,
+  [string]$SevenZipPath = '',
+  [string]$SfxModulePath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -132,6 +138,34 @@ function Resolve-VCRuntimeDir {
   return $best.FullName
 }
 
+function Resolve-SevenZip {
+  if ($SevenZipPath) {
+    if (-not (Test-Path $SevenZipPath)) { Fail "SevenZipPath 不存在：$SevenZipPath" }
+    return (Resolve-Path $SevenZipPath).Path
+  }
+  $pf86 = [Environment]::GetFolderPath('ProgramFilesX86')
+  foreach ($candidate in @(
+    (Join-Path $env:ProgramFiles '7-Zip\7z.exe'),
+    (Join-Path $pf86 '7-Zip\7z.exe')
+  )) {
+    if ($candidate -and (Test-Path $candidate)) { return (Resolve-Path $candidate).Path }
+  }
+  Fail '找不到 7z.exe（装 7-Zip 或用 -SevenZipPath 指定）'
+}
+
+function Resolve-SfxModule {
+  if ($SfxModulePath) {
+    if (-not (Test-Path $SfxModulePath)) { Fail "SfxModulePath 不存在：$SfxModulePath" }
+    return (Resolve-Path $SfxModulePath).Path
+  }
+  foreach ($candidate in @(
+    (Join-Path $repo 'packaging\windows\install\7zSD.sfx')
+  )) {
+    if (Test-Path $candidate) { return (Resolve-Path $candidate).Path }
+  }
+  Fail '找不到 7zSD.sfx（7-Zip SFX 模块）。请用 -SfxModulePath 指定；CI 从官方 7-Zip extra 包取得。'
+}
+
 function Copy-Relative([string]$source, [string]$destinationRoot, [string]$relative) {
   $target = Join-Path $destinationRoot $relative
   $parent = Split-Path -Parent $target
@@ -160,9 +194,7 @@ if (-not (Test-Path (Join-Path $LauncherDir 'flutter_windows.dll'))) {
 if (-not (Test-Path (Join-Path $LauncherDir 'data'))) {
   Fail "LauncherDir 缺 data\：$LauncherDir"
 }
-if ($BuildSetup) {
-  Fail '安装程序（Setup）编排在 B5 接入；当前请先产出便携 ZIP（不要假装有安装包）。'
-}
+# -BuildSetup 需要的 7-Zip 与 SFX 模块在真正构建安装包时才检查（见下方 Setup 段）。
 if ($DeskPetDir) {
   if (-not (Test-Path $DeskPetDir)) { Fail "DeskPetDir 不存在：$DeskPetDir" }
   $DeskPetDir = (Resolve-Path $DeskPetDir).Path
@@ -281,12 +313,56 @@ if ($DeskPetDir) {
   $pyArgs += @('--source', 'desk_pet=none')
 }
 
-Write-Step '调用 native_pack.py...'
+Write-Step '调用 native_pack.py（便携包）...'
 & $pythonExe (Join-Path $repo 'scripts/native_pack.py') @pyArgs
 if ($LASTEXITCODE -ne 0) { Fail "native_pack.py 退出码 $LASTEXITCODE" }
 
+$setupPath = ''
+if ($BuildSetup) {
+  $sevenZip = Resolve-SevenZip
+  $sfxModule = Resolve-SfxModule
+  $setupPayload = Join-Path $out 'setup-payload'
+  if (Test-Path $setupPayload) { Remove-Item -Path $setupPayload -Recurse -Force }
+  Copy-Item -Path $payload -Destination $setupPayload -Recurse -Force
+  foreach ($scriptName in @('install.ps1', 'install-and-launch.cmd')) {
+    Copy-Relative (Join-Path $repo ('packaging/windows/install/' + $scriptName)) $setupPayload $scriptName
+  }
+  $payload7z = Join-Path $out 'payload.7z'
+  if (Test-Path $payload7z) { Remove-Item -Path $payload7z -Force }
+  Push-Location $setupPayload
+  try {
+    & $sevenZip a -t7z -mx=5 $payload7z '*' | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "7z 打包 setup payload 失败：$LASTEXITCODE" }
+  } finally { Pop-Location }
+
+  # 7zSD.sfx 配置：UTF-8、无 BOM；提示语与安装入口。
+  $configPath = Join-Path $out 'sfx-config.txt'
+  $configLines = @(
+    ';!@Install@!UTF-8!',
+    ('Title="Live2D-Ai ' + $Version + '"'),
+    'BeginPrompt="安装 Live2D-Ai 到本机用户目录并启动？本包不含任何皮套模型，程序未签名。"',
+    'RunProgram="install-and-launch.cmd"',
+    ';!@InstallEnd@!'
+  )
+  $crlf = [string][char]13 + [string][char]10
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  [System.IO.File]::WriteAllText($configPath, (($configLines -join $crlf) + $crlf), $utf8NoBom)
+  $setupPath = Join-Path $out ("Live2D-Ai-$Version-windows-$Variant-setup.exe")
+  if (Test-Path $setupPath) { Remove-Item -Path $setupPath -Force }
+  $copyCmd = 'copy /b "' + $sfxModule + '"+"' + $configPath + '"+"' + $payload7z + '" "' + $setupPath + '"'
+  & cmd.exe /c $copyCmd | Out-Null
+  if (-not (Test-Path $setupPath)) { Fail 'SFX 拼接后没有生成 setup.exe' }
+  Write-Step "安装程序：$setupPath"
+
+  # 安装程序哈希只进包外 SHA256SUMS：重跑一次确定性打包（ZIP 字节不变），追加 --setup。
+  $pythonArgsWithSetup = $pyArgs + @('--setup', $setupPath)
+  & $pythonExe (Join-Path $repo 'scripts/native_pack.py') @pythonArgsWithSetup
+  if ($LASTEXITCODE -ne 0) { Fail "native_pack.py（含 setup）退出码 $LASTEXITCODE" }
+}
+
 Write-Step '完成。'
 Write-Host "  ZIP       : $(Join-Path $out $zipName)"
+if ($setupPath) { Write-Host "  SETUP     : $setupPath" }
 Write-Host "  SHA256SUMS: $(Join-Path $out 'SHA256SUMS.txt')"
 Write-Host "  manifest  : $(Join-Path $payload 'pack-manifest.json')"
 Write-Host "  payload   : $payload"
