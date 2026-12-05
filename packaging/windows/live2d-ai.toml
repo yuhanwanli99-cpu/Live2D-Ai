@@ -1,0 +1,136 @@
+# Live2D-Ai 桌面端配置模板（Rust 版，live2d-ai-runtime::settings 解析）。
+#
+# 用法：
+#   cp live2d-ai.toml.example live2d-ai.toml
+# 然后按需修改。出厂 [llm] 与 [tts] 都走 DeepSeek 官方，共用 DEEPSEEK_API_KEY。
+# 本包不含皮套，也不含本机语音模型。把 Key 填到设置里即可对话和出声。
+#
+# 安全边界：
+#   API Key 不写进本文件——在 api_key_env 写环境变量**名**，
+#   运行时从进程环境读取；变量未设置或为空串 = 不发送 Authorization 头。
+#
+# 注意：未知字段会导致启动报错（防拼写错误静默失效），不要随意加自定义键。
+
+[llm]
+# OpenAI-compatible 服务基址（尾部 / 可省略），请求路径 <base_url>/chat/completions
+#
+# 2026-10-08：**模型定死 DeepSeek 官方 V4.1 Flash**（请求体 model 字符串
+# `deepseek-flash`，见 https://api-docs.deepseek.com/news/news260910）。
+# 同一路的模型也用来做「二路按句清洗」（把 emoji / 动作描写从送 TTS 的文本里
+# 去掉，上屏仍用原文），所以缺省就是它；界面上没有模型下拉框。
+base_url = "https://api.deepseek.com/v1"
+# 模型名（原样进入请求体 model 字段）
+model = "deepseek-flash"
+# 存放 API key 的环境变量名。**仓库不提供、也不提交任何 LLM Key**：
+# 值住 `.env`（本机文件，不进 git），出厂为空 = 不发送 Authorization 头；
+# 没有 Key 时链路照旧按上游 401 报错（错误码不变）。删掉本行 = 该端点不鉴权。
+# 到 DeepSeek 申请自己的 Key，填到 设置 → 模型服务 → 语言模型 → 密钥。
+api_key_env = "DEEPSEEK_API_KEY"
+# 端点形态二选一（2026-10-18，0.3.7 T1）：cloud（缺省，上面的云端地址 / 模型 / 密钥）
+# 或 local（你在本机 / 局域网**自己起**的 OpenAI-compatible 端点，如 Ollama / llama.cpp /
+# vLLM）。local 只是标签：transport 仍是 <base_url>/chat/completions；本项目不下载模型、
+# 不装推理运行时、不预填厂商与 Key。切模式不动别的字段与厂商快照。
+# 缺省 cloud **不写这个键**（省略 = cloud；旧配置逐字 round-trip）。
+# mode = "local"
+# 本地示例（Ollama）：base_url = "http://127.0.0.1:11434/v1"、model = "qwen2.5:7b"；
+# 本地连不上时自检报 llm_local_unreachable（不显示 ready），不会自动切回云端。
+# 输出 token 上限。省略 = 服务端默认（当前 4096）；显式 0 = 不限制（省略请求体字段）。
+# 2026-09-13 实测：推理模型（如 deepseek-flash）的**思考与正文共用这份预算**。
+# 上限太小时，长思考的提问会把正文挤成空或半句——而半句切不出完整句，
+# 前端**一个字都不上屏**（表现为「模型没有返回」）。所以别把它调小。
+# 这是控制回复长度的硬机制（不靠提示词求模型守规矩）。
+# 注意下限陷阱：调太小会把句子截断在半句，那就是「断句」——本项目明确不接受。
+# max_tokens = 4096
+
+# TTS **不是 Mod**，是核心链路（LLM → TTS → 口型）：这一段是出声端点的**唯一**
+# 权威来源。论证见 docs/architecture/tts-is-core.md。
+#
+# 本发行包不带本机语音程序和权重。出厂走 DeepSeek 云端语音，
+# 与上面的语言模型共用 DEEPSEEK_API_KEY。音色只允许 stella 或 tide。
+# 若你自己有 OpenAI 兼容的本机语音端点，把 provider 改回 openai，
+# 并填写 mode / base_url / voice。不要指到本包里不存在的 8011。
+[tts]
+mode = "cloud"
+provider = "deepseek"
+voice = "stella"
+api_key_env = "DEEPSEEK_API_KEY"
+
+
+# 主链热槽（2026-11-16）：外挂资料。**整段省略 = 不查资料**（出厂状态）。
+# 要开就把下面这段取消注释并填一个路径：--
+#   [hotmem]
+#   material_path = "notes.md"   # 相对路径按**本文件所在目录**解析
+# `查`（POST /api/v1/chat/draft）时按空行分段取候选，压成热卡里的 `[资料]` 行，
+# 原文留在文件里；**不是 Mod**，没有索引、不参与遗忘。
+
+[persona]
+# 出厂不设人设：空串就是空串，不产生固定人设 system 消息。
+# 用户自己保存的非空句原样使用；钉住的事、热卡与最近对话由热槽另行组合。
+# persona 角色卡 Mod 不随本包挂回。
+system_prompt = ""
+# 保留的历史轮数上限（一轮 = 一条 user + 一条 assistant）；0 = 每轮独立
+max_history_pairs = 0
+
+[action]
+# 动作幅度倍率（2026-09-16，用户可调；2026-09-24 重标定）——作用于渲染面动作预设表内的**幅值**：
+# 实际写入 = 表值 × 峰值系数 × intensity × 倍率，再按通道红线钳位
+#（头 ParamAngle* ≤30、身 ParamBodyAngle* ≤10、五官 ≤4）。
+# 三项独立：头摆偏大就调小 head、身摆偏大就调小 body；表情口/眉/眼用 expression。
+# 出厂默认：head=0.75、body=0.80、expression=1.0（旧 body=1.4 把躯干顶到上限、滑条失效）。
+# 取值范围 [0.2, 2.2]（超出会被钳位，不会报错）。Flutter「外观与互动」里有滑条。
+# 标定口径：**每个旋钮单独走满都不触上限**；intensity(3.0) 与倍率(2.2) **同时**拉满会钳位，
+# 会钳位的组合表见 crates/l2d-wasm-demo/src/preset/scales.rs 顶部注释。
+head_scale = 0.75
+body_scale = 0.80
+expression_scale = 1.0
+#
+# 每皮套覆盖（2026-09-26，阶段5 D40）：不写下面这段 = 所有模型都跟随上面的全局值。
+# 要单独调某个模型时用 [action.models.<model_id>]（<model_id> = 模型库里的 id，
+# 即 GET /api/v1/settings 的 active_model_id 字段）。
+# **三键各自可选、各自回落全局**：只写 head_scale 时，body / expression 仍用全局值。
+# 取值同 [0.2, 2.2]；保存走就地改值（注释保留），删掉整个子表 = 恢复跟随全局。
+# [action.models.bai]
+# head_scale = 1.2
+# body_scale = 0.9
+# expression_scale = 1.0
+
+[performance]
+# 整段表演层（导演 / 大脑，2026-09-22）——**默认关**。
+#
+# 2026-10-08 改口径：它是**显式 opt-in** 的整段路径（开关就是本段的 enabled）。
+# 产品缺省（enabled=false）走**二路按句清洗**：主链边流边切句，一句闭合就交给
+# 同一个对话模型拿 {"display","speech"}，立刻送 TTS——**不等整段回复收齐**。
+# 打开本段才会用下面这份 JSON 的 speak/segments 决定本轮 TTS / 上屏。
+#
+# 分工（用户 2026-09-22 敲定）：
+#   主模型 = 酒馆式角色扮演 + 上下文/记忆注入；**不暴露任何工具**；
+#            主模型**不负责表演**（人设与记忆只写身份与剧情）。
+#   表演层 = 每轮异步调用一次**独立端点**，收「用户输入 + 主模型原文」，
+#            交回**一份合法化 JSON**：{"speak": string|null, "cues":[...]}。
+#            speak = 本轮 TTS / 上屏的唯一真源；cues 进既有 WS action_cue 帧。
+# 默认关时主链行为与没有本段时**逐字一致**（边流边切句边送 TTS；规则导演照旧）。
+#
+# 契约终稿（schema / 校验 / 回退原因码 / 与 director Mod staging 的并存关系）：
+# docs/architecture/performance-layer-v0.md
+#
+# **推荐**：只开本段（enabled=true）；director Mod 的 staging_enabled 保持 false。
+# 两者同开不会双投递（表演层开着时 host 不把 SentenceReady 转给 Mod），
+# 但 staging 空转没有收益；规则 cue 兜底由 host 注入，不依赖 staging。
+enabled = false
+# 独立端点（与 [llm] / [tts] 无关）：OpenAI 兼容，请求路径 <base_url>/chat/completions。
+# 留空 = 开了闸也没接上：每轮走确定性回退（speak=清洗(原文) + 规则 cue），
+# 状态面 performance.wired=false，日志有 performance_disabled 原因码。
+# base_url = "http://127.0.0.1:11434/v1"
+# model = "qwen2.5:7b"
+# 密钥**只写变量名**，值住 .env（同 [llm] / [tts] 的纪律）。
+# api_key_env = "LIVE2D_AI_PERFORMANCE_API_KEY"
+# 单次调用超时（毫秒；钳 100..=30000）。比主模型宽：非流式一次往返，
+# 且本轮**开声要等它返回**（用户已接受这份延迟）。
+# timeout_ms = 4000
+# structured output 策略：auto（缺省；先 json_schema strict，上游 4xx 时降级
+# 「只输出 JSON」提示）/ json_schema（强制）/ prompt（只发提示）。
+# structured = "auto"
+
+[asr]
+# 语音识别（按住说话）复用 DeepSeek ASR：只声明环境变量名，密钥不写文件。
+api_key_env = "DEEPSEEK_API_KEY"

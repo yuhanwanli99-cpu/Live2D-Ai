@@ -337,7 +337,12 @@ def pack(
     )
     write_manifest(payload, manifest)
     zip_path = out_dir / archive_name
-    write_zip(payload, zip_path, files)
+    # manifest 必须进 ZIP，但它不在自己的 files[] 清单里（不能自哈希）。
+    zip_files = sorted(
+        files + [payload / MANIFEST_NAME],
+        key=lambda item: _rel_posix(payload, item),
+    )
+    write_zip(payload, zip_path, zip_files)
     entries: list[tuple[str, str]] = [(zip_path.name, sha256_file(zip_path))]
     if setup_path is not None:
         if not setup_path.is_file():

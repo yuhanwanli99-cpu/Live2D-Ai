@@ -111,6 +111,7 @@ def test_zip_names_sorted_and_utf8_flag(tmp_path: Path) -> None:
     with zipfile.ZipFile(out / ZIP_NAME) as zf:
         names = zf.namelist()
         assert names == sorted(names)
+        assert pack.MANIFEST_NAME in names, "包内 manifest 必须随 ZIP 分发"
         chinese = zf.getinfo("启动 Live2D-Ai.cmd")
         assert chinese.flag_bits & 0x800, "中文文件名必须带 UTF-8 标志"
         assert zf.testzip() is None
