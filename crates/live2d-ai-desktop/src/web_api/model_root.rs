@@ -53,6 +53,54 @@ pub(crate) fn model_url_for_rel(rel: &str) -> String {
     format!("/models/{rel}")
 }
 
+/// 在**唯一模型根**内解析 registry 给出的 `*.model3.json` 相对路径。
+///
+/// 原生渲染流（`/ws/render`）用它，不再走「cwd + 固定 bai 路径」：
+/// - 必须是相对路径，拒绝绝对路径、`..`、反斜杠（盘符 / UNC 也在此拒绝）；
+/// - 目标必须是 `.model3.json` 文件且存在；
+/// - 规范化后必须仍在 `root` 内（防 symlink / junction 指到根外）。
+///
+/// 错误是可读字符串：调用方原样放进 `error.message`，排障时要能一眼区分
+/// 「没有模型」「文件被删」「路径越界」。
+pub(crate) fn resolve_model3_in_root(root: &std::path::Path, rel: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    if rel.is_empty() {
+        return Err("模型路径为空".to_string());
+    }
+    if rel.contains('\\') {
+        return Err(format!("模型路径含反斜杠：{rel}"));
+    }
+    let rel_path = std::path::Path::new(rel);
+    if rel_path.is_absolute() {
+        return Err(format!("模型路径必须是相对路径：{rel}"));
+    }
+    if rel_path
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(format!("模型路径含 . / .. 等非普通段：{rel}"));
+    }
+    if !rel.ends_with(".model3.json") {
+        return Err(format!("模型路径不是 .model3.json：{rel}"));
+    }
+
+    let root_canon = root
+        .canonicalize()
+        .map_err(|err| format!("模型根不可用（{}）：{err}", root.display()))?;
+    let path = root.join(rel_path);
+    if !path.is_file() {
+        return Err(format!("模型文件不存在：{}", path.display()));
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|err| format!("模型文件无法规范化（{}）：{err}", path.display()))?;
+    if !canonical.starts_with(&root_canon) {
+        return Err(format!("模型路径越出模型根：{rel}"));
+    }
+    Ok(canonical)
+}
+
 /// 仓库内模型根：`<cwd>/assets/models`；cwd 不在仓库根时**向上找**仓库根。
 ///
 /// 静态服务与 registry / import 都只能用它，见模块头注。
@@ -309,5 +357,66 @@ mod tests {
         let empty = std::path::Path::new("/definitely/not/a/real/model/root");
         let entries = scan_installed_model3(empty, "x/y.model3.json");
         assert!(entries.is_empty());
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "model-root-resolve-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// 正常模型：解析成根内的规范绝对路径。
+    #[test]
+    fn resolve_model3_accepts_a_model_inside_the_root() {
+        let root = temp_root("ok");
+        std::fs::create_dir_all(root.join("neko/runtime")).unwrap();
+        let model = root.join("neko/runtime/neko.model3.json");
+        std::fs::write(&model, "{}").unwrap();
+        let resolved = resolve_model3_in_root(&root, "neko/runtime/neko.model3.json").unwrap();
+        assert!(resolved.ends_with("neko/runtime/neko.model3.json"));
+        assert!(resolved.is_absolute());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 文件被删：明确报「不存在」，不是路径越界。
+    #[test]
+    fn resolve_model3_reports_missing_file() {
+        let root = temp_root("missing");
+        std::fs::create_dir_all(&root).unwrap();
+        let err = resolve_model3_in_root(&root, "neko/runtime/neko.model3.json").unwrap_err();
+        assert!(err.contains("不存在"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 越界路径（.. / 绝对路径 / 反斜杠 / 非 model3）一律拒绝。
+    #[test]
+    fn resolve_model3_rejects_escape_shapes() {
+        let root = temp_root("escape");
+        std::fs::create_dir_all(root.join("neko")).unwrap();
+        std::fs::write(root.join("neko/a.model3.json"), "{}").unwrap();
+        let outside = root.parent().unwrap().join("outside.model3.json");
+        std::fs::write(&outside, "{}").unwrap();
+        for rel in [
+            "../outside.model3.json",
+            "neko/../../outside.model3.json",
+            "neko\\a.model3.json",
+            "/etc/a.model3.json",
+            "neko/a.model3.json.bak",
+            "",
+        ] {
+            assert!(
+                resolve_model3_in_root(&root, rel).is_err(),
+                "应拒绝 {rel:?}"
+            );
+        }
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

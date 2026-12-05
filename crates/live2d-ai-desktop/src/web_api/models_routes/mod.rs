@@ -244,10 +244,25 @@ pub(crate) struct ActiveModel {
     pub url: String,
 }
 
+/// 当前舞台模型的三态。
+///
+/// 原生渲染流（/ws/render）要区分「从未导入」「active 文件被删」与「有模型」：
+/// 前者是空舞台提示，后者要如实报文件缺失；不能像 app/status 那样都折叠成
+/// 空字符串（那是状态栏语义，够用；渲染流需要可操作的原因）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ActiveModelState {
+    /// 有可显示的模型（registry active 或出厂兜底）。
+    Ready(ActiveModel),
+    /// registry 指向 active，但文件不可用，且没有出厂兜底可回退。
+    Missing(String),
+    /// 从未激活，也没有出厂兜底。
+    None,
+}
+
 /// 解析当前 active 模型，并做**启动恢复**校验（0.3.5）。
 ///
 /// 规则（与 Lead 裁决逐条对应）：
-/// 1. registry.active_id 指向的 entry 存在、且 `model3_rel_path` 文件真的在盘上
+/// 1. registry.active_id 指向的 entry 存在、且 model3_rel_path 文件真的在盘上
 ///    → 就用它；
 /// 2. 否则按**无 active** 回退出厂白模（id 与 URL 一起回退）并 warn；
 ///    **不写盘**——registry 仍是用户/上次运行留下的样子，下一次 activate 才落盘；
@@ -256,6 +271,18 @@ pub(crate) struct ActiveModel {
 /// 第 2 条同时覆盖「entry 不存在」与「entry 在 but model3 被删」两种坏状态；
 /// 前端因此永远拿不到一个必然 404 的 active URL。
 pub(crate) fn active_model(store: &ModelStore) -> ActiveModel {
+    match active_model_state(store) {
+        ActiveModelState::Ready(model) => model,
+        ActiveModelState::Missing(reason) => {
+            eprintln!("[warn] {reason}；按无 active 回退出厂白模（id/URL 同步回退，不写盘）");
+            ActiveModel::default()
+        }
+        ActiveModelState::None => ActiveModel::default(),
+    }
+}
+
+/// active_model 的**可解释**版本：保留「为什么没有模型」。
+pub(crate) fn active_model_state(store: &ModelStore) -> ActiveModelState {
     let (registered, invalid_reason) = match store.inner.read() {
         Ok(g) => {
             let active = g.active_id.as_deref().filter(|id| !id.is_empty());
@@ -279,20 +306,24 @@ pub(crate) fn active_model(store: &ModelStore) -> ActiveModel {
         }
         Err(e) => (None, Some(format!("registry 锁毒化：{e}"))),
     };
-    if let Some(reason) = invalid_reason {
-        eprintln!("[warn] {reason}；按无 active 回退出厂白模（id/URL 同步回退，不写盘）");
-    }
     let builtin_id = crate::web_api::model_root::builtin_model_id();
     let builtin_rel = crate::web_api::model_root::builtin_model3_rel_path();
     let builtin_present = store.assets_root.join(builtin_rel).is_file();
-    pick_active_model(
+    let picked = pick_active_model(
         registered
             .as_ref()
             .map(|(id, rel)| (id.as_str(), rel.as_str())),
         builtin_id,
         builtin_rel,
         builtin_present,
-    )
+    );
+    if !picked.id.is_empty() && !picked.url.is_empty() {
+        return ActiveModelState::Ready(picked);
+    }
+    match invalid_reason {
+        Some(reason) => ActiveModelState::Missing(reason),
+        None => ActiveModelState::None,
+    }
 }
 
 /// [`active_model`] 的纯决策内核（不碰注册表与文件系统，便于穷举用例）。

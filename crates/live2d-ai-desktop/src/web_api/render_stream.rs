@@ -41,7 +41,13 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use std::path::PathBuf;
+
 use crate::web_api::desktop_preset::{CorePresetSink, DesktopPresetDriver, PresetEvent, bridge};
+use crate::web_api::model_root::resolve_model3_in_root;
+use crate::web_api::models_routes::{
+    ActiveModelState, ModelStore, active_model_state, default_store,
+};
 use l2d::asset::ModelPackage;
 use l2d::model::LoadedModel;
 use l2d::renderer::{FIXED_DT_60HZ, OffscreenRenderer};
@@ -80,12 +86,6 @@ pub const DEFAULT_WIDTH: u32 = 960;
 pub const DEFAULT_HEIGHT: u32 = 540;
 /// 目标帧率（30fps；Flutter 侧 RawImage 呈现足够，GPU 余量见 m2-step1）。
 pub const TARGET_FPS: u32 = 30;
-/// 默认模型（相对 cwd；打包树约定 assets/models/... 与 exe 同级）。
-pub const DEFAULT_MODEL_REL: &str = "assets/models/bai/runtime/bai.model3.json";
-/// 默认模型 id（loaded.model.id）。
-pub const DEFAULT_MODEL_ID: &str = "bai";
-/// 默认模型 URL（loaded.model.url / loaded.url；与本机 /models/* 静态路由同源）。
-pub const DEFAULT_MODEL_URL: &str = "/models/bai/runtime/bai.model3.json";
 /// 口型参数 id（Live2D 标准参数）。
 pub const MOUTH_PARAM: &str = "ParamMouthOpenY";
 /// 外置动作预设表：打包树相对 cwd（与 wasm 渲染面同一份文件）。
@@ -166,6 +166,8 @@ pub struct RenderHub {
     next_id: AtomicU64,
     seq: AtomicU32,
     started: AtomicBool,
+    /// 模型选择代数：activate / 文件变化时 +1，帧循环据此即时重载（不等重连）。
+    model_generation: AtomicU64,
     /// 口型电平（f32 bits：AtomicU32 存 f32::to_bits）。
     mouth_bits: AtomicU32,
     width: u32,
@@ -182,6 +184,7 @@ impl RenderHub {
             next_id: AtomicU64::new(1),
             seq: AtomicU32::new(0),
             started: AtomicBool::new(false),
+            model_generation: AtomicU64::new(0),
             mouth_bits: AtomicU32::new(0),
             width,
             height,
@@ -204,6 +207,16 @@ impl RenderHub {
             .lock()
             .map(|s| s.len())
             .unwrap_or_else(|e| e.into_inner().len())
+    }
+
+    /// 模型选择代数（activate 后由请求线程推进）。
+    pub fn model_generation(&self) -> u64 {
+        self.model_generation.load(Ordering::SeqCst)
+    }
+
+    /// 标记「当前该显示的模型可能变了」，让帧循环立即重载。
+    pub fn notify_model_changed(&self) {
+        self.model_generation.fetch_add(1, Ordering::SeqCst);
     }
 
     /// 口型电平（0..1）。诊断/单测读取用；渲染循环读的是
@@ -261,9 +274,17 @@ impl RenderHub {
     }
 
     fn broadcast_error(&self, message: impl Into<String>) {
+        self.broadcast_error_kind("internal", message);
+    }
+
+    /// 带可分类 kind 的错误帧：model_path / model_file / model_parse / model_load /
+    /// gpu / render。前端排障与「失败态」文案靠 kind，不靠解析中文 message。
+    fn broadcast_error_kind(&self, kind: &str, message: impl Into<String>) {
         let message = message.into();
-        tracing::error!(target: "mod", "render 流失败：{message}");
-        self.broadcast_text(serde_json::json!({"type": "error", "message": message}).to_string());
+        tracing::error!(target: "mod", kind, "render 流失败：{message}");
+        self.broadcast_text(
+            serde_json::json!({"type": "error", "kind": kind, "message": message}).to_string(),
+        );
     }
 
     /// 首个订阅者起渲染线程；已有线程在跑则什么都不做。
@@ -298,51 +319,171 @@ pub fn hub() -> &'static Arc<RenderHub> {
     HUB.get_or_init(|| Arc::new(RenderHub::from_env()))
 }
 
-/// 渲染线程主体：加载模型 → 30fps update/render/编码广播；无订阅者时退出。
+/// 通知渲染流：模型选择已变化（activate 成功后调用；没有运行中的流时为空操作）。
+pub fn notify_model_changed() {
+    hub().notify_model_changed();
+}
+
+/// 渲染线程主体：ready → 选模 → 装载 → 30fps 出帧；模型变化时自动重载。
+///
+/// 状态（原生舞台）：
+/// - 无模型 / active 文件缺失：发 no-model / model-missing 后**等待**激活，
+///   不反复报错、不退出连接；激活（notify_model_changed）后自动装载；
+/// - 正在装载：发 loading（带真实 id/url）；
+/// - 就绪：发 loaded（真实 id/url）后出帧；
+/// - 失败：error（kind=model_path/model_file/model_parse/model_load/gpu/render），
+///   线程退出；客户端重试重连会重新起线程。
 fn render_loop(hub: &Arc<RenderHub>) {
-    // 先报 ready：客户端「已连接」状态由它驱动。
     hub.broadcast_text(serde_json::json!({"type": "ready"}).to_string());
     if hub.subscriber_count() == 0 {
         return;
     }
-    let model_path = model_path();
-    let package = match ModelPackage::load(&model_path) {
+
+    let mut announced: Option<String> = None;
+    'reload: loop {
+        if hub.subscriber_count() == 0 {
+            return;
+        }
+        let generation = hub.model_generation();
+        let choice = match current_choice() {
+            Ok(choice) => choice,
+            Err(message) => {
+                hub.broadcast_error_kind("model_path", message);
+                if !wait_for_change(hub, generation) {
+                    return;
+                }
+                announced = None;
+                continue 'reload;
+            }
+        };
+        let signature = choice.signature();
+        match &choice {
+            ModelChoice::NoModel | ModelChoice::Missing(_) => {
+                if announced.as_deref() != Some(signature.as_str()) {
+                    let (kind, message) = match &choice {
+                        ModelChoice::NoModel => (
+                            "no-model",
+                            "未导入模型：请在 设置 → 模型库 导入并激活一个模型。".to_string(),
+                        ),
+                        ModelChoice::Missing(reason) => (
+                            "model-missing",
+                            format!("当前激活的模型文件不可用：{reason}。请重新导入并激活。"),
+                        ),
+                        ModelChoice::Ready(_) => unreachable!(),
+                    };
+                    hub.broadcast_text(
+                        serde_json::json!({"type": kind, "message": message}).to_string(),
+                    );
+                    announced = Some(signature);
+                }
+                if !wait_for_change(hub, generation) {
+                    return;
+                }
+                continue 'reload;
+            }
+            ModelChoice::Ready(selection) => {
+                announced = None;
+                let Some(mut renderer) = load_renderer(hub, selection) else {
+                    // 已广播具体 error；客户端重试/重连会重新拉起线程。
+                    return;
+                };
+                match frame_loop(hub, &mut renderer, selection, generation) {
+                    FrameLoopOutcome::ModelChanged => continue 'reload,
+                    FrameLoopOutcome::NoSubscribers | FrameLoopOutcome::Fatal => return,
+                }
+            }
+        }
+    }
+}
+
+/// 等模型选择变化（激活 / 文件变化 / 注册表变化）；订阅者全退返回 false。
+fn wait_for_change(hub: &Arc<RenderHub>, generation: u64) -> bool {
+    loop {
+        if hub.subscriber_count() == 0 {
+            return false;
+        }
+        if hub.model_generation() != generation {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// 装载一个模型；失败会广播带 kind 的 error 并返回 None。
+fn load_renderer(hub: &RenderHub, selection: &SelectedModel) -> Option<OffscreenRenderer> {
+    hub.broadcast_text(
+        serde_json::json!({
+            "type": "loading",
+            "model": {"id": selection.id, "url": selection.url},
+        })
+        .to_string(),
+    );
+    let package = match ModelPackage::load(&selection.path) {
         Ok(package) => package,
         Err(err) => {
-            hub.broadcast_error(format!("模型加载失败（{}）：{err}", model_path.display()));
-            return;
+            hub.broadcast_error_kind(
+                "model_file",
+                format!("模型加载失败（{}）：{err}", selection.path.display()),
+            );
+            return None;
         }
     };
     let loaded = match LoadedModel::resolve(package) {
         Ok(loaded) => loaded,
         Err(err) => {
-            hub.broadcast_error(format!("模型运行时解析失败：{err}"));
-            return;
+            hub.broadcast_error_kind("model_parse", format!("模型运行时解析失败：{err}"));
+            return None;
         }
     };
     let (width, height) = hub.size();
     let mut renderer = match OffscreenRenderer::new(width, height) {
         Ok(renderer) => renderer,
         Err(err) => {
-            hub.broadcast_error(format!("headless GPU 初始化失败：{err}"));
-            return;
+            hub.broadcast_error_kind("gpu", format!("headless GPU 初始化失败：{err}"));
+            return None;
         }
     };
     let adapter = renderer.gpu_adapter().to_string();
     if let Err(err) = renderer.load_model(&loaded) {
-        hub.broadcast_error(format!("模型装载失败：{err}"));
-        return;
+        hub.broadcast_error_kind("model_load", format!("模型装载失败：{err}"));
+        return None;
     }
-    tracing::info!(target: "mod", adapter = %adapter, width, height, "render 流已就绪");
+    tracing::info!(
+        target: "mod",
+        adapter = %adapter,
+        width,
+        height,
+        model = %selection.url,
+        "render 流已就绪"
+    );
     hub.broadcast_text(
         serde_json::json!({
             "type": "loaded",
-            "model": {"id": DEFAULT_MODEL_ID, "url": DEFAULT_MODEL_URL},
-            "url": DEFAULT_MODEL_URL,
+            "model": {"id": selection.id, "url": selection.url},
+            "url": selection.url,
         })
         .to_string(),
     );
+    Some(renderer)
+}
 
+/// 帧循环退出原因。
+enum FrameLoopOutcome {
+    /// 模型选择变了（激活 / 文件消失 / 注册表变化）：外层重载。
+    ModelChanged,
+    /// 订阅者全退：线程结束。
+    NoSubscribers,
+    /// 出帧/步进/编码失败：已广播 error，线程结束。
+    Fatal,
+}
+
+/// 30fps 出帧主循环；每秒复查一次模型选择（另加代数即时判定）。
+fn frame_loop(
+    hub: &Arc<RenderHub>,
+    renderer: &mut OffscreenRenderer,
+    selection: &SelectedModel,
+    generation: u64,
+) -> FrameLoopOutcome {
     // 动作预设（M2）：桌面渲染与 wasm 渲染面共用同一份 l2d-preset 状态机。
     let mut presets = DesktopPresetDriver::new();
     match std::fs::read_to_string(PRESETS_REL) {
@@ -359,16 +500,30 @@ fn render_loop(hub: &Arc<RenderHub>) {
     let _ = bridge().take_lifecycles();
     let mut last_frame_at = Instant::now();
 
+    let expected = format!("ready:{}", selection.url);
+    let mut recheck_frames = TARGET_FPS;
     let period = Duration::from_micros(1_000_000 / u64::from(TARGET_FPS));
     let mut next_frame = Instant::now();
     let mut fps_window = Instant::now();
     let mut fps_count: u32 = 0;
     loop {
         if hub.subscriber_count() == 0 {
-            return;
+            return FrameLoopOutcome::NoSubscribers;
+        }
+        // 激活/切换：代数一变立刻重载，不必等客户端重连。
+        if hub.model_generation() != generation {
+            return FrameLoopOutcome::ModelChanged;
+        }
+        // 每秒复查一次选择：覆盖文件被删 / registry 被外部改写等没有代数推进的情况。
+        recheck_frames = recheck_frames.saturating_sub(1);
+        if recheck_frames == 0 {
+            recheck_frames = TARGET_FPS;
+            match current_choice() {
+                Ok(choice) if choice.signature() == expected => {}
+                _ => return FrameLoopOutcome::ModelChanged,
+            }
         }
         // 口型：宿主播放时钟（cpal 回调发布的 RMS 电平）→ ParamMouthOpenY。
-        // 渲染流自己不再持有口型来源（客户端 JSON 读侧未接，见 spawn_connection）。
         let mouth = published_mouth();
         hub.set_mouth(mouth);
         let _ = renderer.core().set_parameter(MOUTH_PARAM, mouth);
@@ -430,22 +585,22 @@ fn render_loop(hub: &Arc<RenderHub>) {
             bridge().set_diag(presets.diag_json());
         }
         if let Err(err) = renderer.update(FIXED_DT_60HZ) {
-            hub.broadcast_error(format!("模型步进失败：{err}"));
-            return;
+            hub.broadcast_error_kind("render", format!("模型步进失败：{err}"));
+            return FrameLoopOutcome::Fatal;
         }
         let frame = match renderer.render_frame() {
             Ok(frame) => frame,
             Err(err) => {
-                hub.broadcast_error(format!("出帧失败：{err}"));
-                return;
+                hub.broadcast_error_kind("render", format!("出帧失败：{err}"));
+                return FrameLoopOutcome::Fatal;
             }
         };
         let seq = hub.seq.fetch_add(1, Ordering::SeqCst) + 1;
         match encode_frame(frame.width, frame.height, seq, &frame.pixels) {
             Some(bytes) => hub.broadcast(RenderOut::Frame(Arc::new(bytes))),
             None => {
-                hub.broadcast_error("帧编码失败：像素长度与宽高不匹配");
-                return;
+                hub.broadcast_error_kind("render", "帧编码失败：像素长度与宽高不匹配");
+                return FrameLoopOutcome::Fatal;
             }
         }
         fps_count += 1;
@@ -471,23 +626,85 @@ fn render_loop(hub: &Arc<RenderHub>) {
 pub fn render_state_json() -> String {
     let hub = hub();
     let (width, height) = hub.size();
+    let model = match current_choice() {
+        Ok(ModelChoice::Ready(model)) => {
+            serde_json::json!({"state": "ready", "id": model.id, "url": model.url})
+        }
+        Ok(ModelChoice::NoModel) => serde_json::json!({"state": "no-model"}),
+        Ok(ModelChoice::Missing(message)) => {
+            serde_json::json!({"state": "missing", "message": message})
+        }
+        Err(message) => serde_json::json!({"state": "error", "message": message}),
+    };
     serde_json::json!({
         "frames": hub.frame_count(),
         "subscribers": hub.subscriber_count(),
         "width": width,
         "height": height,
         "mouth": published_mouth(),
+        "model_generation": hub.model_generation(),
+        "model": model,
         "playback": crate::audio::sentence_clock::diag_json(),
         "preset": bridge().diag(),
     })
     .to_string()
 }
 
-/// 渲染模型的绝对路径：cwd 相对路径（打包树 assets/models/...）。
-pub fn model_path() -> std::path::PathBuf {
-    std::env::current_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join(DEFAULT_MODEL_REL)
+/// 渲染流当前该显示的模型（id / 静态 URL / 已校验的磁盘路径）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectedModel {
+    id: String,
+    url: String,
+    path: PathBuf,
+}
+
+/// 选模结果的三态：有模型 / 从未导入 / active 文件缺失。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModelChoice {
+    Ready(SelectedModel),
+    NoModel,
+    Missing(String),
+}
+
+impl ModelChoice {
+    /// 变化判定签名：帧循环每秒复查一次，签名变了就重载。
+    fn signature(&self) -> String {
+        match self {
+            Self::Ready(model) => format!("ready:{}", model.url),
+            Self::NoModel => "no-model".to_string(),
+            Self::Missing(reason) => format!("missing:{reason}"),
+        }
+    }
+}
+
+/// 生产入口：唯一模型根（model_root）+ 磁盘 registry；**不读 cwd**。
+fn current_choice() -> Result<ModelChoice, String> {
+    choice_from_store(&default_store())
+}
+
+/// 从 ModelStore 解析当前舞台该显示的模型。
+///
+/// 路径必须落在模型根内（resolve_model3_in_root 做规范化与越界校验）；
+/// registry 说 active 但文件不在时由 active_model_state 如实返回 Missing，
+/// 不是静默回白模。
+fn choice_from_store(store: &ModelStore) -> Result<ModelChoice, String> {
+    match active_model_state(store) {
+        ActiveModelState::Ready(active) => {
+            let rel = active
+                .url
+                .strip_prefix("/models/")
+                .filter(|rel| !rel.is_empty())
+                .ok_or_else(|| format!("active 模型 URL 形状异常：{:?}", active.url))?;
+            let path = resolve_model3_in_root(&store.assets_root, rel)?;
+            Ok(ModelChoice::Ready(SelectedModel {
+                id: active.id,
+                url: active.url,
+                path,
+            }))
+        }
+        ActiveModelState::Missing(reason) => Ok(ModelChoice::Missing(reason)),
+        ActiveModelState::None => Ok(ModelChoice::NoModel),
+    }
 }
 
 /// 一条 /ws/render 连接的写线程体（泛型避免在公开 API 里泄露 tiny_http 的流类型）。
@@ -709,5 +926,123 @@ mod tests {
         assert!(saw_loaded, "应收到 loaded 文本帧");
         let (width, height, seq, len) = first_frame.expect("应收到至少一帧二进制帧");
         println!("GPU 出帧：{width}x{height} seq={seq} 帧长={len}B");
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "render-choice-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn registry_json(active_id: &str, model3_rel_path: &str) -> String {
+        format!(
+            r#"{{
+              "schema_version": 1,
+              "active_id": "{active_id}",
+              "entries": {{
+                "{active_id}": {{
+                  "id": "{active_id}",
+                  "display_name": "{active_id}",
+                  "source": "local_import",
+                  "relative_dir": "{active_id}",
+                  "model3_rel_path": "{model3_rel_path}",
+                  "manifest": {{
+                    "version": 3,
+                    "moc3_file": "m.moc3",
+                    "texture_files": [],
+                    "physics_file": null,
+                    "display_info_file": null,
+                    "layout": {{"center_x": 0.0, "center_y": 0.0, "width": 1.0, "height": 1.0}}
+                  }},
+                  "display": {{"scale": 1.0, "offset_x": 0.0, "offset_y": 0.0, "rotation": 0.0, "fit_mode": "contain"}},
+                  "stage": {{"width": 360, "height": 540, "background_type": "transparent", "background_color": "transparent", "background_image": "", "background_opacity": 1.0}},
+                  "imported_at": "2026-12-05T00:00:00Z",
+                  "builtin": false
+                }}
+              }}
+            }}"#
+        )
+    }
+
+    fn store_with_registry(root: &std::path::Path, json: &str) -> ModelStore {
+        std::fs::write(root.join("model_registry.json"), json).unwrap();
+        ModelStore::from_disk(root.to_path_buf(), root.join("model_registry.json"))
+    }
+
+    /// active 模型：id / URL / 磁盘路径都来自同一个根，且路径已规范化。
+    #[test]
+    fn choice_prefers_the_activated_model_under_the_single_root() {
+        let root = temp_dir("active");
+        std::fs::create_dir_all(root.join("neko/runtime")).unwrap();
+        std::fs::write(root.join("neko/runtime/neko.model3.json"), "{}").unwrap();
+        let store = store_with_registry(
+            &root,
+            &registry_json("neko", "neko/runtime/neko.model3.json"),
+        );
+        match choice_from_store(&store).unwrap() {
+            ModelChoice::Ready(model) => {
+                assert_eq!(model.id, "neko");
+                assert_eq!(model.url, "/models/neko/runtime/neko.model3.json");
+                assert!(model.path.ends_with("neko/runtime/neko.model3.json"));
+            }
+            other => panic!("应选中 active 模型，得到 {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 从未导入且没有出厂模型：明确是 NoModel（不是错误）。
+    #[test]
+    fn choice_reports_no_model_when_nothing_is_imported() {
+        let root = temp_dir("none");
+        let store = ModelStore::from_disk(root.clone(), root.join("model_registry.json"));
+        assert_eq!(choice_from_store(&store).unwrap(), ModelChoice::NoModel);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// active 文件被删：报 Missing（带原因），不静默回白模。
+    #[test]
+    fn choice_reports_missing_when_the_active_file_is_gone() {
+        let root = temp_dir("missing");
+        let store = store_with_registry(
+            &root,
+            &registry_json("neko", "neko/runtime/neko.model3.json"),
+        );
+        match choice_from_store(&store).unwrap() {
+            ModelChoice::Missing(reason) => assert!(reason.contains("不存在"), "{reason}"),
+            other => panic!("应报文件缺失，得到 {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// registry 被篡改成越界路径：选择直接报错，不把渲染线程带到根外。
+    #[test]
+    fn choice_rejects_an_active_path_outside_the_model_root() {
+        let root = temp_dir("escape");
+        let outside = root.parent().unwrap().join("outside.model3.json");
+        std::fs::write(&outside, "{}").unwrap();
+        let store = store_with_registry(&root, &registry_json("neko", "../outside.model3.json"));
+        let err = choice_from_store(&store).unwrap_err();
+        assert!(err.contains("非普通段") || err.contains("越"), "{err}");
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 代数：激活后 +1，帧循环据此即时重载。
+    #[test]
+    fn model_generation_advances_on_notify() {
+        let hub = RenderHub::from_env();
+        assert_eq!(hub.model_generation(), 0);
+        hub.notify_model_changed();
+        assert_eq!(hub.model_generation(), 1);
+        hub.notify_model_changed();
+        assert_eq!(hub.model_generation(), 2);
     }
 }

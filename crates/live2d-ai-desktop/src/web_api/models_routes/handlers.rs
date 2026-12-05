@@ -290,6 +290,9 @@ pub(crate) fn handle_activate(store: &ModelStore, id: &str) -> Response<Cursor<V
         }
         return persist_failed_response(&e);
     }
+    // 原生桌面帧流（/ws/render）由宿主自己盯 registry：推进选择代数，已连接的
+    // 会话窗口会立即重载新模型（web 渲染面仍按前端 sendSync 的旧契约，不受影响）。
+    crate::web_api::render_stream::notify_model_changed();
     json_response(
         StatusCode(200),
         &ActivateResponse {
@@ -297,8 +300,10 @@ pub(crate) fn handle_activate(store: &ModelStore, id: &str) -> Response<Cursor<V
             prev_active_id: prev,
             // **热换契约（rc.2 2026-09-12 冻结）**：activate 只改 registry 并回一个
             // **可 GET 的** `model_url`（`/models/<rel>`，静态路由读同一个根）；
-            // 真正换模由**前端** `sendSync(model: url)` 发起，以渲染面
-            // `stage-ack` / `loaded` 回执为准——后端不推送、不通知渲染面。
+            // web 渲染面的换模由**前端** `sendSync(model: url)` 发起，以渲染面
+            // `stage-ack` / `loaded` 回执为准。**例外**：原生桌面帧流（/ws/render）
+            // 由宿主自己盯 registry，activate 后主动重载并广播 loaded（见上面
+            // notify_model_changed）——这是宿主内部行为，不改本响应契约。
             //
             // 渲染面本来就支持热换，所以这里**恒为 `false`**：恒为 `true` 会骗前端
             // 去提示「需重启」，而重启其实不是必需的（这正是「激活了但没换皮」
