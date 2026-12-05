@@ -458,6 +458,9 @@ class _ShellRootState extends State<ShellRoot> {
   /// 与 [_stagePhase] 那条 `onPhaseChanged` 是同一接法。
   double? _stageProgress;
 
+  /// 舞台提示（无模型 / active 文件缺失等非错误状态；`null` = 无）。
+  String? _stageNotice;
+
   /// 开发者模式（来自 `GET /api/v1/app/status`，与 `--dev-mode` 启动参数一致）。
   ///
   /// 取不到就是 `false`：dev 分区多显示一项的风险，远小于「开发模式下少东西」。
@@ -583,6 +586,12 @@ class _ShellRootState extends State<ShellRoot> {
             onProgress: (double? v) {
               if (mounted && v != _stageProgress) {
                 setState(() => _stageProgress = v);
+              }
+            },
+            // 无模型 / 文件缺失等非错误提示 → 宿主快照，再由 StageHost 显示。
+            onStageNotice: (String? notice) {
+              if (mounted && notice != _stageNotice) {
+                setState(() => _stageNotice = notice);
               }
             },
             // 渲染面回执 → 缩放百分比。**首屏也要有值**：过去只在上一次
@@ -769,6 +778,7 @@ class _ShellRootState extends State<ShellRoot> {
           modelName: _modelName,
           stagePhase: _stagePhase,
           stageProgress: _stageProgress,
+          stageNotice: _stageNotice,
           stageError: _stageKey.currentState?.errorMessage,
           onRetryStage: () => _stageKey.currentState?.retry(),
           announcement: _live.hasAnnouncement ? _live.announcement : null,

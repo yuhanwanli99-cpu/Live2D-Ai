@@ -159,6 +159,7 @@ class AppShell extends StatefulWidget {
     this.modelName,
     this.stagePhase = Live2DBridgePhase.loading,
     this.stageProgress,
+    this.stageNotice,
     this.stageError,
     this.onRetryStage,
     this.listenSupported = false,
@@ -395,6 +396,9 @@ class AppShell extends StatefulWidget {
 
   /// 加载进度 0..1。
   final double? stageProgress;
+
+  /// 舞台提示（无模型 / active 文件缺失等非错误状态；`null` = 无）。
+  final String? stageNotice;
 
   /// 渲染面错误文案。
   final String? stageError;

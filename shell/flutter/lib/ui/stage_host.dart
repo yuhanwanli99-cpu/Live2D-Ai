@@ -23,6 +23,7 @@ class StageHost extends StatelessWidget {
     required this.stage,
     required this.phase,
     this.progress,
+    this.notice,
     this.errorMessage,
     this.onRetry,
     this.overlayTop,
@@ -47,6 +48,11 @@ class StageHost extends StatelessWidget {
 
   /// 错误文案。
   final String? errorMessage;
+
+  /// 舞台提示（无模型 / active 文件缺失等**非错误**状态；`null` = 无）。
+  ///
+  /// 只在 ready 时显示；它不是错误覆盖层，用 `IgnorePointer` 包住，不挡舞台交互。
+  final String? notice;
 
   /// 「重试」回调（重建 iframe）。
   final VoidCallback? onRetry;
@@ -97,6 +103,18 @@ class StageHost extends StatelessWidget {
                 child: _StageErrorOverlay(
                   message: errorMessage,
                   onRetry: onRetry,
+                ),
+              ),
+            // 无模型 / 文件缺失：非错误提示。不套 StagePointerInterceptor——
+            // 它不接收点击，只是说明「舞台为什么空着」。
+            if (notice != null && phase == Live2DBridgePhase.ready)
+              IgnorePointer(
+                child: Align(
+                  alignment: Alignment.bottomLeft,
+                  child: Padding(
+                    padding: const EdgeInsets.all(Space.s3),
+                    child: _StageNoticeBanner(message: notice!),
+                  ),
                 ),
               ),
             if (overlayTop != null)
@@ -193,6 +211,35 @@ class _StageErrorOverlay extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// 非错误提示条（无模型 / 文件缺失）。只读文本，不接收点击。
+class _StageNoticeBanner extends StatelessWidget {
+  const _StageNoticeBanner({required this.message});
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final AppPalette palette = appPaletteOf(context);
+    final TextTheme text = Theme.of(context).textTheme;
+    return Semantics(
+      label: '舞台提示',
+      container: true,
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 320),
+        padding: const EdgeInsets.symmetric(
+          horizontal: Space.s3,
+          vertical: Space.s2,
+        ),
+        decoration: BoxDecoration(
+          color: palette.raised,
+          borderRadius: BorderRadius.circular(AppRadius.md),
+        ),
+        child: Text(message, style: text.bodySmall),
       ),
     );
   }

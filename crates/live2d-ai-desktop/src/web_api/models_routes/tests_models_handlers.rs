@@ -124,11 +124,17 @@ fn handle_activate_then_delete_active_rejected() {
     );
     assert_eq!(resp.status_code().0, 200);
     // activate
+    let generation_before = crate::web_api::render_stream::hub().model_generation();
     let resp = dispatch(&store, &Method::Post, "/api/v1/models/actdel/activate", "");
     assert_eq!(resp.status_code().0, 200);
     let body = body_to_string(resp);
     assert!(body.contains("\"active_id\":\"actdel\""), "body = {body}");
     assert!(body.contains("\"prev_active_id\":null"), "body = {body}");
+    // 原生帧流靠代数感知「换模了」，activate 必须推进它（否则会话窗口不会重载）。
+    assert!(
+        crate::web_api::render_stream::hub().model_generation() > generation_before,
+        "activate 成功后必须推进渲染选择代数"
+    );
     // 删除激活模型 → 409 model_active
     let resp = dispatch(&store, &Method::Delete, "/api/v1/models/actdel", "");
     assert_eq!(resp.status_code().0, 409);

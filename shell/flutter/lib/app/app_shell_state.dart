@@ -395,6 +395,7 @@ class AppShellState extends State<AppShell> {
             stage: widget.stage,
             phase: widget.stagePhase,
             progress: widget.stageProgress,
+            notice: widget.stageNotice,
             errorMessage: widget.stageError,
             onRetry: widget.onRetryStage,
             modelName: widget.modelName,

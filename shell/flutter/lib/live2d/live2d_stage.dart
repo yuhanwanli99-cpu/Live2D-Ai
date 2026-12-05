@@ -49,6 +49,7 @@ class Live2DStage extends StatefulWidget {
     this.onModelLoaded,
     this.onModelSwapped,
     this.onModelSwapFailed,
+    this.onStageNotice,
   });
 
   /// 可选：渲染面模型路径（缺省由渲染端决定）。
@@ -157,6 +158,12 @@ class Live2DStage extends StatefulWidget {
   /// 这里不把整个舞台打成 error，否则用户会失去仍在正常显示的旧皮套。
   final ValueChanged<String>? onModelSwapFailed;
 
+  /// 舞台提示变化（无模型 / active 文件缺失等**非错误**状态；`null` = 清除）。
+  ///
+  /// 与 [onError] 分开：无模型不是故障，不能画成「模型加载失败」；宿主把它
+  /// 显示成一条可操作提示，聊天/音频/Mod 照常。只在值变化时回调。
+  final ValueChanged<String?>? onStageNotice;
+
   /// 渲染面就绪回调（**每次**进入 ready 都触发，含错误后 [Live2DStageState.retry]
   /// 重建 iframe）。
   ///
@@ -183,6 +190,7 @@ class Live2DStageState extends State<Live2DStage>
   StageAckEvent? _lastAck;
   Live2DBridgePhase? _lastReportedPhase;
   double? _lastReportedProgress;
+  String? _lastReportedNotice;
   int _generation = 0;
   bool _readyNotified = false;
 
@@ -330,6 +338,12 @@ class Live2DStageState extends State<Live2DStage>
       _lastReportedPhase = phase;
       widget.onPhaseChanged?.call(phase);
       needsBuild = true;
+    }
+    // 舞台提示（无模型 / 文件缺失）→ 宿主；与错误态分开，不改覆盖层语义。
+    final notice = _bridge?.stageNotice;
+    if (notice != _lastReportedNotice) {
+      _lastReportedNotice = notice;
+      widget.onStageNotice?.call(notice);
     }
     final progress = _bridge?.progress;
     if (progress != _lastReportedProgress) {
