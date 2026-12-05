@@ -138,8 +138,10 @@ pub mod security;
 pub mod settings_routes;
 /// Supervisor 运行时槽位（D-P0C 拆分承载）。
 pub mod supervisor_slot;
+pub mod task_limit;
 /// `start_server` 实际端口解析（M1R，desk-pet 拆分）。
 #[cfg(test)]
+mod tests_body_limit;
 mod tests_bound_port;
 #[cfg(test)]
 mod tests_dev_mode;

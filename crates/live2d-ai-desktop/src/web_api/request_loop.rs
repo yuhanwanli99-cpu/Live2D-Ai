@@ -13,9 +13,24 @@
 //! 响应出口仍是 `respond_and_log`（分级日志不丢）；协议 1 的启动 / 停止
 //! 行为不变（只是从另一条线程回同一个响应）。
 
-use tiny_http::{Method, Response};
+use std::io::{Cursor, Read};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use tiny_http::{Header, Method, Response, StatusCode};
 
 use super::{ServerContext, dispatch_with_security, respond_and_log, strip_query};
+use crate::web_api::task_limit::TaskLimiter;
+
+/// 通用 JSON body 上限（1 MiB）。超限必须 413，不静默截断。
+const MAX_BODY_BYTES: u64 = 1024 * 1024;
+
+/// POST /api/v1/mods/discovered 的入口并发上限。
+///
+/// 协议 2 启动门会派生线程等待子进程 hello/ready；不设上限时，本机进程可以
+/// 用请求洪峰把线程数撑爆。上限内派生，超限立刻 429（不排队、不阻塞主循环）。
+const MAX_DISCOVERED_CONCURRENCY: usize = 8;
+static DISCOVERED_LIMITER: LazyLock<Arc<TaskLimiter>> =
+    LazyLock::new(|| TaskLimiter::new(MAX_DISCOVERED_CONCURRENCY));
 
 pub fn run_request_loop(server: tiny_http::Server, ctx: ServerContext) {
     // 0.4.6：打包树（`feature = "packed-mods"`）起外部注入队列泵——handler 只
@@ -125,7 +140,14 @@ pub fn run_request_loop(server: tiny_http::Server, ctx: ServerContext) {
             }
             continue;
         }
-        let body_str = read_body_from_request(&mut request);
+        let body_str = match read_body_from_request(&mut request) {
+            Ok(body) => body,
+            Err(err) => {
+                let resp = body_error_response(err);
+                respond_and_log(request, &method, &path, "body.reject", resp);
+                continue;
+            }
+        };
         // S6（2026-11-29）：协议 2 HTTP 端点（Bearer 令牌，见 mod_runtime::http
         // 头注；前置于 dispatch，不进浏览器同源 API 面）。
         if crate::web_api::mod_runtime::is_http_path(&path) {
@@ -144,15 +166,39 @@ pub fn run_request_loop(server: tiny_http::Server, ctx: ServerContext) {
         // 必然超时。故本请求交给独立线程处理并 respond，主循环继续收 hello /
         // ready。协议 1 的启动 / 停止行为不变（只是从另一条线程回同一个响应）。
         if method == Method::Post && path == crate::web_api::mods_routes::MODS_DISCOVERED_PATH {
+            // C1（2026-12-06）：并发有界 + spawn 失败可响应。
+            let Some(permit) = DISCOVERED_LIMITER.try_acquire() else {
+                let resp = busy_response(
+                    "mods_discovered_busy",
+                    format!(
+                        "并发的 discovered 请求过多（上限 {MAX_DISCOVERED_CONCURRENCY}），请稍后重试"
+                    ),
+                    serde_json::json!({"limit": MAX_DISCOVERED_CONCURRENCY}),
+                );
+                respond_and_log(request, &method, &path, "mods.discovered_busy", resp);
+                continue;
+            };
             let ctx_for = ctx.clone();
             let body = body_str;
             let origin = origin.clone();
             let content_type = content_type.clone();
             let method_for_log = method.clone();
             let path_for_log = path.clone();
+            // request 放进槽位：spawn 失败时主线程还能取回来回一个可重试响应
+            //（thread::Builder::spawn 的 Err 会丢弃闭包，闭包里的 request 取不回）。
+            let slot: Arc<Mutex<Option<tiny_http::Request>>> = Arc::new(Mutex::new(Some(request)));
+            let slot_for_thread = Arc::clone(&slot);
             let spawned = std::thread::Builder::new()
                 .name("mods-discovered".to_string())
                 .spawn(move || {
+                    let _permit = permit;
+                    let request = match slot_for_thread.lock() {
+                        Ok(mut guard) => guard.take(),
+                        Err(poisoned) => poisoned.into_inner().take(),
+                    };
+                    let Some(request) = request else {
+                        return;
+                    };
                     let resp = crate::web_api::mods_routes::handle_discovered_select(
                         &ctx_for,
                         &body,
@@ -169,6 +215,24 @@ pub fn run_request_loop(server: tiny_http::Server, ctx: ServerContext) {
                 });
             if let Err(err) = spawned {
                 tracing::error!(target: "mod", "discovered 处理线程启动失败：{err}");
+                let request = match slot.lock() {
+                    Ok(mut guard) => guard.take(),
+                    Err(poisoned) => poisoned.into_inner().take(),
+                };
+                if let Some(request) = request {
+                    let resp = busy_response(
+                        "mods_discovered_unavailable",
+                        "服务繁忙：discovered 处理线程启动失败，请稍后重试",
+                        serde_json::json!({}),
+                    );
+                    respond_and_log(
+                        request,
+                        &method,
+                        &path,
+                        "mods.discovered_spawn_failed",
+                        resp,
+                    );
+                }
             }
             continue;
         }
@@ -280,12 +344,176 @@ pub fn run_request_loop(server: tiny_http::Server, ctx: ServerContext) {
     external_pump.stop_and_join();
 }
 
-/// 从 tiny_http request 读 body 字符串（最多 1 MiB；超出截断）。
-fn read_body_from_request(request: &mut tiny_http::Request) -> String {
-    use std::io::Read;
-    const MAX_BYTES: u64 = 1024 * 1024;
+/// body 读取失败的原因（全部映射为明确 HTTP 状态，不再静默截断/吞错）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyReadError {
+    /// 超过 MAX_BODY_BYTES（413；不截断）。
+    TooLarge,
+    /// 读 I/O 失败（400；客户端可重试）。
+    Io,
+    /// 正文不是 UTF-8（400）。
+    NotUtf8,
+}
+
+impl BodyReadError {
+    fn code(self) -> &'static str {
+        match self {
+            Self::TooLarge => "body_too_large",
+            Self::Io => "body_read_failed",
+            Self::NotUtf8 => "body_not_utf8",
+        }
+    }
+
+    fn status(self) -> u16 {
+        match self {
+            Self::TooLarge => 413,
+            Self::Io | Self::NotUtf8 => 400,
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::TooLarge => "请求正文超过 1 MiB 上限；请拆分请求或改用文件上传端点",
+            Self::Io => "读取请求正文失败；请重试",
+            Self::NotUtf8 => "请求正文不是 UTF-8；JSON 端点要求 UTF-8 编码",
+        }
+    }
+}
+
+/// 从任意 reader 读 UTF-8 body，最多 max_bytes；超限返回 TooLarge（**不截断**）。
+fn read_body_from_reader<R: Read>(reader: R, max_bytes: u64) -> Result<String, BodyReadError> {
     let mut buf = Vec::with_capacity(512);
-    let mut limited = request.as_reader().take(MAX_BYTES);
-    let _ = limited.read_to_end(&mut buf);
-    String::from_utf8(buf).unwrap_or_default()
+    let limit = max_bytes.saturating_add(1);
+    let mut limited = reader.take(limit);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|_| BodyReadError::Io)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(BodyReadError::TooLarge);
+    }
+    String::from_utf8(buf).map_err(|_| BodyReadError::NotUtf8)
+}
+
+/// 从 tiny_http request 读通用 JSON body（1 MiB 上限）。
+///
+/// 有 Content-Length 且已超限时**不读正文**，直接 413；否则最多读上限 +1 字节
+/// 用于判定超限。读失败 / 非 UTF-8 一律显式报错，不再静默变成空串。
+fn read_body_from_request(request: &mut tiny_http::Request) -> Result<String, BodyReadError> {
+    if let Some(len) = request.body_length()
+        && len as u64 > MAX_BODY_BYTES
+    {
+        return Err(BodyReadError::TooLarge);
+    }
+    read_body_from_reader(request.as_reader(), MAX_BODY_BYTES)
+}
+
+/// 统一 JSON 错误响应（与 DTO 契约同形：error.code / error.message / error.details）。
+fn json_error_response(
+    status: StatusCode,
+    code: &'static str,
+    message: impl Into<String>,
+    details: serde_json::Value,
+) -> Response<Cursor<Vec<u8>>> {
+    let detail = crate::web_api::dto::ErrorDetail::with_details(code, message, details);
+    let body = serde_json::to_vec(&crate::web_api::dto::ErrorResponse::new(detail))
+        .unwrap_or_else(|_| b"{\"error\":{\"code\":\"internal\"}}".to_vec());
+    Response::from_data(body)
+        .with_status_code(status)
+        .with_header(
+            Header::from_bytes(
+                &b"Content-Type"[..],
+                &b"application/json; charset=utf-8"[..],
+            )
+            .expect("Content-Type header"),
+        )
+}
+
+/// body 读取失败的明确响应（413 / 400）。
+fn body_error_response(err: BodyReadError) -> Response<Cursor<Vec<u8>>> {
+    json_error_response(
+        StatusCode(err.status()),
+        err.code(),
+        err.message(),
+        serde_json::json!({"limit_bytes": MAX_BODY_BYTES}),
+    )
+}
+
+/// 后台任务饱和 / spawn 失败时的可重试响应（429）。
+fn busy_response(
+    code: &'static str,
+    message: impl Into<String>,
+    details: serde_json::Value,
+) -> Response<Cursor<Vec<u8>>> {
+    json_error_response(StatusCode(429), code, message, details)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn body_reader_accepts_a_normal_json_body() {
+        let body = read_body_from_reader(Cursor::new(b"{\"a\":1}".to_vec()), 16).unwrap();
+        assert_eq!(body, "{\"a\":1}");
+    }
+
+    #[test]
+    fn body_reader_reports_too_large_instead_of_truncating() {
+        let err = read_body_from_reader(Cursor::new(vec![b'a'; 17]), 16).unwrap_err();
+        assert_eq!(err, BodyReadError::TooLarge);
+        assert_eq!(err.status(), 413);
+        assert_eq!(err.code(), "body_too_large");
+    }
+
+    #[test]
+    fn body_reader_reports_invalid_utf8() {
+        let err = read_body_from_reader(Cursor::new(vec![0xff, 0xfe]), 16).unwrap_err();
+        assert_eq!(err, BodyReadError::NotUtf8);
+        assert_eq!(err.status(), 400);
+        assert_eq!(err.code(), "body_not_utf8");
+    }
+
+    #[test]
+    fn read_failure_is_an_explicit_error() {
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("模拟读失败"))
+            }
+        }
+        assert_eq!(
+            read_body_from_reader(FailingReader, 16).unwrap_err(),
+            BodyReadError::Io
+        );
+    }
+
+    #[test]
+    fn too_large_response_is_413_json_contract() {
+        let resp = body_error_response(BodyReadError::TooLarge);
+        assert_eq!(resp.status_code().0, 413);
+        let mut body = String::new();
+        resp.into_reader().read_to_string(&mut body).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["error"]["code"], "body_too_large");
+        assert_eq!(value["error"]["details"]["limit_bytes"], MAX_BODY_BYTES);
+    }
+
+    #[test]
+    fn busy_response_is_429_json_contract() {
+        let resp = busy_response(
+            "mods_discovered_busy",
+            "稍后重试",
+            serde_json::json!({"limit": MAX_DISCOVERED_CONCURRENCY}),
+        );
+        assert_eq!(resp.status_code().0, 429);
+        let mut body = String::new();
+        resp.into_reader().read_to_string(&mut body).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["error"]["code"], "mods_discovered_busy");
+    }
+
+    #[test]
+    fn discovered_limiter_has_a_hard_cap() {
+        assert_eq!(DISCOVERED_LIMITER.limit(), MAX_DISCOVERED_CONCURRENCY);
+    }
 }

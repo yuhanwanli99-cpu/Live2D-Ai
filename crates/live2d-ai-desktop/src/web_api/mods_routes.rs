@@ -35,6 +35,7 @@
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 
 use tiny_http::{Header, Method, Response, StatusCode};
 
@@ -45,6 +46,7 @@ use crate::supervisor::performance_wiring::{
     MergeError, load_motion_bias, load_motion_rate, merge_director_motion_config,
 };
 use crate::web_api::ServerContext;
+use crate::web_api::task_limit::TaskLimiter;
 
 /// 路由前缀。
 const MODS_LIST_PATH: &str = "/api/v1/mods";
@@ -60,6 +62,14 @@ pub(crate) const MODS_DISCOVERED_PATH: &str = "/api/v1/mods/discovered";
 
 /// S6（2026-11-29）：协议 2 实例只读状态（DESIGN §3）。**协议 1 包不出现**。
 const MODS_RUNTIME_PATH: &str = "/api/v1/mods/runtime";
+
+/// 后台 Mod 生命周期动作的并发上限（enable / disable / restart / config 重启）。
+///
+/// 这些动作会起子进程、等启动观察窗；不设上限时，一次请求洪峰就是一次线程洪峰。
+/// 超限回 429（可重试），不排队、不阻塞接受循环。
+const MAX_CONCURRENT_MOD_OPS: usize = 8;
+static MOD_OP_LIMITER: LazyLock<Arc<TaskLimiter>> =
+    LazyLock::new(|| TaskLimiter::new(MAX_CONCURRENT_MOD_OPS));
 
 /// 构造一个 JSON 响应（status + body；Content-Type application/json）。
 fn ok_response(status: StatusCode, body: &str) -> Response<Cursor<Vec<u8>>> {
@@ -346,7 +356,14 @@ pub fn handle_mods_route(
                 );
                 if enabled {
                     // 配置已落内存 + 落盘；restart 交后台，立刻回执。
-                    spawn_mod_op(ctx, id_static, ModOp::Restart);
+                    // 后台已满/线程起不来时如实回 429：配置已保存，重启可重试。
+                    if spawn_mod_op(ctx, id_static, ModOp::Restart).is_err() {
+                        return Some(json_error(
+                            StatusCode(429),
+                            "mod_op_busy",
+                            "配置已保存，但后台重启繁忙（并发上限）；请稍后重试重启".to_string(),
+                        ));
+                    }
                     return Some(accepted_response());
                 }
                 return Some(ok_response(
@@ -400,7 +417,13 @@ pub fn handle_mods_route(
             ));
         }
     };
-    spawn_mod_op(ctx, id_static, op);
+    if spawn_mod_op(ctx, id_static, op).is_err() {
+        return Some(json_error(
+            StatusCode(429),
+            "mod_op_busy",
+            "Mod 后台动作繁忙（并发上限）；请稍后重试".to_string(),
+        ));
+    }
     Some(accepted_response())
 }
 
@@ -414,26 +437,44 @@ enum ModOp {
 
 /// 把一条 Mod 生命周期动作丢进后台线程，**不阻塞接受循环**。
 ///
+/// 返回 Err(()) = 并发上限已满或线程启动失败：调用方必须回 429（可重试），
+/// **不能**假装 202 受理。permis 随线程结束自动归还（panic 也归还）。
+///
 /// 结果落在 ModRegistry 自己的状态机里（Starting → Running / Failed），
 /// 失败原因在 last_error；本函数只额外留一行日志（否则「点了没反应」在
 /// 排障时一片空白）。锁毒化照旧降级（into_inner），不 panic。
-fn spawn_mod_op(ctx: &ServerContext, id: &'static str, op: ModOp) {
+fn spawn_mod_op(ctx: &ServerContext, id: &'static str, op: ModOp) -> Result<(), ()> {
+    let Some(permit) = MOD_OP_LIMITER.try_acquire() else {
+        tracing::warn!(
+            target: "mod",
+            "Mod 后台动作已满（上限 {MAX_CONCURRENT_MOD_OPS}）：{id}"
+        );
+        return Err(());
+    };
     let registry = std::sync::Arc::clone(&ctx.mod_registry);
-    std::thread::spawn(move || {
-        let mut reg = match registry.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let result = match op {
-            ModOp::Enable(Some(config)) => reg.enable_with_config(id, config),
-            ModOp::Enable(None) => reg.enable(id),
-            ModOp::Disable => reg.disable(id),
-            ModOp::Restart => reg.restart(id),
-        };
-        if let Err(e) = result {
-            tracing::warn!(target: "mod", mod_id = id, "后台 Mod 操作失败：{e}");
-        }
-    });
+    let spawned = std::thread::Builder::new()
+        .name("mod-op".to_string())
+        .spawn(move || {
+            let _permit = permit;
+            let mut reg = match registry.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let result = match op {
+                ModOp::Enable(Some(config)) => reg.enable_with_config(id, config),
+                ModOp::Enable(None) => reg.enable(id),
+                ModOp::Disable => reg.disable(id),
+                ModOp::Restart => reg.restart(id),
+            };
+            if let Err(e) = result {
+                tracing::warn!(target: "mod", mod_id = id, "后台 Mod 操作失败：{e}");
+            }
+        });
+    if let Err(err) = spawned {
+        tracing::error!(target: "mod", "Mod 后台动作线程启动失败：{err}");
+        return Err(());
+    }
+    Ok(())
 }
 
 /// 202 Accepted + pending=true：动作已受理、**还没生效**。
@@ -882,3 +923,14 @@ mod tests_support;
 #[cfg(test)]
 #[path = "mods_routes_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod backend_limit_tests {
+    use super::*;
+
+    #[test]
+    fn mod_op_limiter_has_a_positive_cap() {
+        assert_eq!(MOD_OP_LIMITER.limit(), MAX_CONCURRENT_MOD_OPS);
+        assert!(MOD_OP_LIMITER.active() <= MAX_CONCURRENT_MOD_OPS);
+    }
+}
