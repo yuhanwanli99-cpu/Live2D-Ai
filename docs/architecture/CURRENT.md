@@ -23,6 +23,13 @@
 
 2026-11-29 M4 自验（0.8.0-rc.4，S6）：新增协议 crate live2d-ai-mod-protocol 与宿主 /api/v1/mod-runtime/* + /events WS + GET /api/v1/mods/runtime；桌宠仓把原 Caps 五能力接到协议客户端后复用真实 Live2D 窗（气泡/穿透/菜单/换肤/OBS/按住说话），协议 2 功能包为 2.0.0。最终 ZIP 上生命周期/特性/断线/协议探针合计 50/50 通过；M4 提交维护者复验。协议 1 与 schema 1 路径逐字不变。证据 D:/live2dai/artifacts/s6-desk-pet/；发布物 D:/live2dai/release/v0.8.0-rc.4/；契约见 docs/architecture/mod-process-protocol-v2.md。
 
+2026-12-06 0.8.0-rc.5 收口候选（分支 `rc6/blockers`，基线 `68a14cae`）：发行阻断与体验/安全按批收口——
+原生舞台模型根与状态机、热重载/无模型提示；Windows 原生确定性打包（ZIP/setup/清单/外部 SHA）、原子安装事务、
+`release-native.yml` 发布入口与 Flutter 3.50.1 工具链对齐；控制面有界化、正文 413、请求级 panic 兜底、事件流连接上限；
+会话窗口最小尺寸与窄窗/200% 字号布局修复；Web 发布链已停发（路由/协议暂留）。
+候选包：ZIP SHA-256 `64bc8b84…`、setup.exe `b188f8d2…`（源码提交 553c511a，证据 `D:/live2dai/artifacts/rc6-native-pack-20261205/`）。
+**未完成**：真机 Win11 x64 按 `packaging/windows/ACCEPTANCE-WIN11-x64.md` 执行并签字、SmartScreen 实测；
+包未签名（维护者 2026-12-05 决定本期不做）。
 2026-11-27 维护者确认下一产品形状是 [0.8 路线](../versions/0.8.md)（原生启动器、原生会话、桌宠外置进程包）。本节其余句子是 0.7 已落地事实。网页启动器、静态链接桌宠、`desk-pet` 保留 ID 都还在代码里，它们不是下一轮验收。
 
 当前裸宿主的静态工厂数为 0。0.7 组合包在打包时静态链接 `external-input`、`local-tts`、`local-engine`、`a2a`、`cosyvoice3-tts`、`desk-pet`。桌宠窗口实现已迁至 Mod 仓，验收包中默认停用，Windows 服务就绪仍会打开网页启动器。文件夹进程 Mod 按清单拉起；`desk-pet` 当前属于保留 ID。`persona`、`memory`、`voice-input` 三仓留盘，出厂提示词和语音分档见 0.7 记录。
@@ -41,7 +48,7 @@
 
 ## 2. 版本与工作区
 
-- 版本号以 `Cargo.toml` 为准：**`0.8.0-rc.3`**（0.8 候选，任务板 [`docs/versions/0.8.md`](../versions/0.8.md)）；发布说明见 0.8 候选证据与 `D:/live2dai/release/v0.8.0-rc.3/`。0.7 说明 [`docs/versions/0.7.md`](../versions/0.7.md) §7。`v0.2.7` 在 `5618b55`，`v0.2.6-rc.1` 在 `767a286`。
+- 版本号以 `Cargo.toml` 为准：**`0.8.0-rc.5`**（0.8 收口候选，任务板 [`docs/versions/0.8.md`](../versions/0.8.md)；`pubspec.yaml` 同步 `0.8.0-rc.5+25`）。rc.4 及更早发布物在 `D:/live2dai/release/`；rc.5 候选证据 `D:/live2dai/artifacts/rc6-native-pack-20261205/`，**尚未发布、未签收**。0.7 说明 [`docs/versions/0.7.md`](../versions/0.7.md) §7。`v0.2.7` 在 `5618b55`，`v0.2.6-rc.1` 在 `767a286`。
 - tag `v0.2.5-rc.1` 仍在原处：导演开启时按句清洗并按原文出动作；出厂不设人设。
 - **`v0.2.7` 是 2.0 稳定版，原 `v0.3.1` 内容是 `0.3.1-rc.1`（外部事件忙时合并）。** 其后各版与验收边界在 [`PROMPT-3.0-motion-first-2026-10-17.md`](../plans/PROMPT-3.0-motion-first-2026-10-17.md)：`0.3.1-rc.2` 基线拆分，`0.3.2-rc.1` 手势到期放回，`0.3.2-rc.2` 导演常驻 + 第二路并入核心，`0.3.3` 分仓库，`0.3.4` 多 TTS/LLM 厂商选择 + spawn-only `local-engine`，`0.3.5` 多 Live2D。其后 `0.4.0` 已落地（端口空闲时双击已看到，像素未看）。`0.4.1` 已落地。`0.4.2` 已落地。`0.4.3` 桌宠 demo 已落地（真实窗口未验）。`0.4.4` 已落地。`0.4.5` 已落地。`0.4.6` 已落地。`0.4.7` 已落地（2026-11-09，本地 tag `v0.4.7-rc.1`…`rc.4`，未 push、未并 main：配置锚点 + 双击失败可见 + 子进程生命周期；Windows 运行时未验）。都未 push、未并 main。
 - **版本号写法 `0.x.y-rc.z`（2026-10-18）**：`0.x.y` 通常是一块具体功能，下一块用下一个号。`z` 不事先钉死，由做这块的执行 agent 按代码拆成小任务；`0.x.y-rc.1` … `0.x.y-rc.z` 都在实现这块功能，每步换一队 agent，每步一次本地提交加一个本地附注 tag，不 push。最后一个才是 `0.x.y-rc.(z+1)`，只清理这一块的拆分、测试、文档和棘轮，不加功能，也不另开一个 `0.x.y`。历史规则曾让 `Cargo.toml` 停留 `0.3.1`、本地 rc 不改版本串；2026-11-20 本轮维护者明确裁决核心 RC 同步为 `0.7.0-rc.1`。2026-09-10 的本地 tag `v0.4.0`–`v0.4.5` 不在当前 `main` 上，远端也没有，已经删除，号留给上面的 `0.4.0` / `0.4.1`。`CHANGELOG.md` 里的同名旧条目是历史正文，不改。

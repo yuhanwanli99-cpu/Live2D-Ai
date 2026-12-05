@@ -1,4 +1,4 @@
-# Live2D-Ai 0.8.0 Windows 原生包（不含皮套）
+# Live2D-Ai 0.8.0-rc.5 Windows 原生包（不含皮套）
 
 这是 Windows 原生发行包：启动器与会话都是 Flutter 原生窗口，宿主无窗；
 0.8 起不再以浏览器 /app/ 作为产品入口，本包也不含 Web/WASM 产物。

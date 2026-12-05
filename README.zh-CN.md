@@ -1,14 +1,18 @@
 # Live2D-Ai
 
-**v0.7.0-rc.1** — 本地优先的 **Live2D 皮套 ↔ AI 对话** 接入服务。`Cargo.toml` 的版本串是 **0.7.0-rc.1**。
+**0.8.0-rc.5 收口候选（未发布）** — 面向 **Windows 11 x64** 的本地优先 **Live2D 皮套 ↔ AI 对话**接入服务。
 
-产品核心只有三块，其余都在 Mod 边界后面：
+实际发行形态是 **Windows 原生启动器 + 会话窗口 + 无窗宿主**；产品核心仍是三块，其余都在 Mod 边界后面：
 
 1. **一路表演 LLM**（`[llm]`，纯对话）
 2. **二路导演**（按句清洗，这一句上屏、送 TTS，并按原文出动作）
-3. **一个 Web 前端**（渲染、动作、设置、对话）
+3. **一个原生前端**（启动器 + 会话窗口：渲染、动作、设置、对话）
 
-**文本 → LLM（纯对话）→ TTS → 口型 → Live2D 渲染 + Web UI**
+**文本 → LLM（纯对话）→ TTS → 口型 → 原生窗口里的 Live2D**
+
+本包**未签名**，SmartScreen 可能提示；请用 `SHA256SUMS.txt` 核对下载（见 [packaging/windows/README.txt](packaging/windows/README.txt)）。
+0.8 起 Web（`--web`、`/app/`）**不再是发布形态**，路由只为过渡保留（见 [docs/versions/0.8.md](docs/versions/0.8.md)）。
+
 
 出厂不设人设。不绑定任何单一模型；出厂带白模型（条约见 [`assets/models/bai/MODEL_LICENSE.md`](assets/models/bai/MODEL_LICENSE.md)，**不是**作者授权再分发）。其余模型由你合法取得后自行导入，只留在本机模型库，不写入仓库。
 
@@ -31,8 +35,8 @@
 
 ### Live2D 与界面
 - **渲染** — [Ayagami](https://github.com/AyagamiDev/ayagami)（MIT OR Apache-2.0）+ wgpu；Rust 基线**不依赖** Live2D Cubism 专有 SDK。
-- **Web UI** — 主入口（`--web`）。`GET /` 与 `GET /index.html` 返回**启动器页**（200）：勾选本次确认哪些已注册 Mod、预启动开或关，点「进入」后再到现有 `/app/`。Flutter 产物是 `shell/flutter/build/web`。
-- **WASM 渲染** — `/render` 与 `/models/*`（`l2d-wasm-demo`）。
+- **原生窗口** — Flutter Desktop 启动器 + 会话窗口；宿主无窗运行，经本机 WS 提供渲染/状态。
+- **Web 渲染路径（仅过渡）** — `/render` 与 `/models/*`（`l2d-wasm-demo`）；不随 Windows 包分发，也不再是发布形态。
 - **0.3.11 已落地**：启动前这一页只有三类操作——勾选本次确认哪些**已编进二进制的** Mod、预启动开或关（缺省关）、以及由此算出的三个数字（已注册 / 本次确认 / 本次拉起）。点「进入」后播放加载动画，按勾选调用现有启停接口，再对当前 `[llm]` / `[tts]` 地址各探测一次（只报告，不改档），然后进入 `/app/`。自动预启动撤掉，也不再为本地 TTS 空等 600 秒。执行单 [`docs/plans/PLAN-0.3.11-launcher-2026-10-20.md`](docs/plans/PLAN-0.3.11-launcher-2026-10-20.md)。
 - **0.3.13 已落地**（0.3.12 只预检、不执行；0.3.13 起进入时启动）：启动器扫描工作目录 `mods/<id>/mod.toml`，列出「已发现 / 不可用（原因）」；点「进入」时，勾选的 `process` / `with_app` 会**启动本目录里的程序**（`on_demand` 只记勾选），扫描与「刷新」仍不执行。子进程不经过 shell、不传密钥，父进程退出时收到 `SIGTERM`。工厂仍 0，Mod 不会被编回缺省二进制。执行单 [`docs/plans/PLAN-0.3.13-folder-spawn-2026-10-21.md`](docs/plans/PLAN-0.3.13-folder-spawn-2026-10-21.md)。
 
@@ -59,44 +63,48 @@
 - 导演 crate 还在主仓，但已退出工厂表，**不要再注册成 Mod**。
 - Mod 失败只关掉该 Mod，主链路继续。
 
-### 平台
-- 主力：**Linux / WSL2**。服务进程只在这边起；Windows 只开浏览器。
-- 原生第二壳已于 2026-10-01 移出构建。`0.4.0` / `0.4.1` / `0.4.2` 在各自分支已落地（未 push，未并 main；0.4.0 端口空闲时双击已看到、像素未看）；`0.4.3` 桌宠 demo 已落地（真实窗口未验）；`0.4.4` 已落地（本地 tag `v0.4.4-rc.1`…`rc.4`，未 push、未并 main）；`0.4.5` 已落地（本地 tag `v0.4.5-rc.1`…`rc.3`，未 push、未并 main）；`0.4.6` 已落地（本地 tag `v0.4.6-rc.1`…`rc.4`，未 push、未并 main；带 Mod 的 Windows 包按钉死提交重打）。`0.4.7` 已落地（本地 tag `v0.4.7-rc.1`…`rc.4`，未 push、未并 main；Windows 收口，运行时未验）。
+### 平台与支持口径
+- **支持形态：Windows 11 x64**（原生启动器 + 无窗宿主）。
+- Windows 10 / ARM64 / 32 位本期不承诺。
+- 开发与构建：WSL2 编 Rust 宿主，Windows 侧编 Flutter Windows 启动器。
+- 包**未签名**：如实披露，不承诺消除 SmartScreen 提示。
 
 ---
 
 ## 快速开始
 
-| 工具 | 说明 |
-|---|---|
-| Rust | MSRV **1.92** |
-| `wasm32-unknown-unknown` | `rustup target add wasm32-unknown-unknown` |
-| trunk | WASM 构建（`cargo install trunk`）|
+### 用 Windows 包（受支持形态）
+
+发布形态是 `scripts/pack-native-windows.ps1` 产出的 **Windows 11 x64 原生包**（便携 ZIP + 可选 setup.exe）。
+先核对 `SHA256SUMS.txt`，解压后双击 `live2d-ai-launcher.exe`；启动器负责拉起无窗宿主。
+包**未签名**，SmartScreen 可能提示；包内**不含任何皮套模型**，请自行合法取得后在 设置 → 模型库 导入。
+详见 [packaging/windows/README.txt](packaging/windows/README.txt) 与 [Win11 x64 验收清单](packaging/windows/ACCEPTANCE-WIN11-x64.md)。
+
+### 从源码构建
+
+前置：Rust **1.98.1**（宿主需 `x86_64-pc-windows-gnu`）、Flutter **3.50.1**（Windows desktop）、Python 3（打包）、7-Zip（仅 setup.exe 需要）。
 
 ```bash
-cp live2d-ai.toml.example live2d-ai.toml   # OpenAI 兼容 LLM/TTS
-(cd shell/flutter && flutter build web --release --base-href /app/ --no-web-resources-cdn)
-./scripts/prune_web_artifacts.sh
-./scripts/prune_web_artifacts.sh --check
-./scripts/ignite.sh --build
+# 1) 宿主（WSL2；链接器用 WSL 的 mingw gcc）
+cargo build -p live2d-ai-desktop --release --target x86_64-pc-windows-gnu
+# 2) 启动器（Windows；入口必须是 launcher_main.dart）
+cd shell/flutter && flutter pub get && flutter build windows --release -t lib/launcher_main.dart
+# 3) 打包（加 -BuildSetup 出 setup.exe）
+pwsh scripts/pack-native-windows.ps1 -Version 0.8.0-rc.5 -Variant noskin \
+  -HostExe target/x86_64-pc-windows-gnu/release/live2d-ai-desktop.exe \
+  -LauncherDir shell/flutter/build/windows/x64/runner/Release \
+  -OutDir build/native/out -RustcVersion 1.98.1 -FlutterVersion 3.50.1 \
+  -SourceHost <sha> -SourceLauncher <sha> -Python py -BuildSetup
 ```
 
-`flutter` 是 `~/flutter` 里的 Flutter SDK（`scripts/ignite.sh` 会把 `$HOME/flutter/bin` 放进 `PATH`）。
-`./scripts/ignite.sh --build` 编的是**调试版后端**并启动；`shell/flutter/build/web/index.html`
-已存在时**不会重编 Flutter**，所以第一行必须先跑。
+0.8 起 Web 构建（`--web`、`/app/`、`scripts/ignite.sh`）**不再是发布形态**，路由只为过渡保留；不要用它做验收。
 
-**脚本现在等的是启动器页**：`GET /` 返回 200（启动器页；仍是 302 的旧构建回落等 `GET /app/` = 200）才打印 `http://127.0.0.1:<port>/` 并打开浏览器。**不再等本机 TTS**——旧行为是 `[tts].mode=local` 时等 `GET {tts}/models` 返回 200（最长 600 秒），0.3.11 已删掉。缺省二进制不拉起 Melo；点火也不会清理你自己拉起的 Melo 进程。脚本不退出；体检另开终端跑 `./scripts/ignite.sh --check`。
+### 宿主 CLI（开发 / 工具）
 
-出厂带白（bai）模型，克隆后即可渲染——资产说明见 [`assets/models/README.md`](assets/models/README.md)，
-条约见 [`assets/models/bai/MODEL_LICENSE.md`](assets/models/bai/MODEL_LICENSE.md)
-（作者条约，**不是**授权再分发）。
-
-### 常用 CLI
-
-主入口是 `scripts/ignite.sh` 拉起的这一条：
+无窗宿主仍保留少量开发参数；`--web` 仅为过渡 Web 路径保留，不是发布形态：
 
 ```bash
---web [--http-port P]   # Web UI（主入口）
+--web [--http-port P]   # 仅过渡：服务旧 /app/ Web UI
 ```
 
 原生第二壳已经不在构建里：`--chat` / `--window-smoke` / `--model-smoke` / `--pet-mode` / `--benchmark*` 都没有了。还在的工具项：
@@ -104,33 +112,6 @@ cp live2d-ai.toml.example live2d-ai.toml   # OpenAI 兼容 LLM/TTS
 ```bash
 --audio-smoke [--audio-smoke-secs S] [--audio-smoke-silence]   # 音频冒烟
 ```
-
-### 点火（WSL2 → Windows 浏览器）
-
-**开发与服务进程都在 WSL2**；Windows 只开浏览器（不跑二进制、不编 Flutter）。
-
-标准构建 + 启动（仓库根执行，顺序不可换）：
-
-```bash
-(cd shell/flutter && flutter build web --release --base-href /app/ --no-web-resources-cdn)
-./scripts/prune_web_artifacts.sh
-./scripts/prune_web_artifacts.sh --check
-./scripts/ignite.sh --build
-```
-
-另开终端做点火体检：
-
-```bash
-./scripts/ignite.sh --check    # 对已启动的服务做点火体检
-```
-
-然后打开 <http://127.0.0.1:18080/>——启动器页。勾选本次确认的 Mod、按需打开预启动，点「进入」后进入现有 `/app/`（直接打开 `/app/` 也不会跳回启动器）。
-前端产物的单一真源是 `shell/flutter/build/web`；`LIVE2D_AI_FLUTTER_WEB_DIR`
-请保持 **WSL 路径**（脚本已替你设好）。
-
-`--check` 会断言 `GET /` = 200 启动器页（正文含 `live2d-ai-launcher`）、`GET /app/` = 200，
-以及启动器正文与服务吐出的 `index.html` / `main.dart.js` / `flutter_bootstrap.js`
-**都不含** `gstatic.com/flutter-canvaskit` 引用（断网红线——走了 CDN 就是断网白屏）。
 
 ### 测试
 ```bash

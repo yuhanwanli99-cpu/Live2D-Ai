@@ -1,10 +1,17 @@
 # Live2D-Ai
 
-**v0.7.0-rc.1** — a minimal, general-purpose **Live2D avatar ↔ AI dialogue** platform.
+**0.8.0-rc.5 收口候选（未发布）** — a minimal, general-purpose **Live2D avatar ↔ AI dialogue** platform for **Windows 11 x64**.
 
-Live2D-Ai wires a single core loop and keeps everything else behind a Mod boundary:
+The shipped product is the **native Windows launcher + session windows + windowless host**;
+text → LLM (chat only) → TTS → lip-sync → Live2D render all run on the local host:
 
-**text → LLM (chat only) → TTS → lip-sync → Live2D render + Web UI**
+**text → LLM (chat only) → TTS → lip-sync → native Live2D windows**
+
+This build is **unsigned** — SmartScreen may warn; verify the download against
+`SHA256SUMS.txt` (see [packaging/windows/README.txt](packaging/windows/README.txt)).
+Web (`--web`, `/app/`) is **no longer a release form** since 0.8; its routes are kept only
+for the transition (see [docs/versions/0.8.md](docs/versions/0.8.md)).
+
 
 It ships one **white (bai) model** so a fresh clone renders out of the box; the terms in [`assets/models/bai/MODEL_LICENSE.md`](assets/models/bai/MODEL_LICENSE.md) apply and are **not** an author authorization to redistribute. Import any other Live2D assets yourself, lawfully; models you import stay in your local model library and are **not** written into the repo. Complex extras (external input, persona, voice input, session memory, …) are optional Mods: each lives in its own local repo and is **not** compiled into the default build — the core loop runs without any Mod.
 
@@ -23,8 +30,10 @@ It ships one **white (bai) model** so a fresh clone renders out of the box; the 
 
 ### Live2D + UI
 - **Renderer** — [Ayagami](https://github.com/AyagamiDev/ayagami) (MIT OR Apache-2.0) + wgpu; **no** Live2D Cubism proprietary SDK in the Rust baseline.
-- **Web UI** — primary entry (`--web`); stage + chat layout, settings panels, offline-friendly Flutter Web build gates.
-- **WASM render path** — `/render` + `/models/*` via `l2d-wasm-demo`.
+- **Native windows** — Flutter Desktop launcher + session windows; the host runs windowless
+  and streams render/state over the local WS (see [docs/versions/0.8.md](docs/versions/0.8.md)).
+  l2d-wasm-demo            Web render (transition; not in the Windows package)
+  not shipped in the Windows package and no longer a release form.
 
 ### Mods
 - Trait registry (`live2d-ai-mod-system`) stays in the core: enable / disable / restart at runtime.
@@ -76,50 +85,54 @@ It ships one **white (bai) model** so a fresh clone renders out of the box; the 
 - Contract, "add a Mod" checklist and the stable-release (Rust/C) rule:
   [`docs/architecture/mod-product-chain.md`](docs/architecture/mod-product-chain.md).
 
-### Platform (this baseline)
-- Primary: **Linux / WSL2**.
-- Android and native Windows desktop are out of scope for the `0.1.0` RC line.
+### Platform and support scope
+- **Supported release form: Windows 11 x64** (native launcher + windowless host).
+- Windows 10, ARM64 and 32-bit are **not** supported by this release line.
+- Development/build host is WSL2 (Rust) plus a Windows machine for the Flutter Windows launcher.
+- The package is **unsigned**; this is disclosed, not a promise to remove SmartScreen.
 
 ---
 
 ## Quick start
 
-| Tool | Notes |
-|---|---|
-| Rust | MSRV **1.92** |
-| `wasm32-unknown-unknown` | `rustup target add wasm32-unknown-unknown` |
-| trunk | WASM builds (`cargo install trunk`) |
+### Use the Windows package (supported form)
+
+The release form is a **native Windows 11 x64 package** built by `scripts/pack-native-windows.ps1`
+(portable ZIP plus an optional `setup.exe`). Verify `SHA256SUMS.txt`, then unzip and run
+`live2d-ai-launcher.exe`; the launcher starts the windowless host. It is **unsigned**, so
+SmartScreen may warn; the package contains **no Live2D model**, import your own via
+设置 → 模型库. See [packaging/windows/README.txt](packaging/windows/README.txt) and the
+[Win11 x64 acceptance checklist](packaging/windows/ACCEPTANCE-WIN11-x64.md).
+
+### Build from source
+
+Prerequisites: Rust **1.98.1** with the `x86_64-pc-windows-gnu` target for the host, Flutter **3.50.1**
+(Windows desktop) for the launcher, Python 3 for the packer, and 7-Zip if you build `setup.exe`.
 
 ```bash
-cp live2d-ai.toml.example live2d-ai.toml   # OpenAI-compatible LLM/TTS
-(cd shell/flutter && flutter build web --release --base-href /app/ --no-web-resources-cdn)
-./scripts/prune_web_artifacts.sh
-./scripts/prune_web_artifacts.sh --check
-./scripts/ignite.sh --build
+# 1) host (from WSL2; use the WSL mingw linker)
+cargo build -p live2d-ai-desktop --release --target x86_64-pc-windows-gnu
+# 2) launcher (from Windows; entry must be launcher_main.dart)
+cd shell/flutter && flutter pub get && flutter build windows --release -t lib/launcher_main.dart
+# 3) package (add -BuildSetup for setup.exe)
+pwsh scripts/pack-native-windows.ps1 -Version 0.8.0-rc.5 -Variant noskin \
+  -HostExe target/x86_64-pc-windows-gnu/release/live2d-ai-desktop.exe \
+  -LauncherDir shell/flutter/build/windows/x64/runner/Release \
+  -OutDir build/native/out -RustcVersion 1.98.1 -FlutterVersion 3.50.1 \
+  -SourceHost <sha> -SourceLauncher <sha> -Python py -BuildSetup
 ```
 
-**Core alone:** cloning the core and filling `[llm]` / `[tts]` is enough — no Mod repo is
-needed to build or run it (with cloud TTS, not even Melo).
+The Web build (`--web`, `/app/`, `scripts/ignite.sh`) is **no longer a release form** since 0.8:
+its routes are kept only for the transition; do not use it for acceptance. See
+[docs/versions/0.8.md](docs/versions/0.8.md).
 
-`flutter` is the Flutter SDK in `~/flutter` (`scripts/ignite.sh` puts `$HOME/flutter/bin` on `PATH`).
-`./scripts/ignite.sh --build` builds the **debug backend** and starts it; it does **not** rebuild Flutter
-when `shell/flutter/build/web/index.html` already exists, so the first line must come first. The script
-then waits until `GET /` returns 200 (the launcher page; a pre-launcher build that still answers 302
-falls back to `GET /app/` = 200) and only then prints `http://127.0.0.1:<port>/` and opens it in the
-default browser. It no longer waits for a local TTS (`GET {tts}/models`) — that 600-second wait was
-removed in 0.3.11. The script does not exit; run `./scripts/ignite.sh --check` from another terminal.
+### Host CLI (developer / tooling)
 
-The white (**bai**) model ships with the repo, so a fresh clone renders out of the box — see
-[`assets/models/README.md`](assets/models/README.md), terms in
-[`assets/models/bai/MODEL_LICENSE.md`](assets/models/bai/MODEL_LICENSE.md) (the author's terms, **not** a
-redistribution authorization).
-
-### Useful CLI modes
-
-The main entry (what `scripts/ignite.sh` serves, and what acceptance targets):
+The windowless host still accepts a few developer flags; `--web` remains available for the
+**transition** Web path only (not a release form):
 
 ```bash
---web [--http-port P]   # Web UI — the main entry
+--web [--http-port P]   # transition only: serve the legacy /app/ Web UI
 ```
 
 The native second shell is **gone** (removed from the build on 2026-10-01, D1/W2-B):
@@ -133,47 +146,6 @@ exist. What remains besides `--web` is the audio smoke:
 Recovery (files + the 111 exiting tests, by name) and the full ledger live in
 [docs/architecture/ARCHIVED-native-shell.md](./docs/architecture/ARCHIVED-native-shell.md);
 the dormancy ledger is in [AGENTS.md](./AGENTS.md).
-
-### Ignition (WSL2 → Windows browser)
-
-Development and the **server process** live in WSL2; Windows only opens a browser
-(no binaries, no Flutter builds on the Windows side).
-
-Standard build + start (from the repo root; order matters):
-
-```bash
-(cd shell/flutter && flutter build web --release --base-href /app/ --no-web-resources-cdn)
-./scripts/prune_web_artifacts.sh
-./scripts/prune_web_artifacts.sh --check
-./scripts/ignite.sh --build
-```
-
-`flutter` is the SDK in `~/flutter`. `./scripts/ignite.sh --build` builds the **debug backend** and
-starts it; it does **not** rebuild Flutter when `shell/flutter/build/web/index.html` already exists —
-hence line 1 first. The script then waits until `GET /` returns 200 (the launcher page) and only then prints the URL and opens it
-in the default browser. It no longer waits for a local TTS — the 600-second `GET {tts}/models` wait
-was removed in 0.3.11; probe it from another terminal:
-
-```bash
-./scripts/ignite.sh --check    # health-probe an already running server
-```
-
-Then open <http://127.0.0.1:18080/> — the launcher page. Tick which already-compiled Mods to
-confirm, flip 预启动 (pre-start) if you want the process-spawning ones launched, click 进入, and it
-hands over to `/app/` (opening `/app/` directly still works and does not bounce back).
-0.3.12 adds a read-only folder list to the same page: `mods/<id>/mod.toml` under the process
-working directory is validated and shown as discovered / unavailable (with a reason).
-That version stayed preflight-only — nothing executed, no process spawned. Since 0.3.13, 进入
-starts the checked folder's program (`process` / `with_app`; `on_demand` only records the
-check); a folder is still never added to the compiled factory table. How to place a folder:
-[docs/mods-user.md](docs/mods-user.md) (Chinese).
-`shell/flutter/build/web` is the single source of truth for the front-end artifacts;
-keep `LIVE2D_AI_FLUTTER_WEB_DIR` a **WSL path** (the script sets it for you).
-
-`--check` asserts `GET /` = 200 launcher page (body contains `live2d-ai-launcher`), `GET /app/` = 200,
-and that neither the launcher page nor the served `index.html` / `main.dart.js` / `flutter_bootstrap.js`
-reference `gstatic.com/flutter-canvaskit` (offline red line — a CDN build means a white screen without
-network).
 
 ### Tests
 ```bash
@@ -197,7 +169,7 @@ crates/
   live2d-ai-mod-*          director (retired) / template; Mod implementations live in their own repos
 ```
 
-Docs index: [docs/README.md](./docs/README.md)
+Docs index: [docs/README.md](./docs/README.md) · Windows package: [packaging/windows](packaging/windows/README.txt) · Acceptance: [Win11 x64 checklist](packaging/windows/ACCEPTANCE-WIN11-x64.md)
 
 ---
 

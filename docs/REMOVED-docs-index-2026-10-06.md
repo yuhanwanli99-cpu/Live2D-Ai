@@ -119,3 +119,15 @@ git show --name-status <删除提交> | awk '$1=="D"{print $2}'
 |---|---:|---|---|
 | `此项目的调研结果.md`（仓库根） | 392 | `767a286`（0.2.6-rc.1）误入库的旧调研，非 docs 预算、无活文档引用 | `git show 767a286:此项目的调研结果.md`（注：`767a286` 是该文件的入库提交） |
 
+
+## 9. 2026-12-06 E 批：docs 行数预算回收
+
+基线 `dd1f23bf` 实测 docs 预算判定行数 **45,071 > 45,000**（FAIL，历史文档累积所致）。
+按 DOC-MAP §2 第 2 类「历史留证」移出 1 份已被后续交接取代的 2026-09-28 接手快照：
+
+| 路径 | md 行 | 为什么移出 | 取回 |
+|---|---:|---|---|
+| `docs/plans/HANDOFF-2026-09-28-rc7-and-whole-repo-audit.md` | 166 | 2026-09-28 接手快照，已被 2026-10-06 起的交接与 CURRENT 取代；只具历史留证价值 | `git show 9dcfc049:docs/plans/HANDOFF-2026-09-28-rc7-and-whole-repo-audit.md` |
+
+移出后 docs 预算回到 45,000 以内（以 `cargo run -p xtask -- code-stats --check --only docs` 实测为准）。
+
