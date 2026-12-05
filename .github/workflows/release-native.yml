@@ -6,18 +6,16 @@ name: Release (native Windows)
 # - 宿主保持与本机验收一致的 x86_64-pc-windows-gnu（MSYS2 mingw64），
 #   启动器用 Windows Flutter 3.50.1 构建（入口必须是 lib/launcher_main.dart）。
 # - 产物：便携 ZIP、setup.exe、包内 pack-manifest.json、包外 SHA256SUMS.txt。
-
+# - 首次运行注意：GitHub 要求 workflow_dispatch 的工作流文件已存在于默认分支；
+#   若候选分支上的本文件尚未进入默认分支，需维护者批准的临时验证流程，不能只推分支。
+# - 本期只发 noskin 基础包：variant 输入刻意不暴露。要发 with-desk-pet，必须先补
+#   DeskPetDir / DeskPetVersion 固定来源、内容断言与真机签收，不能只改名字。
 on:
   workflow_dispatch:
     inputs:
       version:
         description: "产品版本（如 0.8.0-rc.5）"
         required: true
-        type: string
-      variant:
-        description: "变体（noskin / with-desk-pet）"
-        required: false
-        default: noskin
         type: string
       build_setup:
         description: "同时构建 setup.exe"
@@ -120,13 +118,12 @@ jobs:
         shell: pwsh
         env:
           VERSION: ${{ inputs.version }}
-          VARIANT: ${{ inputs.variant }}
           BUILD_AT: ${{ inputs.built_at }}
           BUILD_SETUP: ${{ inputs.build_setup }}
         run: |
           $packArgs = @(
             "-Version", $env:VERSION,
-            "-Variant", $env:VARIANT,
+            "-Variant", "noskin",
             "-HostExe", "target\x86_64-pc-windows-gnu\release\live2d-ai-desktop.exe",
             "-LauncherDir", "shell\flutter\build\windows\x64\runner\Release",
             "-OutDir", "build\native\out",
@@ -143,6 +140,19 @@ jobs:
           & pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\pack-native-windows.ps1 @packArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Content build\native\out\SHA256SUMS.txt
+
+      - name: Verify package identity (noskin, no function packages)
+        shell: pwsh
+        run: |
+          $manifest = Get-Content build\native\out\payload\pack-manifest.json -Raw | ConvertFrom-Json
+          if ($manifest.variant -ne "noskin") { throw "unexpected variant: $($manifest.variant)" }
+          if ($manifest.version -ne "${{ inputs.version }}") { throw "version mismatch: $($manifest.version)" }
+          if ($manifest.function_packages.Count -ne 0) { throw "unexpected function packages: $($manifest.function_packages.Count)" }
+          $required = @("live2d-ai-launcher.exe", "live2d-ai-desktop.exe", "data\app.so", "flutter_windows.dll", "pack-manifest.json")
+          foreach ($rel in $required) {
+            if (-not (Test-Path -LiteralPath (Join-Path "build\native\out\payload" $rel))) { throw "missing $rel" }
+          }
+          "identity ok: variant=$($manifest.variant) version=$($manifest.version) files=$($manifest.files.Count)"
 
       - name: Upload package artifacts
         uses: actions/upload-artifact@v4
