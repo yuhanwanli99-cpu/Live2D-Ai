@@ -4,10 +4,10 @@
 | --- | --- | --- |
 | 日常入口 | live2d-ai-desktop.exe（自动开浏览器） | live2d-ai-launcher.exe → 原生启动器 |
 | 会话 | 浏览器 /app/ | Flutter 原生会话窗口 |
-| 宿主 | 编入 6 个 Mod | 空 Mod；功能包外置（desk-pet） |
+| 宿主 | 编入 6 个 Mod | 空 Mod；功能包外置（desk-pet 另发，本 noskin 包不含） |
 | 配置 | live2d-ai.toml + mods.json | 同文件同键（旧 [persona] 卡字段需删） |
 | 功能包安装 | —（无外置进程包） | 启动器「安装功能包」或 POST /api/v1/mods/discovered |
-| 桌宠 | 进程内静态 Mod | 独立进程包；协议 2 能力协议 |
+| 桌宠 | 进程内静态 Mod | 独立进程包（另发）；协议 2 能力协议 |
 | 模型/动作 | assets/models、assets/actions | 同布局 |
 | Web/WASM UI | 浏览器入口 | 本包不含；Windows 产品入口只有原生启动器 |
 
