@@ -26,6 +26,7 @@ use super::dto::{
     ActivateResponse, DisplayPatchBody, ImportRequest, ImportResponse, LayoutDto, ModelListItem,
     ModelListResponse,
 };
+use super::local_import::{self, StagedImport};
 use super::registry::{
     ModelDisplay, ModelEntry, ModelRegistry, ModelSource, StoredManifest, default_stage,
     normalize_relative_id,
@@ -147,11 +148,32 @@ pub(crate) fn handle_import(store: &ModelStore, body_str: &str) -> Response<Curs
             return bad_request("invalid_payload", &format!("请求 body JSON 解析失败: {e}"));
         }
     };
-    let id = match normalize_relative_id(&req.id) {
-        Ok(s) => s,
-        Err(e) => return bad_request("invalid_resource_path", &format!("id 非法: {e}")),
+    let id = match req.id.as_deref() {
+        Some(id) => match normalize_relative_id(id) {
+            Ok(id) if id != "import" => id,
+            Ok(_) => return bad_request("invalid_resource_path", "模型编号已保留"),
+            Err(e) => return bad_request("invalid_resource_path", &format!("id 非法: {e}")),
+        },
+        None if req.source_model3_path.is_some() => local_import::new_id(),
+        None => return bad_request("invalid_payload", "请指定模型编号或选择模型文件"),
     };
-
+    if let Some(selected) = req.source_model3_path {
+        if id.eq_ignore_ascii_case(crate::web_api::model_root::builtin_model_id()) {
+            return conflict_response("id_conflict", "此编号用于出厂模型");
+        }
+        let staged = match StagedImport::prepare(&store.assets_root, Path::new(&selected)) {
+            Ok(staged) => staged,
+            Err(error) => return bad_request("invalid_model3_json", &error),
+        };
+        let model3_rel = StagedImport::relative_manifest(&id);
+        let display_name = if staged.display_name.is_empty() {
+            id.clone()
+        } else {
+            staged.display_name.clone()
+        };
+        let manifest = staged.manifest.clone();
+        return register_import(store, id, display_name, model3_rel, manifest, Some(staged));
+    }
     let abs_dir = match resolve_safe_path(&store.assets_root, &id) {
         Ok(p) => p,
         Err(e) => return bad_request("invalid_resource_path", &e),
@@ -197,9 +219,23 @@ pub(crate) fn handle_import(store: &ModelStore, body_str: &str) -> Response<Curs
             );
         }
     };
+    register_import(store, id.clone(), id, model3_rel_path, manifest, None)
+}
+
+fn register_import(
+    store: &ModelStore,
+    id: String,
+    display_name: String,
+    model3_rel_path: String,
+    manifest: StoredManifest,
+    mut staged: Option<StagedImport>,
+) -> Response<Cursor<Vec<u8>>> {
+    let Ok(_writer) = store.writers.lock() else {
+        return persist_failed_response("模型库写入锁不可用");
+    };
     let new_entry = ModelEntry {
         id: id.clone(),
-        display_name: id.clone(),
+        display_name,
         source: ModelSource::LocalImport,
         relative_dir: id.clone(),
         model3_rel_path: model3_rel_path.clone(),
@@ -221,6 +257,14 @@ pub(crate) fn handle_import(store: &ModelStore, body_str: &str) -> Response<Curs
                 &format!("模型 {id:?} 已存在；v1 不支持 overwrite"),
             );
         }
+        if let Some(staged) = staged.as_mut()
+            && let Err(error) = staged.publish(store.assets_root.join(&id))
+        {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                return conflict_response("id_conflict", "模型目录已存在，原文件保持原样");
+            }
+            return persist_failed_response(&format!("无法将模型保存到模型库：{error}"));
+        }
         g.entries.insert(id.clone(), new_entry);
     }
     if let Err(e) = store.persist() {
@@ -229,6 +273,9 @@ pub(crate) fn handle_import(store: &ModelStore, body_str: &str) -> Response<Curs
             g.entries.remove(&id);
         }
         return persist_failed_response(&e);
+    }
+    if let Some(staged) = staged {
+        staged.keep();
     }
     // `ImportResponse.model3_json_path`：**相对模型根**（`assets/models/`）的路径。
     //
@@ -253,6 +300,9 @@ pub(crate) fn handle_activate(store: &ModelStore, id: &str) -> Response<Cursor<V
         Ok(s) => s,
         Err(e) => return bad_request("invalid_resource_path", &format!("id 非法: {e}")),
     };
+    let Ok(_writer) = store.writers.lock() else {
+        return persist_failed_response("模型库写入锁不可用");
+    };
     // 关键：必须先**释放**写锁再 `persist`（`persist` 内部 `read()` 在
     // 写锁未释放时死锁——`std::sync::RwLock` 不支持递归）。先把要返回的
     // 数据从写锁中克隆出来，释放写锁后再做副作用（原子写盘）。
@@ -267,7 +317,12 @@ pub(crate) fn handle_activate(store: &ModelStore, id: &str) -> Response<Cursor<V
         // 激活 = 承诺「这个 URL 能 GET」。entry 在但 model3 被删时若照样
         // 写 active_id，状态栏/下一次启动都会指向一个必然 404 的地址——
         // 这正是 0.3.5 要堵的启动恢复缺口。
-        if !store.assets_root.join(&entry.model3_rel_path).is_file() {
+        if crate::web_api::model_root::resolve_model3_in_root(
+            &store.assets_root,
+            &entry.model3_rel_path,
+        )
+        .is_err()
+        {
             return bad_request(
                 "invalid_model3_json",
                 &format!(
@@ -297,7 +352,7 @@ pub(crate) fn handle_activate(store: &ModelStore, id: &str) -> Response<Cursor<V
         StatusCode(200),
         &ActivateResponse {
             active_id: normalized,
-            prev_active_id: prev,
+            prev_active_id: prev.filter(|id| !id.is_empty()),
             // **热换契约（rc.2 2026-09-12 冻结）**：activate 只改 registry 并回一个
             // **可 GET 的** `model_url`（`/models/<rel>`，静态路由读同一个根）；
             // web 渲染面的换模由**前端** `sendSync(model: url)` 发起，以渲染面
@@ -313,6 +368,25 @@ pub(crate) fn handle_activate(store: &ModelStore, id: &str) -> Response<Cursor<V
             model_url,
         },
     )
+}
+
+/// Clears the selected model while leaving the model library available.
+pub(crate) fn handle_deactivate(store: &ModelStore) -> Response<Cursor<Vec<u8>>> {
+    let Ok(_writer) = store.writers.lock() else {
+        return persist_failed_response("模型库写入锁不可用");
+    };
+    let previous = match store.inner.write() {
+        Ok(mut registry) => registry.active_id.replace(String::new()),
+        Err(error) => return persist_failed_response(&format!("registry 锁毒化: {error}")),
+    };
+    if let Err(error) = store.persist() {
+        if let Ok(mut registry) = store.inner.write() {
+            registry.active_id = previous;
+        }
+        return persist_failed_response(&error);
+    }
+    crate::web_api::render_stream::notify_model_changed();
+    Response::from_data(Vec::new()).with_status_code(StatusCode(204))
 }
 
 /// `PATCH /api/v1/models/{id}/display` 处理器。
@@ -337,6 +411,9 @@ pub(crate) fn handle_display(
     if let Err(e) = body.validate() {
         return bad_request("invalid_params", &e);
     }
+    let Ok(_writer) = store.writers.lock() else {
+        return persist_failed_response("模型库写入锁不可用");
+    };
     // 关键：先在写锁中完成内存变更，**释放写锁**再调 `persist`。
     let updated_entry: Option<ModelEntry> = {
         let mut g = match store.inner.write() {
@@ -391,6 +468,9 @@ pub(crate) fn handle_delete(store: &ModelStore, id: &str) -> Response<Cursor<Vec
     if normalized == crate::web_api::model_root::builtin_model_id() {
         return conflict_response("model_builtin", "出厂模型不可删除（也不提供隐藏入口）");
     }
+    let Ok(_writer) = store.writers.lock() else {
+        return persist_failed_response("模型库写入锁不可用");
+    };
     // 关键：先在写锁中完成内存变更，**释放写锁**再调 `persist`（避免死锁）。
     let prev_entry: Option<ModelEntry> = {
         let mut g = match store.inner.write() {

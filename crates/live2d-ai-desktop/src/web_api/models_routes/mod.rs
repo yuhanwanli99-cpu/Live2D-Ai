@@ -1,9 +1,8 @@
 //! 模型资产路由（`/api/v1/models*`，D3 落地，2026-08-28）。
 //!
 //! 设计要点（裁决 `docs/plans/node-d-d3-rendering-route.md`）：
-//! - **本地导入优先**：本批**只**接受"受控本地导入"——body 指定
-//!   `assets/models/<id>/` 下的相对路径（id 形式），后端校验合法
-//!   model3 目录后登记到 registry。ZIP 上传（前端拖入）标 D3.2 后置。
+//! - 既有模型可以按 `assets/models/<id>/` 下的目录登记。原生文件选择器
+//!   也可提供明确的 model3 清单，由宿主验证并复制可渲染资源。
 //! - **路径安全**（P0-4）：拒绝 `..`、绝对路径、符号链接外指；统一用
 //!   [`registry::normalize_relative_id`] 做规范化。
 //! - **registry 原子写回**：复用 `runtime::settings::patch::plan_atomic_write`
@@ -22,6 +21,7 @@
 //! 端点（与 D1 §1.3 字段对齐表 §6.3 一致）：
 //! - `GET    /api/v1/models`              → list
 //! - `POST   /api/v1/models/import`       → import_local (body: {"id": "bai"})
+//! - `POST   /api/v1/models/deactivate`   → 显式清空原生舞台
 //! - `GET    /api/v1/models/{id}`         → get
 //! - `DELETE /api/v1/models/{id}`         → delete
 //! - `POST   /api/v1/models/{id}/activate`→ activate
@@ -33,12 +33,13 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use tiny_http::{Method, Response};
 
 pub mod dto;
 pub mod handlers;
+mod local_import;
 pub mod registry;
 /// 0.5.1 rc.1：载入期修复历史绝对 / verbatim `model3_rel_path`。
 mod repair;
@@ -64,8 +65,11 @@ mod tests_models_seed;
 pub(crate) use registry::{ModelRegistry, atomic_write_json};
 
 use handlers::{
-    handle_activate, handle_delete, handle_display, handle_get, handle_import, handle_list,
+    handle_activate, handle_deactivate, handle_delete, handle_display, handle_get, handle_import,
+    handle_list,
 };
+
+pub(super) const IMPORT_PATH: &str = "/api/v1/models/import";
 
 // =====================================================================
 // 路由表（method+path → 子路由 ID）
@@ -79,6 +83,7 @@ pub(crate) enum ModelRouteId {
     Get,
     Delete,
     Activate,
+    Deactivate,
     Display,
 }
 
@@ -88,11 +93,14 @@ pub(crate) fn match_model_route(method: &Method, path: &str) -> Option<ModelRout
     if path == prefix && *method == Method::Get {
         return Some(ModelRouteId::List);
     }
-    if path == "/api/v1/models/import" {
+    if path == IMPORT_PATH {
         if *method == Method::Post {
             return Some(ModelRouteId::Import);
         }
         return None;
+    }
+    if path == "/api/v1/models/deactivate" && *method == Method::Post {
+        return Some(ModelRouteId::Deactivate);
     }
     let rest = path.strip_prefix(prefix)?.strip_prefix('/')?;
     if rest.is_empty() {
@@ -145,6 +153,7 @@ pub struct ModelStore {
     pub inner: Arc<RwLock<ModelRegistry>>,
     pub assets_root: PathBuf,
     pub registry_path: PathBuf,
+    writers: Arc<Mutex<()>>,
 }
 
 impl ModelStore {
@@ -153,6 +162,7 @@ impl ModelStore {
             inner: Arc::new(RwLock::new(ModelRegistry::default())),
             assets_root,
             registry_path,
+            writers: Arc::new(Mutex::new(())),
         }
     }
 
@@ -285,9 +295,10 @@ pub(crate) fn active_model(store: &ModelStore) -> ActiveModel {
 pub(crate) fn active_model_state(store: &ModelStore) -> ActiveModelState {
     let (registered, invalid_reason) = match store.inner.read() {
         Ok(g) => {
-            let active = g.active_id.as_deref().filter(|id| !id.is_empty());
+            let active = g.active_id.as_deref();
             match active {
                 None => (None, None),
+                Some("") => return ActiveModelState::None,
                 Some(id) => match g.entries.get(id) {
                     None => (
                         None,
@@ -386,6 +397,7 @@ pub(crate) fn dispatch(
             handle_delete(store, &id)
         }
         ModelRouteId::Import => handle_import(store, body_str),
+        ModelRouteId::Deactivate => handle_deactivate(store),
         ModelRouteId::Activate => {
             let id = extract_id_from_activate(path);
             handle_activate(store, &id)

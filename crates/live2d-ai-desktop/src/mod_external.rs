@@ -292,6 +292,8 @@ pub enum Handshake {
 /// 一个已经拉起、正在等 `READY` 的外置进程。
 pub struct ExternalProc {
     child: Child,
+    #[cfg(windows)]
+    job: crate::folder_job::Job,
     lines: Arc<Mutex<Vec<String>>>,
 }
 
@@ -303,8 +305,7 @@ impl ExternalProc {
 
     /// 启动程序并**追加**注入环境变量（协议 2 的启动上下文；协议 1 传空表）。
     ///
-    /// 其余环境继承宿主进程：Mod 需要 PATH / TEMP 等系统变量才能跑；
-    /// 这里只追加六个 LIVE2D_MOD_* 变量，不覆盖系统变量。
+    /// Windows 子进程沿用宿主的 Mod 环境白名单，并持有父进程 Job。
     pub fn spawn_with_env(
         program: &Path,
         dir: &Path,
@@ -316,9 +317,21 @@ impl ExternalProc {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            command.env_clear();
+            for (key, value) in
+                crate::host_layout::collect_child_env(true, |key| std::env::var_os(key))
+            {
+                command.env(key, value);
+            }
+        }
         for (key, value) in envs {
             command.env(key, value);
         }
+        #[cfg(windows)]
+        let (mut child, job) = spawn_owned_process(&mut command)?;
+        #[cfg(not(windows))]
         let mut child = command.spawn().map_err(|e| format!("启动失败：{e}"))?;
         let lines = Arc::new(Mutex::new(Vec::new()));
         if let Some(out) = child.stdout.take() {
@@ -343,7 +356,12 @@ impl ExternalProc {
                 }
             });
         }
-        Ok(Self { child, lines })
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            job,
+            lines,
+        })
     }
 
     /// 子进程 pid（协议 2 启动上下文 / 状态端点用；协议 1 不读它）。
@@ -401,9 +419,33 @@ impl ExternalProc {
     }
 
     pub fn stop(&mut self) {
+        #[cfg(windows)]
+        self.job.terminate();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[cfg(windows)]
+fn spawn_owned_process(command: &mut Command) -> Result<(Child, crate::folder_job::Job), String> {
+    use std::os::windows::process::CommandExt;
+
+    command.creation_flags(crate::folder_spawn::CHILD_CREATION_FLAGS);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("启动失败：{error}"))?;
+    let start = crate::folder_job::Job::attach(&child)
+        .ok_or_else(|| "功能包无法加入宿主管理的 Windows 进程组".to_string())
+        .and_then(|job| {
+            crate::win32_proc::resume_primary_thread(&child)
+                .map_err(|error| format!("启动失败：子进程无法恢复运行（{error}）"))?;
+            Ok(job)
+        });
+    if start.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    start.map(|job| (child, job))
 }
 
 impl Drop for ExternalProc {

@@ -85,6 +85,7 @@ pub struct StartFailure {
 /// （Linux）/ Job Object（Windows）。
 #[derive(Default)]
 pub struct FolderProcesses {
+    selection: Mutex<()>,
     children: Mutex<HashMap<String, TrackedProcess>>,
 }
 
@@ -111,10 +112,15 @@ impl TrackedProcess {
 }
 
 impl FolderProcesses {
+    /// Serializes selection reads/writes with process reconciliation.
+    pub(crate) fn lock_selection(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.selection
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     pub fn new() -> Self {
-        Self {
-            children: Mutex::new(HashMap::new()),
-        }
+        Self::default()
     }
 
     /// 把运行集合对齐到 desired（执行单 §14 / §27）。
@@ -207,7 +213,7 @@ impl Drop for FolderProcesses {
 ///
 /// 非 Windows 目标上没有消费者；Linux 单测钉住这两个位（防有人「顺手」删掉挂起）。
 #[cfg_attr(not(windows), allow(dead_code))]
-const CHILD_CREATION_FLAGS: u32 = 0x0000_0004 | 0x0000_0200;
+pub(crate) const CHILD_CREATION_FLAGS: u32 = 0x0000_0004 | 0x0000_0200;
 
 /// spawn 失败的一句可执行中文（0.4.7 rc.2 / W21）。
 ///

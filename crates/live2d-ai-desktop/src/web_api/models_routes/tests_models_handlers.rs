@@ -42,6 +42,110 @@ fn handle_import_legit_package_succeeds() {
 }
 
 #[test]
+fn native_import_uses_the_chosen_manifest_and_deactivates_after_restart() {
+    let store = fresh_store("native_import");
+    let fixture = std::env::var_os("LIVE2D_AI_TEST_EXTERNAL_MODEL")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/models/bai/runtime/bai.model3.json")
+        });
+    let fixture = fixture.canonicalize().expect("model fixture");
+    let response = dispatch(
+        &store,
+        &Method::Post,
+        "/api/v1/models/import",
+        &serde_json::json!({"source_model3_path": fixture}).to_string(),
+    );
+    assert_eq!(
+        response.status_code().0,
+        200,
+        "{}",
+        body_to_string(response)
+    );
+    let imported: serde_json::Value = serde_json::from_str(&body_to_string(response)).unwrap();
+    let id = imported["id"].as_str().unwrap();
+    assert!(id.starts_with("model-"));
+    let saved = store
+        .assets_root
+        .join(imported["model3_json_path"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read(&saved).unwrap(),
+        std::fs::read(&fixture).unwrap()
+    );
+    let package = l2d::asset::ModelPackage::load(&saved).unwrap();
+    let original = l2d::asset::ModelPackage::load(&fixture).unwrap();
+    assert_eq!(
+        package.texture_max_dimension(),
+        original.texture_max_dimension()
+    );
+    assert_eq!(
+        dispatch(
+            &store,
+            &Method::Post,
+            &format!("/api/v1/models/{id}/activate"),
+            "{}",
+        )
+        .status_code()
+        .0,
+        200
+    );
+    assert_eq!(super::active_model_id(&store), id);
+    assert_eq!(
+        dispatch(&store, &Method::Post, "/api/v1/models/deactivate", "{}")
+            .status_code()
+            .0,
+        204
+    );
+    let reopened = ModelStore::from_disk(store.assets_root.clone(), store.registry_path.clone());
+    assert_eq!(
+        super::active_model_state(&reopened),
+        super::ActiveModelState::None
+    );
+    assert_eq!(
+        dispatch(
+            &reopened,
+            &Method::Delete,
+            &format!("/api/v1/models/{id}"),
+            ""
+        )
+        .status_code()
+        .0,
+        204
+    );
+    assert!(
+        fixture.is_file(),
+        "the chosen source model is never modified"
+    );
+    cleanup(&store.registry_path);
+    cleanup(&store.assets_root);
+}
+
+#[test]
+fn explicit_deactivation_keeps_the_factory_fallback_off_after_restart() {
+    let store = fresh_store("factory_deactivate");
+    let fallback = store
+        .assets_root
+        .join(crate::web_api::model_root::builtin_model3_rel_path());
+    std::fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+    std::fs::write(&fallback, b"{}").unwrap();
+    assert_eq!(super::active_model_id(&store), "bai");
+    assert_eq!(
+        dispatch(&store, &Method::Post, "/api/v1/models/deactivate", "{}")
+            .status_code()
+            .0,
+        204
+    );
+    let reopened = ModelStore::from_disk(store.assets_root.clone(), store.registry_path.clone());
+    assert_eq!(
+        super::active_model_state(&reopened),
+        super::ActiveModelState::None
+    );
+    cleanup(&store.registry_path);
+    cleanup(&store.assets_root);
+}
+
+#[test]
 fn handle_import_rejects_traversal_id() {
     let store = fresh_store("import_traversal");
     let body = r#"{"id":"../etc"}"#;

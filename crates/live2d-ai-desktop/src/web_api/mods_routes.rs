@@ -41,6 +41,7 @@ use tiny_http::{Header, Method, Response, StatusCode};
 
 use live2d_ai_mod_system::{ModSettingField, ModSettingsSpec};
 
+use crate::folder_spawn::{ReconcileReport, StartFailure};
 use crate::mod_registry::ModCommandError;
 use crate::supervisor::performance_wiring::{
     MergeError, load_motion_bias, load_motion_rate, merge_director_motion_config,
@@ -648,7 +649,7 @@ fn handle_mod_state_get(ctx: &ServerContext, id: &str) -> Response<Cursor<Vec<u8
 /// `GET /api/v1/mods/discovered`：工作目录 `mods/` 的只读清单预检（0.3.12）。
 ///
 /// 只读：**不执行** `entry` / `launch.program`、不 spawn、不写盘（0.3.13 的
-/// 启动只在 POST 路径、且要等勾选写盘成功之后）。文件夹行**不**塞进
+/// POST 必须等勾选写盘成功才启动）。文件夹行**不**塞进
 /// `GET /api/v1/mods`（那个列表仍只代表工厂）。
 ///
 /// 每行带 `enabled`（`mods.json` 里是否启用）与 `launch_mode`（process → `with_app`、
@@ -744,6 +745,7 @@ fn discovered_select_with_root(
         selected.push(id.to_string());
     }
 
+    let _selection = ctx.folder_processes.lock_selection();
     // schema 2 包的安装和卸载走宿主进程里的同一套函数，不另开加载器。
     let mods_root = roots
         .first()
@@ -781,43 +783,87 @@ fn discovered_select_with_root(
         (rows, selectable, changed)
     };
 
-    // 再对齐子进程：启动失败只进 failed，HTTP 仍是 200（执行单 §17）。
-    let report = ctx
-        .folder_processes
-        .reconcile(&desired_spawns(&rows, &selected));
-    // S6：协议 2 的实例注册表与**实际绑定端口**（--http-port 0 时也不是 0，
-    // 见 start_server 的 security 覆盖）；注入到子进程启动上下文。
-    let protocol2_host = crate::mod_external::Protocol2Host::new(
-        std::sync::Arc::clone(&ctx.mod_runtime),
-        ctx.security.port,
-    );
-    let (ext_started, ext_stopped, ext_failed) =
-        crate::mod_external::reconcile_protocol(&rows, &selected, &protocol2_host);
-    let mut started = report.started;
-    started.extend(ext_started);
-    let mut stopped = report.stopped;
-    stopped.extend(ext_stopped);
-    let mut failed: Vec<serde_json::Value> = report
+    // 启动失败只进 failed；勾选已经落盘，HTTP 仍是 200。
+    let report = reconcile_discovered(ctx, &rows, &selected);
+    let failed: Vec<serde_json::Value> = report
         .failed
         .iter()
         .map(|failure| serde_json::json!({"id": &failure.id, "reason": &failure.reason}))
         .collect();
-    for (id, reason) in ext_failed {
-        failed.push(serde_json::json!({"id": id, "reason": reason}));
-    }
     let body = serde_json::json!({
         "ok": true,
         "changed": changed,
         "selectable": selectable.len(),
-        "started": started,
-        "stopped": stopped,
+        "started": report.started,
+        "stopped": report.stopped,
         "failed": failed,
     })
     .to_string();
     ok_response(StatusCode(200), &body)
 }
 
-/// 本次「进入」希望运行的文件夹 Mod：可选 + 勾选 + 启动类别。
+fn reconcile_discovered(
+    ctx: &ServerContext,
+    rows: &[crate::mods_scan::DiscoveredMod],
+    selected: &[String],
+) -> ReconcileReport {
+    let mut report = ctx
+        .folder_processes
+        .reconcile(&desired_spawns(rows, selected));
+    let protocol_host =
+        crate::mod_external::Protocol2Host::new(Arc::clone(&ctx.mod_runtime), ctx.security.port);
+    let (started, stopped, failed) =
+        crate::mod_external::reconcile_protocol(rows, selected, &protocol_host);
+    report.started.extend(started);
+    report.stopped.extend(stopped);
+    report.failed.extend(
+        failed
+            .into_iter()
+            .map(|(id, reason)| StartFailure { id, reason }),
+    );
+    report
+}
+
+/// Protocol 2 hello needs the same listener, so do not wait for Mod startup
+/// on the HTTP accept loop.
+#[cfg(windows)]
+pub(super) fn resume_discovered_on_start(ctx: &ServerContext) {
+    let ctx = ctx.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("mod-restore".into())
+        .spawn(move || {
+            resume_discovered_at(&ctx, &crate::host_layout::current_mods_scan_roots());
+        })
+    {
+        tracing::warn!(target: "mod", %error, "无法启动功能包恢复任务");
+    }
+}
+
+#[cfg(any(windows, all(test, unix)))]
+fn resume_discovered_at(ctx: &ServerContext, roots: &[PathBuf]) {
+    let _selection = ctx.folder_processes.lock_selection();
+    let (registered, manifest) = {
+        let registry = lock_registry(ctx);
+        (registry.ids(), registry.manifest_value())
+    };
+    let Some(options) = manifest["mods"].as_object() else {
+        return;
+    };
+    let selected: Vec<String> = options
+        .iter()
+        .filter(|(_, slot)| slot["enabled"].as_bool() == Some(true))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if selected.is_empty() || ctx.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let rows = crate::mods_scan_multi::scan_across(roots, &registered);
+    for failure in reconcile_discovered(ctx, &rows, &selected).failed {
+        tracing::warn!(target: "mod", mod_id = failure.id, reason = failure.reason, "功能包恢复失败");
+    }
+}
+
+/// 本次希望运行的文件夹 Mod：可选 + 勾选 + 启动类别。
 ///
 /// `process` 在扫描阶段已归一为 `with_app`；`launcher` 的 `on_demand` 不启动
 /// （执行单 §13：只记勾选）。勾选里的未知 / 不可选 id 一律忽略。
@@ -918,6 +964,10 @@ fn redacted_config(
 #[cfg(test)]
 #[path = "mods_routes_tests_support.rs"]
 mod tests_support;
+
+#[cfg(all(test, unix))]
+#[path = "mods_routes_restore_tests.rs"]
+mod restore_tests;
 
 #[cfg(test)]
 #[path = "mods_routes_tests.rs"]

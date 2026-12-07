@@ -571,11 +571,19 @@ pub(crate) fn build_web_supervisor(
     // PCM 经 WS 广播给 Flutter Web（浏览器播放 + 浏览器侧真实 RMS 驱动口型）。
     // `LIVE2D_AI_WEB_AUDIO=server` 退回旧行为（服务端 cpal 播放；届时默认关 WS 音频）。
     let server_audio = std::env::var("LIVE2D_AI_WEB_AUDIO").as_deref() == Ok("server");
+    let force_unmute = std::env::var("LIVE2D_AI_UNMUTE_AUDIO").as_deref() == Ok("1");
+    let force_mute = std::env::var("LIVE2D_AI_MUTE_AUDIO").as_deref() == Ok("1");
+    let muted = ws::resolve_muted(force_unmute, force_mute);
+    if force_unmute && force_mute {
+        println!("web: 同时设置了 LIVE2D_AI_UNMUTE_AUDIO 与 LIVE2D_AI_MUTE_AUDIO，按出声处理");
+    }
+
     // M1：Playback 能力读数随音频单源一起决定——server：cpal 环 + 真实 RMS；
     // browser：忙闸门 + `None` 电平（服务端无真实输出）；声卡失败：静音读数。
     let playback: live2d_ai_mod_system::ModPlayback;
     let audio: Option<Box<dyn crate::audio::PcmProducer>> = if server_audio {
-        match AudioOutputFacade::open_default(resolved.tts.spec, Duration::from_millis(200)) {
+        match AudioOutputFacade::open_default(resolved.tts.spec, Duration::from_millis(200), muted)
+        {
             Ok(facade) => {
                 // S6：`desk_pet::bridge::install_mouth_snapshot` 已删除。
                 // 快照现在只喂通用的 `ModPlayback` 能力——任何 Mod 都能读，
@@ -611,12 +619,7 @@ pub(crate) fn build_web_supervisor(
     //     保证任何客户端都发不出声音，不打扰用户。
     //   - `LIVE2D_AI_UNMUTE_AUDIO=1`：显式出声。保留的旧开关，**优先级最高**，
     //     免得旧脚本/旧文档因为默认值翻转而反直觉地变成静音。
-    let force_unmute = std::env::var("LIVE2D_AI_UNMUTE_AUDIO").as_deref() == Ok("1");
-    let force_mute = std::env::var("LIVE2D_AI_MUTE_AUDIO").as_deref() == Ok("1");
-    if force_unmute && force_mute {
-        println!("web: 同时设置了 LIVE2D_AI_UNMUTE_AUDIO 与 LIVE2D_AI_MUTE_AUDIO，按出声处理");
-    }
-    emit_bc.set_muted(ws::resolve_muted(force_unmute, force_mute));
+    emit_bc.set_muted(muted);
     // 回读实际生效值（而不是复用入参）：确认 set/get 这条链路是通的。
     if emit_bc.is_muted() {
         println!(

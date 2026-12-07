@@ -412,8 +412,7 @@ pub struct ServerContext {
     /// 用空 registry 占位。handler 经 `lock()` 调用 enable/disable/restart/list。
     pub mod_registry: std::sync::Arc<std::sync::Mutex<crate::mod_registry::ModRegistry>>,
     /// 0.3.13：文件夹 Mod 的子进程表（一个 id 至多一个）。
-    /// 只有 `POST /api/v1/mods/discovered` 在勾选写盘成功后读写它；
-    /// `GET` / 「刷新」/ 扫描函数不碰（执行单 §29）。
+    /// Windows 启动恢复与发现 POST 对齐子进程；发现 GET 仍只读。
     pub folder_processes: std::sync::Arc<crate::folder_spawn::FolderProcesses>,
     /// 0.3.14：浏览器播放忙闸门（`POST /api/v1/playback` 写入）。
     /// 缺省闲；`busy=true` 后 120s 无新上报视为闲（warn 一次，**不丢队列**）。
@@ -715,6 +714,9 @@ pub fn start_server(ctx: ServerContext, port: u16) -> std::io::Result<tiny_http:
         security: crate::web_api::security::SecurityContext::new(actual_port, allow_no_origin),
         ..ctx
     };
+
+    #[cfg(windows)]
+    mods_routes::resume_discovered_on_start(&ctx);
 
     run_request_loop(server, ctx);
     Ok(bound)

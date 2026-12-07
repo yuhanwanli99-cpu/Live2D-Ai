@@ -86,8 +86,6 @@ pub const DEFAULT_WIDTH: u32 = 960;
 pub const DEFAULT_HEIGHT: u32 = 540;
 /// 目标帧率（30fps；Flutter 侧 RawImage 呈现足够，GPU 余量见 m2-step1）。
 pub const TARGET_FPS: u32 = 30;
-/// 口型参数 id（Live2D 标准参数）。
-pub const MOUTH_PARAM: &str = "ParamMouthOpenY";
 /// 外置动作预设表：打包树相对 cwd（与 wasm 渲染面同一份文件）。
 pub const PRESETS_REL: &str = "assets/actions/presets.json";
 /// 每订阅者下行队列容量：满则丢帧（宁可掉帧，不能让慢客户端拖住渲染线程）。
@@ -160,9 +158,28 @@ struct Subscriber {
     tx: mpsc::SyncSender<RenderOut>,
 }
 
+#[derive(Default)]
+struct Subscribers {
+    connections: Vec<Subscriber>,
+    model_status: Option<String>,
+}
+
+impl Subscribers {
+    fn send(&mut self, out: RenderOut) {
+        self.connections
+            .retain(|sub| match sub.tx.try_send(out.clone()) {
+                Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
+                Err(mpsc::TrySendError::Disconnected(_)) => false,
+            });
+        if self.connections.is_empty() {
+            self.model_status = None;
+        }
+    }
+}
+
 /// 全局渲染 hub：单例，首个订阅者拉起唯一渲染线程。
 pub struct RenderHub {
-    subscribers: Mutex<Vec<Subscriber>>,
+    subscribers: Mutex<Subscribers>,
     next_id: AtomicU64,
     seq: AtomicU32,
     started: AtomicBool,
@@ -180,7 +197,7 @@ impl RenderHub {
         let width = env_dimension("LIVE2D_RENDER_W", DEFAULT_WIDTH);
         let height = env_dimension("LIVE2D_RENDER_H", DEFAULT_HEIGHT);
         Self {
-            subscribers: Mutex::new(Vec::new()),
+            subscribers: Mutex::new(Subscribers::default()),
             next_id: AtomicU64::new(1),
             seq: AtomicU32::new(0),
             started: AtomicBool::new(false),
@@ -205,8 +222,8 @@ impl RenderHub {
     pub fn subscriber_count(&self) -> usize {
         self.subscribers
             .lock()
-            .map(|s| s.len())
-            .unwrap_or_else(|e| e.into_inner().len())
+            .map(|s| s.connections.len())
+            .unwrap_or_else(|e| e.into_inner().connections.len())
     }
 
     /// 模型选择代数（activate 后由请求线程推进）。
@@ -216,7 +233,12 @@ impl RenderHub {
 
     /// 标记「当前该显示的模型可能变了」，让帧循环立即重载。
     pub fn notify_model_changed(&self) {
+        let mut subscribers = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         self.model_generation.fetch_add(1, Ordering::SeqCst);
+        subscribers.model_status = None;
     }
 
     /// 口型电平（0..1）。诊断/单测读取用；渲染循环读的是
@@ -242,7 +264,11 @@ impl RenderHub {
         let (tx, rx) = mpsc::sync_channel(QUEUE_CAP);
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut subs) = self.subscribers.lock() {
-            subs.push(Subscriber { id, tx });
+            let _ = tx.try_send(RenderOut::Text(r#"{"type":"ready"}"#.to_owned()));
+            if let Some(status) = &subs.model_status {
+                let _ = tx.try_send(RenderOut::Text(status.clone()));
+            }
+            subs.connections.push(Subscriber { id, tx });
         }
         self.ensure_started();
         (id, rx)
@@ -251,7 +277,10 @@ impl RenderHub {
     /// 取消订阅（连接断开时调用）。
     pub fn unsubscribe(&self, id: u64) {
         if let Ok(mut subs) = self.subscribers.lock() {
-            subs.retain(|s| s.id != id);
+            subs.connections.retain(|s| s.id != id);
+            if subs.connections.is_empty() {
+                subs.model_status = None;
+            }
         }
     }
 
@@ -261,16 +290,24 @@ impl RenderHub {
         let Ok(mut subs) = self.subscribers.lock() else {
             return;
         };
-        subs.retain(|sub| match sub.tx.try_send(out.clone()) {
-            Ok(()) => true,
-            // 慢客户端：丢这一条，保留订阅（帧序号本来就可跳）。
-            Err(mpsc::TrySendError::Full(_)) => true,
-            Err(mpsc::TrySendError::Disconnected(_)) => false,
-        });
+        subs.send(out);
     }
 
     fn broadcast_text(&self, text: String) {
         self.broadcast(RenderOut::Text(text));
+    }
+
+    fn publish_model_status(&self, generation: u64, status: serde_json::Value) -> bool {
+        let Ok(mut subscribers) = self.subscribers.lock() else {
+            return false;
+        };
+        if self.model_generation() != generation {
+            return false;
+        }
+        let text = status.to_string();
+        subscribers.model_status = Some(text.clone());
+        subscribers.send(RenderOut::Text(text));
+        true
     }
 
     fn broadcast_error(&self, message: impl Into<String>) {
@@ -287,6 +324,14 @@ impl RenderHub {
         );
     }
 
+    fn publish_model_error(&self, generation: u64, kind: &str, message: String) {
+        tracing::error!(target: "mod", kind, "render 流失败：{message}");
+        self.publish_model_status(
+            generation,
+            serde_json::json!({"type": "error", "kind": kind, "message": message}),
+        );
+    }
+
     /// 首个订阅者起渲染线程；已有线程在跑则什么都不做。
     fn ensure_started(self: &Arc<Self>) {
         if self.started.swap(true, Ordering::SeqCst) {
@@ -296,15 +341,20 @@ impl RenderHub {
         let spawned = thread::Builder::new()
             .name("ws-render-frames".to_string())
             .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    render_loop(&hub);
-                }));
-                if let Err(payload) = result {
-                    let message = panic_message(payload);
-                    hub.broadcast_error(format!("渲染线程 panic：{message}"));
-                    tracing::error!(target: "mod", "ws-render-frames panic：{message}");
-                }
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_loop(&hub)));
+                let stopped_without_subscribers = match result {
+                    Ok(stopped) => stopped,
+                    Err(payload) => {
+                        let message = panic_message(payload);
+                        hub.broadcast_error(format!("渲染线程 panic：{message}"));
+                        false
+                    }
+                };
                 hub.started.store(false, Ordering::SeqCst);
+                if stopped_without_subscribers && hub.subscriber_count() > 0 {
+                    hub.ensure_started();
+                }
             });
         if let Err(err) = spawned {
             self.started.store(false, Ordering::SeqCst);
@@ -331,65 +381,57 @@ pub fn notify_model_changed() {
 ///   不反复报错、不退出连接；激活（notify_model_changed）后自动装载；
 /// - 正在装载：发 loading（带真实 id/url）；
 /// - 就绪：发 loaded（真实 id/url）后出帧；
-/// - 失败：error（kind=model_path/model_file/model_parse/model_load/gpu/render），
-///   线程退出；客户端重试重连会重新起线程。
-fn render_loop(hub: &Arc<RenderHub>) {
-    hub.broadcast_text(serde_json::json!({"type": "ready"}).to_string());
-    if hub.subscriber_count() == 0 {
-        return;
-    }
-
-    let mut announced: Option<String> = None;
+/// - 模型装载失败：发 error 并等待重新激活。出帧失败时由客户端重连。
+/// Returns true when the worker stopped because the last connection left.
+fn render_loop(hub: &Arc<RenderHub>) -> bool {
     'reload: loop {
         if hub.subscriber_count() == 0 {
-            return;
+            return true;
         }
         let generation = hub.model_generation();
         let choice = match current_choice() {
             Ok(choice) => choice,
             Err(message) => {
-                hub.broadcast_error_kind("model_path", message);
+                hub.publish_model_error(generation, "model_path", message);
                 if !wait_for_change(hub, generation) {
-                    return;
+                    return true;
                 }
-                announced = None;
                 continue 'reload;
             }
         };
-        let signature = choice.signature();
         match &choice {
             ModelChoice::NoModel | ModelChoice::Missing(_) => {
-                if announced.as_deref() != Some(signature.as_str()) {
-                    let (kind, message) = match &choice {
-                        ModelChoice::NoModel => (
-                            "no-model",
-                            "未导入模型：请在 设置 → 模型库 导入并激活一个模型。".to_string(),
-                        ),
-                        ModelChoice::Missing(reason) => (
-                            "model-missing",
-                            format!("当前激活的模型文件不可用：{reason}。请重新导入并激活。"),
-                        ),
-                        ModelChoice::Ready(_) => unreachable!(),
-                    };
-                    hub.broadcast_text(
-                        serde_json::json!({"type": kind, "message": message}).to_string(),
-                    );
-                    announced = Some(signature);
-                }
+                let (kind, message) = match &choice {
+                    ModelChoice::NoModel => (
+                        "no-model",
+                        "当前未启用模型。请在模型库选择模型，或导入新的皮套。".to_string(),
+                    ),
+                    ModelChoice::Missing(reason) => (
+                        "model-missing",
+                        format!("当前激活的模型文件不可用：{reason}。请重新导入并激活。"),
+                    ),
+                    ModelChoice::Ready(_) => unreachable!(),
+                };
+                hub.publish_model_status(
+                    generation,
+                    serde_json::json!({"type": kind, "message": message}),
+                );
                 if !wait_for_change(hub, generation) {
-                    return;
+                    return true;
                 }
                 continue 'reload;
             }
             ModelChoice::Ready(selection) => {
-                announced = None;
-                let Some(mut renderer) = load_renderer(hub, selection) else {
-                    // 已广播具体 error；客户端重试/重连会重新拉起线程。
-                    return;
+                let Some(mut renderer) = load_renderer(hub, selection, generation) else {
+                    if !wait_for_change(hub, generation) {
+                        return true;
+                    }
+                    continue 'reload;
                 };
                 match frame_loop(hub, &mut renderer, selection, generation) {
                     FrameLoopOutcome::ModelChanged => continue 'reload,
-                    FrameLoopOutcome::NoSubscribers | FrameLoopOutcome::Fatal => return,
+                    FrameLoopOutcome::NoSubscribers => return true,
+                    FrameLoopOutcome::Fatal => return false,
                 }
             }
         }
@@ -410,18 +452,25 @@ fn wait_for_change(hub: &Arc<RenderHub>, generation: u64) -> bool {
 }
 
 /// 装载一个模型；失败会广播带 kind 的 error 并返回 None。
-fn load_renderer(hub: &RenderHub, selection: &SelectedModel) -> Option<OffscreenRenderer> {
-    hub.broadcast_text(
+fn load_renderer(
+    hub: &RenderHub,
+    selection: &SelectedModel,
+    generation: u64,
+) -> Option<OffscreenRenderer> {
+    if !hub.publish_model_status(
+        generation,
         serde_json::json!({
             "type": "loading",
             "model": {"id": selection.id, "url": selection.url},
-        })
-        .to_string(),
-    );
+        }),
+    ) {
+        return None;
+    }
     let package = match ModelPackage::load(&selection.path) {
         Ok(package) => package,
         Err(err) => {
-            hub.broadcast_error_kind(
+            hub.publish_model_error(
+                generation,
                 "model_file",
                 format!("模型加载失败（{}）：{err}", selection.path.display()),
             );
@@ -431,23 +480,23 @@ fn load_renderer(hub: &RenderHub, selection: &SelectedModel) -> Option<Offscreen
     let loaded = match LoadedModel::resolve(package) {
         Ok(loaded) => loaded,
         Err(err) => {
-            hub.broadcast_error_kind("model_parse", format!("模型运行时解析失败：{err}"));
+            hub.publish_model_error(
+                generation,
+                "model_parse",
+                format!("模型运行时解析失败：{err}"),
+            );
             return None;
         }
     };
     let (width, height) = hub.size();
-    let mut renderer = match OffscreenRenderer::new(width, height) {
+    let renderer = match OffscreenRenderer::new_for_model(width, height, &loaded) {
         Ok(renderer) => renderer,
         Err(err) => {
-            hub.broadcast_error_kind("gpu", format!("headless GPU 初始化失败：{err}"));
+            hub.publish_model_error(generation, "model_load", format!("模型装载失败：{err}"));
             return None;
         }
     };
     let adapter = renderer.gpu_adapter().to_string();
-    if let Err(err) = renderer.load_model(&loaded) {
-        hub.broadcast_error_kind("model_load", format!("模型装载失败：{err}"));
-        return None;
-    }
     tracing::info!(
         target: "mod",
         adapter = %adapter,
@@ -456,15 +505,15 @@ fn load_renderer(hub: &RenderHub, selection: &SelectedModel) -> Option<Offscreen
         model = %selection.url,
         "render 流已就绪"
     );
-    hub.broadcast_text(
+    let current = hub.publish_model_status(
+        generation,
         serde_json::json!({
             "type": "loaded",
             "model": {"id": selection.id, "url": selection.url},
             "url": selection.url,
-        })
-        .to_string(),
+        }),
     );
-    Some(renderer)
+    current.then_some(renderer)
 }
 
 /// 帧循环退出原因。
@@ -526,7 +575,7 @@ fn frame_loop(
         // 口型：宿主播放时钟（cpal 回调发布的 RMS 电平）→ ParamMouthOpenY。
         let mouth = published_mouth();
         hub.set_mouth(mouth);
-        let _ = renderer.core().set_parameter(MOUTH_PARAM, mouth);
+        renderer.core().set_mouth_open(mouth);
 
         // 动作预设（M2）：WS 泵投递的 action_cue → 宿主端 preset 状态机。
         // 口型走 set_parameter（input 层），preset 写 final_override 层，互不覆盖；
@@ -585,13 +634,13 @@ fn frame_loop(
             bridge().set_diag(presets.diag_json());
         }
         if let Err(err) = renderer.update(FIXED_DT_60HZ) {
-            hub.broadcast_error_kind("render", format!("模型步进失败：{err}"));
+            hub.publish_model_error(generation, "render", format!("模型步进失败：{err}"));
             return FrameLoopOutcome::Fatal;
         }
         let frame = match renderer.render_frame() {
             Ok(frame) => frame,
             Err(err) => {
-                hub.broadcast_error_kind("render", format!("出帧失败：{err}"));
+                hub.publish_model_error(generation, "render", format!("出帧失败：{err}"));
                 return FrameLoopOutcome::Fatal;
             }
         };
@@ -599,7 +648,11 @@ fn frame_loop(
         match encode_frame(frame.width, frame.height, seq, &frame.pixels) {
             Some(bytes) => hub.broadcast(RenderOut::Frame(Arc::new(bytes))),
             None => {
-                hub.broadcast_error_kind("render", "帧编码失败：像素长度与宽高不匹配");
+                hub.publish_model_error(
+                    generation,
+                    "render",
+                    "帧编码失败：像素长度与宽高不匹配".to_owned(),
+                );
                 return FrameLoopOutcome::Fatal;
             }
         }
@@ -1036,6 +1089,35 @@ mod tests {
     }
 
     /// 代数：激活后 +1，帧循环据此即时重载。
+    #[test]
+    fn reconnect_replays_the_current_model_status_in_order() {
+        let hub = Arc::new(RenderHub::from_env());
+        hub.started.store(true, Ordering::SeqCst);
+        let (_first_id, _first) = hub.subscribe();
+        let generation = hub.model_generation();
+        assert!(hub.publish_model_status(generation, serde_json::json!({"type":"no-model"})));
+
+        let (_second_id, second) = hub.subscribe();
+        assert!(matches!(second.try_recv(), Ok(RenderOut::Text(text)) if text.contains("ready")));
+        assert!(
+            matches!(second.try_recv(), Ok(RenderOut::Text(text)) if text.contains("no-model"))
+        );
+
+        hub.notify_model_changed();
+        assert!(!hub.publish_model_status(generation, serde_json::json!({"type":"error"})));
+        let (_third_id, third) = hub.subscribe();
+        assert!(matches!(third.try_recv(), Ok(RenderOut::Text(text)) if text.contains("ready")));
+        assert!(
+            third.try_recv().is_err(),
+            "old status cannot replay after a switch"
+        );
+        assert!(hub.publish_model_status(
+            hub.model_generation(),
+            serde_json::json!({"type":"loaded","model":{"id":"new"}}),
+        ));
+        assert!(matches!(third.try_recv(), Ok(RenderOut::Text(text)) if text.contains("loaded")));
+    }
+
     #[test]
     fn model_generation_advances_on_notify() {
         let hub = RenderHub::from_env();

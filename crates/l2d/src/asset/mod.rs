@@ -27,6 +27,7 @@
 
 mod adapter;
 mod bind_report;
+mod disk;
 pub(crate) mod lip_sync;
 mod manifest;
 mod param_bind;
@@ -34,7 +35,9 @@ pub mod pose3;
 mod report;
 mod texture_size;
 
-use std::{collections::BTreeMap, fmt, fs, io, path};
+#[cfg(test)]
+use std::fs;
+use std::{collections::BTreeMap, fmt, io, path};
 
 use serde_json::Value;
 
@@ -76,7 +79,9 @@ pub enum LoadError {
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { path, .. } => write!(f, "读取皮套包文件失败: {}", path.display()),
+            Self::Io { path, source } => {
+                write!(f, "读取皮套包文件失败: {}: {source}", path.display())
+            }
             Self::Json(e) => write!(f, "皮套包 JSON 解析失败: {e}"),
             Self::InvalidResourcePath { name } => write!(
                 f,
@@ -191,18 +196,16 @@ impl ModelPackage {
     /// 不做任何推断或降级。相对引用先经路径规范化（拒绝 `..`/绝对路径，
     /// 见 [`normalize_resource_ref`]），再按 model3.json 所在目录拼接。
     pub fn load(model3_path: impl AsRef<path::Path>) -> Result<Self, LoadError> {
-        let model3_path = model3_path.as_ref();
-        let raw = read_file(model3_path)?;
-        let base_dir = model3_path
-            .parent()
-            .map(path::Path::to_path_buf)
-            .unwrap_or_default();
-        // 0.5.0 rc.3：可选每模型 adapter（标准布局 `<model>/adapter.json`）；
-        // 缺失 / 不可读不阻塞装载，来源由 ParamAdapter 报告成 binder。
-        let adapter_bytes = read_optional_adapter(&base_dir);
-        Self::assemble(&raw, base_dir.clone(), adapter_bytes.as_deref(), |name| {
-            read_file(base_dir.join(name))
-        })
+        disk::DiskModel::open(model3_path.as_ref())?.load()
+    }
+
+    /// Validates and copies the files consumed by the renderer into an empty staging directory.
+    /// The caller owns staging and publishes it only after the model passes runtime validation.
+    pub fn stage_import(
+        model3_path: &path::Path,
+        staged_model3_path: &path::Path,
+    ) -> Result<Self, LoadError> {
+        disk::DiskModel::open(model3_path)?.stage_import(staged_model3_path)
     }
 
     /// 从内存构造皮套包：model3 JSON 字节 + 资源映射闭包。
@@ -403,22 +406,6 @@ impl ModelPackage {
     }
 }
 
-/// 读取可选的每模型 `adapter.json`（磁盘入口；0.5.0 rc.3）。
-///
-/// 路径见 [`adapter::adapter_path`]；文件缺失 / 不可读一律当「没有 adapter」，
-/// 由 [`ParamAdapter`] 报告 `source = binder`——可选文件绝不阻塞模型装载。
-fn read_optional_adapter(model3_dir: &path::Path) -> Option<Vec<u8>> {
-    fs::read(adapter::adapter_path(model3_dir)).ok()
-}
-
-fn read_file(path: impl AsRef<path::Path>) -> Result<Vec<u8>, LoadError> {
-    let path = path.as_ref();
-    fs::read(path).map_err(|source| LoadError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
-}
-
 /// 规范化清单里的资源相对路径（磁盘与内存入口共用）。
 ///
 /// 规则（面向安全的最小规范化，不做平台化解释）：
@@ -442,7 +429,7 @@ fn normalize_resource_ref(name: &str) -> Result<String, LoadError> {
             _ => parts.push(segment),
         }
     }
-    if parts.is_empty() {
+    if parts.is_empty() || name.contains([':', '\0']) {
         return Err(invalid());
     }
     Ok(parts.join("/"))

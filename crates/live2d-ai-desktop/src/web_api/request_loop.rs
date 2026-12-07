@@ -31,6 +31,7 @@ const MAX_BODY_BYTES: u64 = 1024 * 1024;
 const MAX_DISCOVERED_CONCURRENCY: usize = 8;
 static DISCOVERED_LIMITER: LazyLock<Arc<TaskLimiter>> =
     LazyLock::new(|| TaskLimiter::new(MAX_DISCOVERED_CONCURRENCY));
+static MODEL_IMPORT_LIMITER: LazyLock<Arc<TaskLimiter>> = LazyLock::new(|| TaskLimiter::new(1));
 
 pub fn run_request_loop(server: tiny_http::Server, ctx: ServerContext) {
     // 0.4.6：打包树（`feature = "packed-mods"`）起外部注入队列泵——handler 只
@@ -160,6 +161,112 @@ fn run_guarded<F: FnOnce()>(f: F) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_ok()
 }
 
+enum BackgroundRoute {
+    Discovered,
+    ModelImport,
+}
+
+fn handle_background_request(
+    request: tiny_http::Request,
+    ctx: &ServerContext,
+    route: BackgroundRoute,
+    body: String,
+    origin: Option<String>,
+    content_type: Option<String>,
+) {
+    let (limiter, limit, task, label, busy_code, unavailable_code) = match route {
+        BackgroundRoute::Discovered => (
+            &DISCOVERED_LIMITER,
+            MAX_DISCOVERED_CONCURRENCY,
+            "mods-discovered",
+            "mods.discovered",
+            "mods_discovered_busy",
+            "mods_discovered_unavailable",
+        ),
+        BackgroundRoute::ModelImport => (
+            &MODEL_IMPORT_LIMITER,
+            1,
+            "model-import",
+            "models.import",
+            "model_import_busy",
+            "model_import_unavailable",
+        ),
+    };
+    let method = request.method().clone();
+    let path = strip_query(request.url()).to_owned();
+    let Some(permit) = limiter.try_acquire() else {
+        let response = busy_response(
+            busy_code,
+            "已有后台任务正在处理，请稍后重试",
+            serde_json::json!({"limit": limit}),
+        );
+        respond_and_log(request, &method, &path, label, response);
+        return;
+    };
+
+    // Retain the request until the worker starts so spawn failure can still respond.
+    let slot = Arc::new(Mutex::new(Some(request)));
+    let worker_slot = Arc::clone(&slot);
+    let ctx = ctx.clone();
+    let worker_method = method.clone();
+    let worker_path = path.clone();
+    let spawned = std::thread::Builder::new()
+        .name(task.to_owned())
+        .spawn(move || {
+            let _permit = permit;
+            let request = worker_slot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            let Some(request) = request else {
+                return;
+            };
+            let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match route {
+                BackgroundRoute::Discovered => {
+                    crate::web_api::mods_routes::handle_discovered_select(
+                        &ctx,
+                        &body,
+                        origin.as_deref(),
+                        content_type.as_deref(),
+                    )
+                }
+                BackgroundRoute::ModelImport => dispatch_with_security(
+                    &ctx,
+                    &worker_method,
+                    &worker_path,
+                    &body,
+                    origin.as_deref(),
+                    content_type.as_deref(),
+                ),
+            }))
+            .unwrap_or_else(|_| {
+                tracing::error!(task, "后台任务处理异常");
+                json_error_response(
+                    StatusCode(500),
+                    unavailable_code,
+                    "后台任务处理失败，请稍后重试",
+                    serde_json::json!({}),
+                )
+            });
+            respond_and_log(request, &worker_method, &worker_path, label, response);
+        });
+    if let Err(error) = spawned {
+        tracing::error!(task, %error, "后台任务线程启动失败");
+        let request = slot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(request) = request {
+            let response = busy_response(
+                unavailable_code,
+                "后台任务暂不可用，请稍后重试",
+                serde_json::json!({}),
+            );
+            respond_and_log(request, &method, &path, label, response);
+        }
+    }
+}
+
 /// 单条 HTTP 请求的处理体（请求级 panic 由 run_request_loop 的 catch_unwind 兜住）。
 ///
 /// 从循环体原样提取：路由判定 / 前置响应 / dispatch 仍只有这一份实现；
@@ -287,80 +394,18 @@ fn handle_request(mut request: tiny_http::Request, ctx: &ServerContext) {
         respond_and_log(request, &method, &path, "mod.runtime", resp);
         return;
     }
-    // S6：POST /api/v1/mods/discovered 的协议 2 启动门要等子进程 hello
-    //（HTTP 回调）。若在 accept 循环里同步等，hello 请求永远进不来 →
-    // 必然超时。故本请求交给独立线程处理并 respond，主循环继续收 hello /
-    // ready。协议 1 的启动 / 停止行为不变（只是从另一条线程回同一个响应）。
-    if method == Method::Post && path == crate::web_api::mods_routes::MODS_DISCOVERED_PATH {
-        // C1（2026-12-06）：并发有界 + spawn 失败可响应。
-        let Some(permit) = DISCOVERED_LIMITER.try_acquire() else {
-            let resp = busy_response(
-                "mods_discovered_busy",
-                format!(
-                    "并发的 discovered 请求过多（上限 {MAX_DISCOVERED_CONCURRENCY}），请稍后重试"
-                ),
-                serde_json::json!({"limit": MAX_DISCOVERED_CONCURRENCY}),
-            );
-            respond_and_log(request, &method, &path, "mods.discovered_busy", resp);
-            return;
+    // Mod discovery waits on a child handshake. Model import copies and parses textures.
+    // Neither operation may block the accept loop or the runtime control routes.
+    if method == Method::Post {
+        let background = match path.as_str() {
+            crate::web_api::mods_routes::MODS_DISCOVERED_PATH => Some(BackgroundRoute::Discovered),
+            crate::web_api::models_routes::IMPORT_PATH => Some(BackgroundRoute::ModelImport),
+            _ => None,
         };
-        let ctx_for = ctx.clone();
-        let body = body_str;
-        let origin = origin.clone();
-        let content_type = content_type.clone();
-        let method_for_log = method.clone();
-        let path_for_log = path.clone();
-        // request 放进槽位：spawn 失败时主线程还能取回来回一个可重试响应
-        //（thread::Builder::spawn 的 Err 会丢弃闭包，闭包里的 request 取不回）。
-        let slot: Arc<Mutex<Option<tiny_http::Request>>> = Arc::new(Mutex::new(Some(request)));
-        let slot_for_thread = Arc::clone(&slot);
-        let spawned = std::thread::Builder::new()
-            .name("mods-discovered".to_string())
-            .spawn(move || {
-                let _permit = permit;
-                let request = match slot_for_thread.lock() {
-                    Ok(mut guard) => guard.take(),
-                    Err(poisoned) => poisoned.into_inner().take(),
-                };
-                let Some(request) = request else {
-                    return;
-                };
-                let resp = crate::web_api::mods_routes::handle_discovered_select(
-                    &ctx_for,
-                    &body,
-                    origin.as_deref(),
-                    content_type.as_deref(),
-                );
-                crate::web_api::respond_and_log(
-                    request,
-                    &method_for_log,
-                    &path_for_log,
-                    "mods.discovered",
-                    resp,
-                );
-            });
-        if let Err(err) = spawned {
-            tracing::error!(target: "mod", "discovered 处理线程启动失败：{err}");
-            let request = match slot.lock() {
-                Ok(mut guard) => guard.take(),
-                Err(poisoned) => poisoned.into_inner().take(),
-            };
-            if let Some(request) = request {
-                let resp = busy_response(
-                    "mods_discovered_unavailable",
-                    "服务繁忙：discovered 处理线程启动失败，请稍后重试",
-                    serde_json::json!({}),
-                );
-                respond_and_log(
-                    request,
-                    &method,
-                    &path,
-                    "mods.discovered_spawn_failed",
-                    resp,
-                );
-            }
+        if let Some(route) = background {
+            handle_background_request(request, ctx, route, body_str, origin, content_type);
+            return;
         }
-        return;
     }
     // 0.4.6：A2A 前置路由经 `mod_front_routes` 编译期分派——缺省树是未挂载
     // 存根（两条路径都 404 `mod_disabled`，同步 respond）；打包树是真实宿主门

@@ -299,6 +299,7 @@ pub struct ModelEntry {
 #[serde(deny_unknown_fields)]
 pub struct ModelRegistry {
     pub schema_version: u32,
+    /// Null uses the initial fallback. An empty string explicitly clears the stage.
     pub active_id: Option<String>,
     pub entries: BTreeMap<String, ModelEntry>,
 }

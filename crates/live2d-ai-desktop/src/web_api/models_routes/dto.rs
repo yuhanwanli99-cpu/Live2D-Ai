@@ -65,15 +65,18 @@ pub struct ModelListResponse {
 
 /// `POST /api/v1/models/import` 请求 body。
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImportRequest {
-    pub id: String,
+    pub id: Option<String>,
+    /// Absolute path selected by the native file picker. Omitted for existing assets.
+    pub source_model3_path: Option<String>,
 }
 
 /// `POST /api/v1/models/import` 响应。
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportResponse {
     pub id: String,
-    /// 解析后的 model3.json 相对路径（相对 data_dir）。
+    /// 解析后的 model3.json 相对路径（相对模型根）。
     pub model3_json_path: String,
     /// 是否替换了既有 id（v1 = 恒为 false；overwrite 标 D3.2 后置）。
     pub applied: bool,

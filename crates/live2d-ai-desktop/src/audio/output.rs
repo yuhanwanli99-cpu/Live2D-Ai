@@ -62,12 +62,14 @@ impl AudioOutputFacade {
     ///
     /// - `source_spec`：入队 PCM 的源规格（如 TTS 默认 24 kHz mono）；
     /// - `buffering`：环形缓冲目标时长（按设备域换算容量，≥10 ms）。
+    /// - `muted`：保留设备时钟和口型读数，只将送往设备的样本置静音。
     ///
     /// 无默认设备/配置不可用 → [`AudioOutputError::NoDevice`] /
     /// [`AudioOutputError::Config`]（环境类错误）。
     pub fn open_default(
         source_spec: AudioSpec,
         buffering: Duration,
+        muted: bool,
     ) -> Result<Self, AudioOutputError> {
         let host = cpal::default_host();
         let device = host
@@ -112,19 +114,34 @@ impl AudioOutputFacade {
         let stream = match sample_format {
             cpal::SampleFormat::F32 => device.build_output_stream::<f32, _, _>(
                 config,
-                move |data: &mut [f32], _| render.render_into(data, passthrough_f32),
+                move |data: &mut [f32], _| {
+                    render.render_into(data, passthrough_f32);
+                    if muted {
+                        data.fill(0.0);
+                    }
+                },
                 err_fn,
                 None,
             ),
             cpal::SampleFormat::I16 => device.build_output_stream::<i16, _, _>(
                 config,
-                move |data: &mut [i16], _| render.render_into(data, f32_to_i16),
+                move |data: &mut [i16], _| {
+                    render.render_into(data, f32_to_i16);
+                    if muted {
+                        data.fill(0);
+                    }
+                },
                 err_fn,
                 None,
             ),
             cpal::SampleFormat::U16 => device.build_output_stream::<u16, _, _>(
                 config,
-                move |data: &mut [u16], _| render.render_into(data, f32_to_u16),
+                move |data: &mut [u16], _| {
+                    render.render_into(data, f32_to_u16);
+                    if muted {
+                        data.fill(f32_to_u16(0.0));
+                    }
+                },
                 err_fn,
                 None,
             ),
@@ -247,7 +264,7 @@ pub fn run_audio_smoke(
     // 环形缓冲按 min(时长, 250 ms) + 余量的目标缓冲打开；生成端按 ~20 ms
     // 步进节流喂入，模拟真实 TTS 流式到达。
     let buffering = duration.min(Duration::from_millis(250)) + Duration::from_millis(50);
-    let mut facade = AudioOutputFacade::open_default(source_spec, buffering)?;
+    let mut facade = AudioOutputFacade::open_default(source_spec, buffering, false)?;
     let summary = facade.summary().clone();
 
     // 生成 + 节流入队（相位连续的正弦，幅度 0.05 低音量）。
