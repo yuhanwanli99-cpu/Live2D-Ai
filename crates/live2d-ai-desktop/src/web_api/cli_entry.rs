@@ -623,7 +623,7 @@ pub(crate) fn build_web_supervisor(
     // 回读实际生效值（而不是复用入参）：确认 set/get 这条链路是通的。
     if emit_bc.is_muted() {
         println!(
-            "web: 输出静音=ON（LIVE2D_AI_MUTE_AUDIO=1：服务端下发零 PCM + 真实 volume）\
+            "web: 输出静音=ON（LIVE2D_AI_MUTE_AUDIO=1：设备输出和 WS PCM 静音）\
              ——不出声，口型照常"
         );
     } else {

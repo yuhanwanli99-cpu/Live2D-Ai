@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../api/models_api.dart';
 import '../design/breakpoints.dart';
 import '../design/tokens.dart';
 import '../live2d/live2d_stage.dart';
@@ -48,6 +49,7 @@ class _SessionBodyState extends State<SessionBody> {
   String? _stageNotice;
   String? _stageError;
   String? _modelName;
+  String? _loadedId;
 
   SessionController get _client => widget.controller;
 
@@ -162,9 +164,31 @@ class _SessionBodyState extends State<SessionBody> {
       _stageNotice = notice;
       if (notice != null) {
         _modelName = null;
+        _loadedId = null;
         _stageError = null;
       }
     });
+  }
+
+  Future<void> _showLoadedModel(String? id) async {
+    if (!mounted) return;
+    setState(() {
+      _loadedId = id;
+      _modelName = null;
+      _stageError = null;
+    });
+    if (id == null) return;
+    try {
+      final List<ModelInfo> models = await _client.models.list();
+      for (final ModelInfo model in models) {
+        if (model.id == id && mounted && _loadedId == id) {
+          setState(() => _modelName = model.displayName);
+          break;
+        }
+      }
+    } catch (_) {
+      // An unavailable library label must not interrupt rendered frames.
+    }
   }
 
   void _retryStage() {
@@ -245,17 +269,9 @@ class _SessionBodyState extends State<SessionBody> {
     children: <Widget>[
       const Icon(Icons.graphic_eq_rounded),
       const SizedBox(width: Space.s2),
-      Flexible(
-        child: Text(
-          '会话',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: Theme.of(context).textTheme.titleLarge,
-        ),
-      ),
+      Text('会话', style: Theme.of(context).textTheme.titleLarge),
       const SizedBox(width: Space.s2),
-      Flexible(
-        flex: 2,
+      Expanded(
         child: Text(
           _client.connected ? '已连接' : '连接中',
           maxLines: 1,
@@ -263,7 +279,6 @@ class _SessionBodyState extends State<SessionBody> {
           style: Theme.of(context).textTheme.bodySmall,
         ),
       ),
-      const Spacer(),
       IconButton(
         tooltip: '皮套库',
         onPressed: _client.connected ? _openModels : null,
@@ -345,21 +360,8 @@ class _SessionBodyState extends State<SessionBody> {
                   setState(() => _stageError = null);
                 }
               },
-              onModelLoaded: (event) {
-                if (!mounted) return;
-                final String url = event.url;
-                final String name = url
-                    .split('/')
-                    .last
-                    .replaceFirst(
-                      RegExp(r'\.model3\.json$', caseSensitive: false),
-                      '',
-                    );
-                setState(() {
-                  _modelName = name;
-                  _stageError = null;
-                });
-              },
+              onModelLoaded: (event) =>
+                  unawaited(_showLoadedModel(event.modelId)),
             ),
           if (!tight || notice != null || _modelName != null)
             Positioned(
@@ -379,7 +381,9 @@ class _SessionBodyState extends State<SessionBody> {
                       vertical: Space.s1,
                     ),
                     child: Text(
-                      _modelName ?? 'Live2D 舞台',
+                      _modelName?.isNotEmpty == true
+                          ? _modelName!
+                          : 'Live2D 舞台',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: text.bodySmall,
