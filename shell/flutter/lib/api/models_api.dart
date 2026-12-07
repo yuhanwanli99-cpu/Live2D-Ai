@@ -132,7 +132,7 @@ class ModelsApi {
       () => _client.get(_uri('/api/v1/models')),
     );
     if (response.statusCode != 200) throw _error(response);
-    final Map<String, Object?> body = _decode(response.body);
+    final Map<String, Object?> body = _decode(utf8.decode(response.bodyBytes));
     final Object? raw = body['models'];
     if (raw is! List) return const <ModelInfo>[];
     return raw
@@ -150,7 +150,7 @@ class ModelsApi {
       ),
     );
     if (response.statusCode != 200) throw _error(response);
-    return ActivateResult.fromJson(_decode(response.body));
+    return ActivateResult.fromJson(_decode(utf8.decode(response.bodyBytes)));
   }
 
   /// `POST /api/v1/models/import`（**dev**：只接受 `assets/models/` 下的目录名）。
@@ -163,6 +163,34 @@ class ModelsApi {
       ),
     );
     if (response.statusCode != 200) throw _error(response);
+  }
+
+  Future<String> importLocal(String path) async {
+    final http.Response response = await _guard(
+      () => _client.post(
+        _uri('/api/v1/models/import'),
+        headers: const <String, String>{'Content-Type': 'application/json'},
+        body: jsonEncode(<String, String>{'source_model3_path': path}),
+      ),
+    );
+    if (response.statusCode != 200 && response.statusCode != 201) {
+      throw _error(response);
+    }
+    final Map<String, Object?> result = _decode(
+      utf8.decode(response.bodyBytes),
+    );
+    final String id = _str(result['id']);
+    if (id.isEmpty) throw const FormatException('宿主未返回已导入的皮套编号');
+    return id;
+  }
+
+  Future<void> deactivate() async {
+    final http.Response response = await _guard(
+      () => _client.post(_uri('/api/v1/models/deactivate')),
+    );
+    if (response.statusCode != 200 && response.statusCode != 204) {
+      throw _error(response);
+    }
   }
 
   /// `DELETE /api/v1/models/{id}`（**dev**；激活中的模型会 409 `model_active`）。
@@ -184,7 +212,7 @@ class ModelsApi {
   }
 
   ApiException _error(http.Response response) {
-    final Map<String, Object?> body = _decode(response.body);
+    final Map<String, Object?> body = _decode(utf8.decode(response.bodyBytes));
     final Object? error = body['error'];
     if (error is Map) {
       return ApiException(

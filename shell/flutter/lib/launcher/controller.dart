@@ -2,6 +2,7 @@
 library;
 
 import 'config_dir.dart';
+import 'function_packages.dart';
 import 'host_port.dart';
 import 'instance_record.dart';
 import 'phase.dart';
@@ -25,6 +26,7 @@ class LauncherController {
     this.pause = _defaultPause,
     this.openSession,
     this.installPackages,
+    this.functionPackageInstaller,
     DateTime Function()? now,
   }) : now = now ?? DateTime.now;
 
@@ -40,6 +42,17 @@ class LauncherController {
 
   /// M5：安装发布包自带的功能包（启动器「安装功能包」按钮）。
   final Future<String> Function()? installPackages;
+  final FunctionPackageInstaller? Function(int port)? functionPackageInstaller;
+
+  bool get canManageFunctionPackages =>
+      !_op &&
+      snapshot.phase == LauncherPhase.ready &&
+      functionPackageInstaller != null;
+
+  FunctionPackageInstaller? createFunctionPackageInstaller() {
+    if (!canManageFunctionPackages) return null;
+    return functionPackageInstaller?.call(snapshot.port ?? port);
+  }
 
   /// 安装结果/进度提示（不写进宿主状态机）。
   String? installNotice;

@@ -33,6 +33,7 @@ class Live2DStage extends StatefulWidget {
   const Live2DStage({
     super.key,
     this.model,
+    this.desktopPort,
     this.scale = 1.0,
     this.dark = true,
     this.stageColor,
@@ -58,6 +59,7 @@ class Live2DStage extends StatefulWidget {
   /// 用户 activate 后宿主 setState），[Live2DStageState.didUpdateWidget]
   /// 会走热换并等**匹配 URL 的 loaded**；不会重载 iframe。
   final String? model;
+  final int? desktopPort;
   final double scale;
   final bool dark;
 
@@ -681,6 +683,7 @@ class Live2DStageState extends State<Live2DStage>
           ),
         ),
         host.buildLive2DHost(
+          desktopPort: widget.desktopPort,
           key: ValueKey<int>(_generation),
           onTransport: _attach,
           onError: _handleHostError,

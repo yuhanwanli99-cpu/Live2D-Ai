@@ -24,6 +24,13 @@ LauncherController buildDesktopController() {
   final InstanceStore store = dir == null
       ? UnavailableInstanceStore()
       : FileInstanceStore(File(instanceFilePath(dir)));
+  FunctionPackageInstaller? createInstaller(int port) {
+    final String? directory = FunctionPackageInstaller.exeDir();
+    return directory == null
+        ? null
+        : FunctionPackageInstaller(port: port, baseDir: directory);
+  }
+
   late final LauncherController holder;
   holder = LauncherController(
     processes: DesktopHostProcess(),
@@ -35,13 +42,12 @@ LauncherController buildDesktopController() {
       final int? port = holder.snapshot.port;
       return DesktopSessionOpener().open(port);
     },
+    functionPackageInstaller: createInstaller,
     installPackages: () async {
-      final String? dir = FunctionPackageInstaller.exeDir();
-      if (dir == null) return '找不到启动器所在目录';
-      final FunctionPackageInstaller installer = FunctionPackageInstaller(
-        port: holder.snapshot.port ?? defaultHostPort,
-        baseDir: dir,
+      final FunctionPackageInstaller? installer = createInstaller(
+        holder.snapshot.port ?? defaultHostPort,
       );
+      if (installer == null) return '找不到启动器所在目录';
       try {
         return (await installer.installAll()).message;
       } finally {

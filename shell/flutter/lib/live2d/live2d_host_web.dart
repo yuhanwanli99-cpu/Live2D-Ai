@@ -14,6 +14,7 @@ const bool live2dHostSupported = true;
 /// 与 `live2d_host_stub.dart` 暴露同一 API，由调用方条件导入。
 Widget buildLive2DHost({
   Key? key,
+  int? desktopPort,
   required void Function(Live2DTransport transport) onTransport,
   required void Function(String message) onError,
 }) {

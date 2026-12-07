@@ -60,6 +60,59 @@ void main() {
     });
   });
 
+  test('发送被拒保留重试机会，成功回合提供完整双方上下文', () async {
+    bool accept = false;
+    final List<Object?> histories = <Object?>[];
+    final SessionController session = SessionController(
+      port: 18999,
+      client: MockClient((http.Request request) async {
+        final Map<String, dynamic> body =
+            jsonDecode(request.body) as Map<String, dynamic>;
+        histories.add(body['history']);
+        return accept
+            ? http.Response('{"accepted":true}', 200)
+            : http.Response('{}', 503);
+      }),
+    );
+    addTearDown(session.close);
+
+    expect(await session.send('第一问'), isFalse);
+    expect(session.lines, isEmpty);
+    expect(session.busy, isFalse);
+    accept = true;
+    expect(await session.send('第一问'), isTrue);
+    session.takeFrame(
+      '{"type":"text_delta","data":{"sentence_seq":1,"text":"第一答"}}',
+    );
+    session.takeFrame('{"type":"turn_state","data":{"status":"completed"}}');
+    expect(await session.waitForTurn(const Duration(seconds: 1)), isTrue);
+    expect(await session.send('第二问'), isTrue);
+    expect(histories.last, <Object?>[
+      <String, String>{'role': 'user', 'text': '第一问'},
+      <String, String>{'role': 'assistant', 'text': '第一答'},
+    ]);
+  });
+
+  test('原生模型 API 发送同源头，并接受中文导入路径', () async {
+    final SessionController session = SessionController(
+      port: 18999,
+      client: MockClient((http.Request request) async {
+        expect(request.headers['origin'], 'http://127.0.0.1:18999');
+        if (request.url.path.endsWith('/import')) {
+          expect(jsonDecode(request.body), <String, String>{
+            'source_model3_path': 'D:/示例/模型.model3.json',
+          });
+          return http.Response('{"id":"model-a"}', 201);
+        }
+        expect(request.url.path, '/api/v1/models/deactivate');
+        return http.Response('', 204);
+      }),
+    );
+    addTearDown(session.close);
+    expect(await session.models.importLocal('D:/示例/模型.model3.json'), 'model-a');
+    await session.models.deactivate();
+  });
+
   group('设置', () {
     test('loadSettings 读宿主现有值，不写盘', () async {
       int requests = 0;

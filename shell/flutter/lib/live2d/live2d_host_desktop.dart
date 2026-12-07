@@ -48,6 +48,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -203,6 +204,7 @@ class DesktopFrameLink {
   Timer? _retry;
   bool _disposed = false;
   bool _connecting = false;
+  int _frameGeneration = 0;
   DesktopTextTransport? _transport;
 
   bool get disposed => _disposed;
@@ -261,10 +263,9 @@ class DesktopFrameLink {
         DesktopRenderState(
           connection: DesktopRenderConnection.connected,
           frames: current.frames,
-          seq: current.seq,
-          image: current.image,
         ),
       );
+      _retire(current.image);
     } catch (error) {
       _onClosed('帧通道连接失败：$error');
     } finally {
@@ -288,6 +289,20 @@ class DesktopFrameLink {
     if (_disposed) return;
     if (data is String) {
       // 文本 = JSON 协议 v1（与 web iframe postMessage 载荷同构）。
+      try {
+        final Object? message = jsonDecode(data);
+        if (message is Map &&
+            const <String>{
+              'loading',
+              'no-model',
+              'model-missing',
+              'error',
+            }.contains(message['type'])) {
+          _clearFrame();
+        }
+      } on FormatException {
+        // The bridge handles malformed text messages.
+      }
       _transport?.addFromHost(data);
       return;
     }
@@ -307,18 +322,19 @@ class DesktopFrameLink {
       // 乱序/重复的旧帧：丢弃，不倒退序号也不重复呈现。
       return;
     }
+    final int generation = _frameGeneration;
     ui.decodeImageFromPixels(
       frame.rgba,
       frame.width,
       frame.height,
       ui.PixelFormat.rgba8888,
-      (ui.Image image) => _onImage(frame.seq, image),
+      (ui.Image image) => _onImage(frame.seq, generation, image),
       rowBytes: frame.width * 4,
     );
   }
 
-  void _onImage(int seq, ui.Image image) {
-    if (_disposed) {
+  void _onImage(int seq, int generation, ui.Image image) {
+    if (_disposed || generation != _frameGeneration) {
       image.dispose();
       return;
     }
@@ -354,11 +370,24 @@ class DesktopFrameLink {
     );
   }
 
+  void _clearFrame() {
+    _frameGeneration++;
+    final DesktopRenderState current = state.value;
+    _emit(
+      DesktopRenderState(
+        connection: current.connection,
+        frames: current.frames,
+      ),
+    );
+    _retire(current.image);
+  }
+
   void _onClosed(String? error) {
     _socket = null;
     // 断线：transport 实例保留，但 events 结束（与 iframe 断开同语义）。
     _transport?.endEvents();
     if (_disposed) return;
+    _frameGeneration++;
     final DesktopRenderState current = state.value;
     _emit(
       DesktopRenderState(
@@ -475,12 +504,14 @@ Uint8List? _asBytes(Object? data) {
 /// 二进制帧仍由本组件自己解成 [RawImage]。[onError] 用于把通道错误接到舞台。
 Widget buildLive2DHost({
   Key? key,
+  int? desktopPort,
   required void Function(Live2DTransport transport) onTransport,
   required void Function(String message) onError,
 }) {
   return DesktopFrameSurface(
     key: key,
-    port: resolveDesktopRenderPort(Platform.environment),
+    port: desktopPort ?? resolveDesktopRenderPort(Platform.environment),
+    showFrameDiagnostics: desktopPort == null,
     onTransport: onTransport,
     onError: onError,
   );
@@ -495,12 +526,14 @@ class DesktopFrameSurface extends StatefulWidget {
     super.key,
     this.port,
     this.link,
+    this.showFrameDiagnostics = true,
     this.onError,
     this.onTransport,
   });
 
   final int? port;
   final DesktopFrameLink? link;
+  final bool showFrameDiagnostics;
   final void Function(String message)? onError;
 
   /// 连接成功后的文本 JSON 通道回调（注入 [link] 时由调用方自己给 link 传）。
@@ -539,8 +572,9 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
 
   void _onStateChanged() {
     final String? error = _link?.state.value.error;
-    if (error == null || error == _lastError) return;
+    if (error == _lastError) return;
     _lastError = error;
+    if (error == null) return;
     widget.onError?.call(error);
   }
 
@@ -579,6 +613,16 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
       valueListenable: link.state,
       builder: (BuildContext context, DesktopRenderState state, Widget? child) {
         final ui.Image? image = state.image;
+        if (!widget.showFrameDiagnostics) {
+          return image == null ||
+                  state.connection != DesktopRenderConnection.connected
+              ? const SizedBox.shrink()
+              : RawImage(
+                  image: image,
+                  fit: BoxFit.contain,
+                  filterQuality: FilterQuality.low,
+                );
+        }
         return Stack(
           fit: StackFit.expand,
           children: <Widget>[

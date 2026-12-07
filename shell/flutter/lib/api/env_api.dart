@@ -67,7 +67,10 @@ class EnvStatus {
 /// `set` 说的是 `.env` 里现在有没有这个键；`applyStatus` 说的是 supervisor
 /// 有没有真的重建/热重载 LLM/TTS client。**只有 `applied` 才等于「立即生效」**。
 class EnvWriteResult {
-  const EnvWriteResult({required this.set, this.applyStatus = ApplyStatus.unknown});
+  const EnvWriteResult({
+    required this.set,
+    this.applyStatus = ApplyStatus.unknown,
+  });
 
   /// 写完之后该键是否已设置（空值写入 = 删除 = `false`）。
   final bool set;
@@ -97,7 +100,7 @@ class EnvApi {
   Future<EnvStatus> list() async {
     final http.Response response = await _guard(() => _client.get(_uri()));
     if (response.statusCode != 200) throw _error(response);
-    final Map<String, Object?> body = _decode(response.body);
+    final Map<String, Object?> body = _decode(utf8.decode(response.bodyBytes));
     final Object? raw = body['keys'];
     return EnvStatus(
       envFile: body['env_file'] is String ? body['env_file']! as String : '',
@@ -125,7 +128,7 @@ class EnvApi {
       ),
     );
     if (response.statusCode != 200) throw _error(response);
-    return EnvWriteResult.fromJson(_decode(response.body));
+    return EnvWriteResult.fromJson(_decode(utf8.decode(response.bodyBytes)));
   }
 
   Future<http.Response> _guard(Future<http.Response> Function() run) async {
@@ -137,7 +140,7 @@ class EnvApi {
   }
 
   ApiException _error(http.Response response) {
-    final Map<String, Object?> body = _decode(response.body);
+    final Map<String, Object?> body = _decode(utf8.decode(response.bodyBytes));
     final Object? error = body['error'];
     if (error is Map) {
       return ApiException(

@@ -27,7 +27,7 @@ enum FunctionPackageState {
   /// 本次安装（或已安装后本次启用）成功。
   installed,
 
-  /// 安装前就已启用，本次保留不动。
+  /// 安装前就已启用，本次保留不动。进程就绪由宿主管理。
   alreadyRunning,
 
   /// 已写进勾选，但宿主进程启动失败（200 响应 failed 里带原因）。
@@ -80,26 +80,32 @@ class _PackageDir {
   final String? id;
 }
 
-/// GET /api/v1/mods/discovered 的一行（只取批量安装要用的字段）。
-class _DiscoveredRow {
-  const _DiscoveredRow({
+/// 从宿主读取的功能包清单项。enabled 表示配置状态。
+class InstalledFunctionPackage {
+  const InstalledFunctionPackage({
     required this.id,
+    required this.name,
+    required this.version,
     required this.enabled,
     required this.selectable,
     this.reason,
   });
 
   final String id;
+  final String name;
+  final String version;
   final bool enabled;
   final bool selectable;
   final String? reason;
 
-  static _DiscoveredRow? tryParse(Object? json) {
+  static InstalledFunctionPackage? tryParse(Object? json) {
     if (json is! Map) return null;
     final Object? id = json['id'];
     if (id is! String) return null;
-    return _DiscoveredRow(
+    return InstalledFunctionPackage(
       id: id,
+      name: json['name'] is String ? json['name'] as String : id,
+      version: json['version'] is String ? json['version'] as String : '',
       enabled: json['enabled'] == true,
       // 真宿主一定带 selectable；缺字段时按可选处理，避免把正常包误判成不可选。
       selectable: json['selectable'] != false,
@@ -177,6 +183,9 @@ class FunctionPackageInstaller {
   final String baseDir;
   final http.Client client;
 
+  static const Duration _discoveryTimeout = Duration(seconds: 8);
+  static const Duration _selectionTimeout = Duration(seconds: 45);
+
   /// 启动器 exe 所在目录（功能包目录与它同级）。
   static String? exeDir() {
     final String exe = Platform.resolvedExecutable;
@@ -207,11 +216,66 @@ class FunctionPackageInstaller {
     final String sep = Platform.pathSeparator;
     final File manifest = File('$dir$sep/mod.toml');
     if (!manifest.existsSync()) return null;
+    // id 位于 TOML 根表，可以使用基本或字面字符串。
+    final String header = manifest
+        .readAsStringSync()
+        .split(RegExp(r'^[ \t]*\[', multiLine: true))
+        .first;
     final RegExpMatch? match = RegExp(
-      r'^\s*id\s*=\s*"([a-z0-9-]+)"',
+      r'''^[ \t]*id[ \t]*=[ \t]*(["'])([a-z0-9-]+)\1[ \t]*(?:#.*)?\r?$''',
       multiLine: true,
-    ).firstMatch(manifest.readAsStringSync());
-    return match?.group(1);
+    ).firstMatch(header);
+    return match?.group(2);
+  }
+
+  /// 调用失败由界面显示，避免将连接错误误报为空列表。
+  Future<List<InstalledFunctionPackage>> listInstalled() => _discover();
+
+  /// 从用户明确选中的解压目录安装。只提交这一份功能包。
+  Future<FunctionPackageInstallResult> installDirectory(
+    String directory,
+  ) async {
+    if (!Directory(directory).isAbsolute || manifestId(directory) == null) {
+      return _failedBeforeStart('请选择包含有效 mod.toml 的功能包目录');
+    }
+    return _installDirectories(<String>[directory]);
+  }
+
+  Future<void> setEnabled(
+    InstalledFunctionPackage package,
+    bool enabled,
+  ) async {
+    final List<InstalledFunctionPackage> before = await _discover();
+    final bool available = before.any(
+      (InstalledFunctionPackage row) =>
+          row.id == package.id && (!enabled || row.selectable),
+    );
+    if (!available) {
+      throw const _ApiError(statusCode: 200, message: '功能包已不可用，请刷新');
+    }
+    final List<String> unchanged = <String>[
+      for (final InstalledFunctionPackage row in before)
+        if (row.enabled && row.id != package.id) row.id,
+    ];
+    final _SelectReport report = await _select(
+      enabled: <String>[...unchanged, if (enabled) package.id],
+    );
+    final String? failure = report.failed[package.id];
+    if (enabled && failure != null) {
+      try {
+        await _select(enabled: unchanged);
+      } catch (error) {
+        throw _ApiError(statusCode: 200, message: '$failure；恢复功能包状态失败：$error');
+      }
+      throw _ApiError(statusCode: 200, message: failure);
+    }
+    final bool confirmed = (await _discover()).any(
+      (InstalledFunctionPackage row) =>
+          row.id == package.id && row.enabled == enabled,
+    );
+    if (!confirmed) {
+      throw const _ApiError(statusCode: 200, message: '宿主未确认更改');
+    }
   }
 
   /// 安装并启用全部功能包；已有启用项保持不变。
@@ -219,18 +283,23 @@ class FunctionPackageInstaller {
   /// 关键点（rc.3 M5）：安装前发现一次拿原始 enabled；逐包累积并在每次 POST
   /// 带上此前成功的 id；200 里的 failed 逐包如实记；失败不中断后续包；
   /// 全部结束后再发现一次，用宿主最终状态校正。
-  Future<FunctionPackageInstallResult> installAll() async {
+  Future<FunctionPackageInstallResult> installAll() async =>
+      _installDirectories(candidateDirs());
+
+  Future<FunctionPackageInstallResult> _installDirectories(
+    List<String> directories,
+  ) async {
     final List<_PackageDir> packages = <_PackageDir>[
-      for (final String dir in candidateDirs())
+      for (final String dir in directories)
         _PackageDir(dir: dir, id: manifestId(dir)),
     ];
     if (packages.isEmpty) {
       return const FunctionPackageInstallResult(
         installed: <String>[],
-        message: '没有找到功能包目录 $functionPackagesFolder/',
+        message: '安装目录未附带功能包。可以选择已解压的功能包目录。',
       );
     }
-    final List<_DiscoveredRow> before;
+    final List<InstalledFunctionPackage> before;
     try {
       before = await _discover();
     } on _ApiError catch (error) {
@@ -238,11 +307,12 @@ class FunctionPackageInstaller {
     } catch (error) {
       return _failedBeforeStart('读取宿主功能包列表失败（$error）');
     }
-    final Map<String, _DiscoveredRow> byId = <String, _DiscoveredRow>{
-      for (final _DiscoveredRow row in before) row.id: row,
-    };
+    final Map<String, InstalledFunctionPackage> byId =
+        <String, InstalledFunctionPackage>{
+          for (final InstalledFunctionPackage row in before) row.id: row,
+        };
     final List<String> accumulated = <String>[
-      for (final _DiscoveredRow row in before)
+      for (final InstalledFunctionPackage row in before)
         if (row.enabled) row.id,
     ];
     final Set<String> packageIds = <String>{
@@ -250,8 +320,8 @@ class FunctionPackageInstaller {
         if (package.id != null) package.id!,
     };
     final List<FunctionPackageStatus> statuses = <FunctionPackageStatus>[];
-    // 安装前已启用、但不是本次候选目录的包：原样保留，逐行显示「已运行」。
-    for (final _DiscoveredRow row in before) {
+    // 本次未处理的已启用功能包原样保留。
+    for (final InstalledFunctionPackage row in before) {
       if (!row.enabled || packageIds.contains(row.id)) continue;
       statuses.add(
         FunctionPackageStatus(
@@ -295,7 +365,7 @@ class FunctionPackageInstaller {
         );
         continue;
       }
-      final _DiscoveredRow? row = byId[id];
+      final InstalledFunctionPackage? row = byId[id];
       if (row != null && !row.selectable) {
         statuses.add(
           FunctionPackageStatus(
@@ -381,8 +451,8 @@ class FunctionPackageInstaller {
         );
       }
     }
-    // 全部结束后再 GET 一次，用宿主最终状态校正「已启用 / 已运行」。
-    final List<_DiscoveredRow>? after = await _tryDiscover();
+    // 全部结束后再次核对宿主持久化的启用状态。
+    final List<InstalledFunctionPackage>? after = await _tryDiscover();
     if (after != null) {
       _reconcile(statuses: statuses, installed: installed, after: after);
     }
@@ -397,18 +467,19 @@ class FunctionPackageInstaller {
   void _reconcile({
     required List<FunctionPackageStatus> statuses,
     required List<String> installed,
-    required List<_DiscoveredRow> after,
+    required List<InstalledFunctionPackage> after,
   }) {
-    final Map<String, _DiscoveredRow> rows = <String, _DiscoveredRow>{
-      for (final _DiscoveredRow row in after) row.id: row,
-    };
+    final Map<String, InstalledFunctionPackage> rows =
+        <String, InstalledFunctionPackage>{
+          for (final InstalledFunctionPackage row in after) row.id: row,
+        };
     for (int index = 0; index < statuses.length; index += 1) {
       final FunctionPackageStatus status = statuses[index];
       final bool needsCheck =
           status.state == FunctionPackageState.installed ||
           status.state == FunctionPackageState.alreadyRunning;
       if (!needsCheck) continue;
-      final _DiscoveredRow? row = rows[status.id];
+      final InstalledFunctionPackage? row = rows[status.id];
       if (row != null && row.enabled) continue;
       statuses[index] = FunctionPackageStatus(
         id: status.id,
@@ -424,7 +495,7 @@ class FunctionPackageInstaller {
       case FunctionPackageState.installed:
         return '已安装并启用：${status.id}';
       case FunctionPackageState.alreadyRunning:
-        return '已运行：${status.id}';
+        return '已启用：${status.id}';
       case FunctionPackageState.startFailed:
         return '启动失败：${status.id}（${status.detail ?? '宿主未给原因'}）';
       case FunctionPackageState.unavailable:
@@ -442,12 +513,14 @@ class FunctionPackageInstaller {
     );
   }
 
-  Future<List<_DiscoveredRow>> _discover() async {
+  Future<List<InstalledFunctionPackage>> _discover() async {
     final String origin = 'http://127.0.0.1:$port';
-    final http.Response resp = await client.get(
-      Uri.parse('$origin/api/v1/mods/discovered'),
-      headers: <String, String>{'Origin': origin},
-    );
+    final http.Response resp = await client
+        .get(
+          Uri.parse('$origin/api/v1/mods/discovered'),
+          headers: <String, String>{'Origin': origin},
+        )
+        .timeout(_discoveryTimeout);
     if (resp.statusCode != 200) {
       throw _ApiError(
         statusCode: resp.statusCode,
@@ -462,15 +535,16 @@ class FunctionPackageInstaller {
     if (rows is! List) {
       throw const _ApiError(statusCode: 200, message: '功能包列表缺少 discovered 数组');
     }
-    final List<_DiscoveredRow> out = <_DiscoveredRow>[];
+    final List<InstalledFunctionPackage> out = <InstalledFunctionPackage>[];
     for (final Object? row in rows) {
-      final _DiscoveredRow? parsed = _DiscoveredRow.tryParse(row);
+      final InstalledFunctionPackage? parsed =
+          InstalledFunctionPackage.tryParse(row);
       if (parsed != null) out.add(parsed);
     }
     return out;
   }
 
-  Future<List<_DiscoveredRow>?> _tryDiscover() async {
+  Future<List<InstalledFunctionPackage>?> _tryDiscover() async {
     try {
       return await _discover();
     } catch (_) {
@@ -485,14 +559,16 @@ class FunctionPackageInstaller {
     final String origin = 'http://127.0.0.1:$port';
     final Map<String, Object> body = <String, Object>{'enabled': enabled};
     if (install != null) body['install'] = install;
-    final http.Response resp = await client.post(
-      Uri.parse('$origin/api/v1/mods/discovered'),
-      headers: <String, String>{
-        'Origin': origin,
-        'Content-Type': 'application/json',
-      },
-      body: jsonEncode(body),
-    );
+    final http.Response resp = await client
+        .post(
+          Uri.parse('$origin/api/v1/mods/discovered'),
+          headers: <String, String>{
+            'Origin': origin,
+            'Content-Type': 'application/json',
+          },
+          body: jsonEncode(body),
+        )
+        .timeout(_selectionTimeout);
     if (resp.statusCode != 200) {
       throw _apiErrorFrom(resp);
     }

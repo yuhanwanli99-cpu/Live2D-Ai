@@ -21,10 +21,12 @@ const bool live2dHostSupported = false;
 /// 与 stub/web 同签名；按运行时端口在 stub 与桌面帧宿主之间选择。
 Widget buildLive2DHost({
   Key? key,
+  int? desktopPort,
   required void Function(Live2DTransport transport) onTransport,
   required void Function(String message) onError,
 }) {
   final bool hasPort =
+      desktopPort != null ||
       int.tryParse(Platform.environment['LIVE2D_AI_PORT'] ?? '') != null;
   if (!hasPort) {
     return stub.buildLive2DHost(
@@ -35,6 +37,7 @@ Widget buildLive2DHost({
   }
   return desktop.buildLive2DHost(
     key: key,
+    desktopPort: desktopPort,
     onTransport: onTransport,
     onError: onError,
   );

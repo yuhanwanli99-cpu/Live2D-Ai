@@ -14,6 +14,7 @@ const bool live2dHostSupported = false;
 /// 而字号必须走 `TextTheme` 槽位（裸 `fontSize:` 被设计令牌门禁禁止）。
 Widget buildLive2DHost({
   Key? key,
+  int? desktopPort,
   required void Function(Live2DTransport transport) onTransport,
   required void Function(String message) onError,
 }) {
@@ -26,18 +27,15 @@ Widget buildLive2DHost({
           // 固定 48 图标 + 两段说明会纵向溢出（实测 15 px）。舞台区宽度走
           // Breakpoints.sizeClassOf（compact = 窄），紧凑态只留图标 + 一句短说明；
           // 整体再套 SingleChildScrollView，任何剩余高度都不溢出。
-          final bool compact =
-              Breakpoints.sizeClassOf(constraints.maxWidth).isCompact;
+          final bool compact = Breakpoints.sizeClassOf(constraints.maxWidth)
+              .isCompact;
           return Center(
             child: SingleChildScrollView(
               padding: EdgeInsets.all(compact ? Space.s3 : Space.s6),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  Icon(
-                    Icons.desktop_access_disabled,
-                    size: compact ? 28 : 48,
-                  ),
+                  Icon(Icons.desktop_access_disabled, size: compact ? 28 : 48),
                   SizedBox(height: compact ? Space.s2 : Space.s3),
                   Text(
                     'Live2D 舞台仅在 Web 平台可用',

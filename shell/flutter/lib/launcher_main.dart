@@ -36,8 +36,22 @@ void main(List<String> args) {
       Platform.environment['LIVE2D_AI_SESSION'] == '1';
   if (sessionMode) {
     final SessionController session = _sessionFromArgs(entryArgs);
-    runApp(SessionApp(controller: session));
-    unawaited(_runSession(session, entryArgs));
+    bool diagnosticsPending = true;
+    runApp(
+      SessionApp(
+        controller: session,
+        connect: () async {
+          if (diagnosticsPending) {
+            diagnosticsPending = false;
+            await _runSession(session, entryArgs);
+          } else {
+            await ensureHostListening(session.port);
+            await session.loadSettings();
+            await session.connectEvents();
+          }
+        },
+      ),
+    );
     return;
   }
   final controller = buildDesktopController();
@@ -93,6 +107,7 @@ Future<void> _runSession(SessionController session, List<String> args) async {
     if (out != null) {
       await File(out).writeAsString(_sessionResult(session, '$error', hostPid));
     }
+    rethrow;
   }
 }
 

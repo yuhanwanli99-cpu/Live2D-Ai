@@ -6,11 +6,94 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:live2d_ai_shell/launcher/function_packages.dart';
+import 'package:live2d_ai_shell/launcher/function_packages_dialog.dart';
 import 'package:live2d_ai_shell/launcher/launcher_view.dart';
 import 'package:live2d_ai_shell/launcher/phase.dart';
 import 'package:live2d_ai_shell/ui/theme.dart';
 
 void main() {
+  test('独立目录只安装选中的包，保留已启用的 Mod', () async {
+    final Directory portableRoot = _tempRoot();
+    final Directory downloads = _tempRoot();
+    final Directory package = Directory(
+      '${downloads.path}${Platform.pathSeparator}桌宠 2.0',
+    )..createSync();
+    File('${package.path}${Platform.pathSeparator}mod.toml')
+        .writeAsStringSync('schema = 2\nid = "desk-pet"\n');
+    _writePackage(portableRoot, 'bundled', 'bundled');
+    final _FakeHost host = _FakeHost(
+      installed: <String>['other-mod'],
+      enabled: <String>['other-mod'],
+    );
+    final FunctionPackageInstaller installer = FunctionPackageInstaller(
+      port: 18080,
+      baseDir: portableRoot.path,
+      client: host.client,
+    );
+    addTearDown(installer.close);
+
+    final FunctionPackageInstallResult result = await installer
+        .installDirectory(package.path);
+    expect(result.installed, <String>['desk-pet']);
+    expect(host.postBodies.map(_decode), <Map<String, Object?>>[
+      <String, Object?>{
+        'enabled': <String>['other-mod', 'desk-pet'],
+        'install': package.path,
+      },
+    ]);
+    final InstalledFunctionPackage deskPet = (await installer.listInstalled())
+        .singleWhere((InstalledFunctionPackage mod) => mod.id == 'desk-pet');
+    await installer.setEnabled(deskPet, false);
+    expect(host.enabled, <String>{'other-mod'});
+  });
+
+  test('拒绝没有根表清单 id 的目录，不发起 HTTP', () async {
+    final Directory package = _tempRoot();
+    File('${package.path}${Platform.pathSeparator}mod.toml')
+        .writeAsStringSync('[launch]\nid = "not-the-package"\n');
+    final _FakeHost host = _FakeHost();
+    final FunctionPackageInstaller installer = FunctionPackageInstaller(
+      port: 18080,
+      baseDir: package.path,
+      client: host.client,
+    );
+    addTearDown(installer.close);
+    expect(
+      (await installer.installDirectory(package.path)).message,
+      contains('有效 mod.toml'),
+    );
+    expect(host.gets, 0);
+    expect(host.postBodies, isEmpty);
+  });
+
+  testWidgets('空包可选本地功能包，确认后才安装', (WidgetTester tester) async {
+    final Directory root = _tempRoot();
+    final String package = _writePackage(root, 'desk-pet', 'desk-pet');
+    final _FakeHost host = _FakeHost();
+    final FunctionPackageInstaller installer = FunctionPackageInstaller(
+      port: 18080,
+      baseDir: root.path,
+      client: host.client,
+    );
+    addTearDown(installer.close);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: FunctionPackagesDialog(
+          installer: installer,
+          pickDirectory: () async => package,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('尚未安装功能包'), findsOneWidget);
+    await tester.tap(find.text('选择功能包目录'));
+    await tester.pumpAndSettle();
+    expect(host.postBodies, isEmpty);
+    await tester.tap(find.text('安装并启用'));
+    await tester.pumpAndSettle();
+    expect(find.text('desk-pet'), findsOneWidget);
+    expect(host.enabled, <String>{'desk-pet'});
+  });
   test('candidateDirs 只收含 mod.toml 的子目录，manifestId 读清单 id', () {
     final Directory root = _tempRoot();
     final Directory pkg = Directory(
@@ -48,7 +131,7 @@ void main() {
     final FunctionPackageInstallResult result = await installer.installAll();
     expect(result.installed, <String>['desk-pet']);
     expect(result.message, contains('已安装并启用：desk-pet'));
-    expect(result.message, contains('已运行：other-mod'));
+    expect(result.message, contains('已启用：other-mod'));
     // 安装前一次 + 全部结束后校正一次。
     expect(host.gets, 2);
     expect(host.postBodies, hasLength(1));
@@ -123,7 +206,7 @@ void main() {
     expect(_statusOf(result, 'bad').detail, contains('READY'));
     expect(_statusOf(result, 'good2').state, FunctionPackageState.installed);
 
-    expect(result.message, contains('已运行：old-pack'));
+    expect(result.message, contains('已启用：old-pack'));
     expect(result.message, contains('已安装并启用：good1'));
     expect(result.message, contains('启动失败：bad'));
     expect(result.message, contains('READY'));
@@ -264,12 +347,12 @@ void main() {
     addTearDown(installer.close);
     final FunctionPackageInstallResult result = await installer.installAll();
     expect(result.installed, isEmpty);
-    expect(result.message, '没有找到功能包目录 mods-packages/');
+    expect(result.message, '安装目录未附带功能包。可以选择已解压的功能包目录。');
     expect(host.gets, 0);
     expect(host.postBodies, isEmpty);
   });
 
-  test('installAll 已安装且已启用：重复点击不动它，报已运行', () async {
+  test('installAll 已安装且已启用：重复点击不动它，报已启用', () async {
     final Directory root = _tempRoot();
     _writePackage(root, 'desk-pet', 'desk-pet');
     final _FakeHost host = _FakeHost(
@@ -290,7 +373,7 @@ void main() {
       _statusOf(result, 'desk-pet').state,
       FunctionPackageState.alreadyRunning,
     );
-    expect(result.message, contains('已运行：desk-pet'));
+    expect(result.message, contains('已启用：desk-pet'));
   });
 
   testWidgets('就绪时启动器有安装功能包入口，点击回调；多行结果可见', (WidgetTester tester) async {

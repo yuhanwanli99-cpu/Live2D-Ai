@@ -11,6 +11,10 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
+import '../api/env_api.dart';
+import '../api/models_api.dart';
+import '../api/settings_models.dart';
+
 /// 一条已完成的会话行（用户 / 助手）。
 class ChatLine {
   const ChatLine({required this.role, required this.text});
@@ -26,6 +30,7 @@ class SessionSettings {
     this.llmModel = '',
     this.ttsBaseUrl = '',
     this.ttsVoice = '',
+    this.ttsProvider,
     this.devMode = false,
   });
 
@@ -33,6 +38,7 @@ class SessionSettings {
   final String llmModel;
   final String ttsBaseUrl;
   final String ttsVoice;
+  final String? ttsProvider;
   final bool devMode;
 
   SessionSettings copyWith({
@@ -40,6 +46,7 @@ class SessionSettings {
     String? llmModel,
     String? ttsBaseUrl,
     String? ttsVoice,
+    String? ttsProvider,
     bool? devMode,
   }) {
     return SessionSettings(
@@ -47,6 +54,7 @@ class SessionSettings {
       llmModel: llmModel ?? this.llmModel,
       ttsBaseUrl: ttsBaseUrl ?? this.ttsBaseUrl,
       ttsVoice: ttsVoice ?? this.ttsVoice,
+      ttsProvider: ttsProvider ?? this.ttsProvider,
       devMode: devMode ?? this.devMode,
     );
   }
@@ -65,6 +73,11 @@ class SessionController {
   final String? llmBase;
   final String? ttsBase;
   final http.Client _client;
+  String get _origin => 'http://127.0.0.1:$port';
+  late final http.Client _apiClient = _SessionApiClient(_client, _origin);
+  late final ModelsApi models = ModelsApi(base: _origin, client: _apiClient);
+  late final EnvApi credentials = EnvApi(base: _origin, client: _apiClient);
+  ChatLine? _pendingUser;
 
   /// 诊断路径的记录（--out 用），产品路径不依赖它。
   final List<String> calls = <String>[];
@@ -139,7 +152,7 @@ class SessionController {
       if (read.statusCode != 200) {
         return false;
       }
-      final Object? decoded = jsonDecode(read.body);
+      final Object? decoded = jsonDecode(utf8.decode(read.bodyBytes));
       if (decoded is! Map) {
         return false;
       }
@@ -156,6 +169,7 @@ class SessionController {
         llmModel: _str(llm['model']),
         ttsBaseUrl: _str(tts['base_url']),
         ttsVoice: _str(tts['voice']),
+        ttsProvider: tts['provider'] as String?,
         devMode: body['dev_mode'] == true,
       );
       _notify();
@@ -180,6 +194,7 @@ class SessionController {
         'tts': <String, String>{
           'base_url': next.ttsBaseUrl,
           'voice': next.ttsVoice,
+          if (next.ttsProvider case final String provider) 'provider': provider,
         },
       }),
     );
@@ -200,7 +215,11 @@ class SessionController {
       body['llm'] = <String, String>{'base_url': llm, 'model': 'session-model'};
     }
     if (tts != null) {
-      body['tts'] = <String, String>{'base_url': tts, 'voice': 'alloy'};
+      body['tts'] = <String, String>{
+        'base_url': tts,
+        'voice': 'alloy',
+        'provider': kTtsProviderOpenAi,
+      };
     }
     calls.add('/api/v1/settings');
     final http.Response saved = await _client.patch(
@@ -363,10 +382,10 @@ class SessionController {
   // ------------------------------------------------------------ 回合
 
   /// 产品入口：发一句并开始接收流式正文。网络失败不抛，写进 [errorText]。
-  Future<void> send(String text) async {
+  Future<bool> send(String text) async {
     final String trimmed = text.trim();
     if (trimmed.isEmpty || busy) {
-      return;
+      return false;
     }
     errorText = null;
     incomplete = false;
@@ -376,63 +395,98 @@ class SessionController {
     turnDone = false;
     turnFailed = false;
     busy = true;
-    lines.add(ChatLine(role: 'user', text: trimmed));
+    final ChatLine line = ChatLine(role: 'user', text: trimmed);
+    _pendingUser = line;
+    lines.add(line);
     _notify();
     calls.add('/api/v1/chat');
     try {
-      final http.Response response = await _client.post(
-        Uri.parse('http://127.0.0.1:$port/api/v1/chat'),
-        headers: _headers,
-        body: jsonEncode(<String, Object>{
-          'text': trimmed,
-          'history': history.map((SessionTurn turn) => turn.toJson()).toList(),
-        }),
-      );
-      if (response.statusCode != 200 ||
-          !response.body.contains('"accepted":true')) {
-        errorText = '对话没有受理：${response.statusCode}';
-        turnDone = true;
-        turnFailed = true;
-        busy = false;
-        _notify();
+      final http.Response response = await _client
+          .post(
+            Uri.parse('$_origin/api/v1/chat'),
+            headers: _headers,
+            body: jsonEncode(<String, Object>{
+              'text': trimmed,
+              'history': history
+                  .map((SessionTurn turn) => turn.toJson())
+                  .toList(),
+            }),
+          )
+          .timeout(const Duration(seconds: 15));
+      Map<String, dynamic> result = <String, dynamic>{};
+      try {
+        result = _map(jsonDecode(utf8.decode(response.bodyBytes)));
+      } on FormatException {
+        // Preserve the HTTP status even if the host returned a non-JSON error.
       }
+      if (response.statusCode == 200 && result['accepted'] == true) {
+        return true;
+      }
+      final Map<String, dynamic> problem = _map(result['error']);
+      final String detail = _str(problem['message']);
+      errorText = detail.isEmpty
+          ? '对话没有受理（HTTP ${response.statusCode}）'
+          : detail;
     } catch (error) {
       errorText = '发送失败：$error';
-      turnDone = true;
-      turnFailed = true;
-      busy = false;
-      _notify();
     }
+    lines.remove(line);
+    _pendingUser = null;
+    turnDone = true;
+    turnFailed = true;
+    busy = false;
+    _notify();
+    return false;
+  }
+
+  Future<void> stopTurn() async {
+    calls.add('/api/v1/chat/stop');
+    final http.Response stopped = await _client
+        .post(Uri.parse('$_origin/api/v1/chat/stop'), headers: _headers)
+        .timeout(const Duration(seconds: 5));
+    if (stopped.statusCode != 200) {
+      throw HttpException('停止失败 ${stopped.statusCode}');
+    }
+    turnDone = true;
+    turnFailed = true;
+    busy = false;
+    incomplete = assistant.isNotEmpty;
+    _notify();
   }
 
   /// 等这一轮收口（turn_state / 完成锚点 / error）。
   Future<bool> waitForTurn(Duration timeout) async {
     final DateTime deadline = DateTime.now().add(timeout);
     while (DateTime.now().isBefore(deadline)) {
-      if (turnDone && textSeq != null) {
+      if (turnDone) {
         _finalizeTurn();
         return !turnFailed;
-      }
-      if (turnDone && errorText != null) {
-        busy = false;
-        _notify();
-        return false;
       }
       await Future<void>.delayed(const Duration(milliseconds: 50));
     }
     errorText = '没有在时限内收到完整回复';
-    busy = false;
-    _notify();
+    turnFailed = true;
+    _finalizeTurn();
     return false;
   }
 
   void _finalizeTurn() {
     if (assistant.isNotEmpty) {
-      lines.add(ChatLine(role: 'assistant', text: assistant));
-      history.add(SessionTurn(role: 'assistant', text: assistant));
+      lines.add(
+        ChatLine(
+          role: 'assistant',
+          text: turnFailed ? '$assistant（未收尾）' : assistant,
+        ),
+      );
+      final ChatLine? user = _pendingUser;
+      if (!turnFailed && user != null) {
+        history.add(SessionTurn(role: 'user', text: user.text));
+        history.add(SessionTurn(role: 'assistant', text: assistant));
+      }
       // 已经收口进 lines：清掉流式正文，避免聊天区出现两遍。
       assistant = '';
     }
+    _pendingUser = null;
     busy = false;
     incomplete = false;
     _notify();
@@ -517,6 +571,20 @@ class SessionController {
 
   static String _str(Object? raw) {
     return raw is String ? raw : '';
+  }
+}
+
+/// The existing API clients use the same loopback Origin as the session.
+class _SessionApiClient extends http.BaseClient {
+  _SessionApiClient(this.client, this.origin);
+
+  final http.Client client;
+  final String origin;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    request.headers['origin'] = origin;
+    return client.send(request);
   }
 }
 

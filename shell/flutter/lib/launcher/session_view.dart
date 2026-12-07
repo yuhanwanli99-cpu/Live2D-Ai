@@ -1,39 +1,35 @@
-/// 启动器打开的原生会话窗口（M2 产品入口）。
-///
-/// 2026-11-27 第 2 轮：窗口从「只有状态和舞台」变成可用会话——
-/// 输入框 + 发送、按句流式正文、显式保存设置、链路错误可见；
-/// 舞台仍是宿主原生渲染的二进制帧（Live2DStage），动作状态从
-/// /api/v1/render/state 的 preset 段轮询显示（应用/撤销都在那里）。
-library;
-
 import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../design/breakpoints.dart';
 import '../design/tokens.dart';
 import '../live2d/live2d_stage.dart';
 import '../ui/theme.dart';
 import 'session_client.dart';
+import 'session_models_dialog.dart';
+import 'session_settings_dialog.dart';
 
 class SessionApp extends StatelessWidget {
-  const SessionApp({required this.controller, super.key});
+  const SessionApp({required this.controller, this.connect, super.key});
 
   final SessionController controller;
+  final Future<void> Function()? connect;
 
   @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Live2D-Ai 会话',
-      theme: buildAppTheme(),
-      home: SessionBody(controller: controller),
-    );
-  }
+  Widget build(BuildContext context) => MaterialApp(
+    title: 'Live2D-Ai 会话',
+    debugShowCheckedModeBanner: false,
+    theme: buildAppTheme(),
+    home: SessionBody(controller: controller, connect: connect),
+  );
 }
 
 class SessionBody extends StatefulWidget {
-  const SessionBody({required this.controller, super.key});
+  const SessionBody({required this.controller, this.connect, super.key});
 
   final SessionController controller;
+  final Future<void> Function()? connect;
 
   @override
   State<SessionBody> createState() => _SessionBodyState();
@@ -42,8 +38,16 @@ class SessionBody extends StatefulWidget {
 class _SessionBodyState extends State<SessionBody> {
   final TextEditingController _input = TextEditingController();
   final ScrollController _scroll = ScrollController();
-  Timer? _poll;
-  Map<String, dynamic>? _renderState;
+  final FocusNode _composer = FocusNode();
+  final GlobalKey<Live2DStageState> _stageKey = GlobalKey<Live2DStageState>();
+  bool _connecting = false;
+  bool _submitting = false;
+  bool _requestPending = false;
+  bool _stopping = false;
+  String? _startupError;
+  String? _stageNotice;
+  String? _stageError;
+  String? _modelName;
 
   SessionController get _client => widget.controller;
 
@@ -51,403 +55,467 @@ class _SessionBodyState extends State<SessionBody> {
   void initState() {
     super.initState();
     _client.addListener(_onChange);
-    _syncPolling();
-  }
-
-  /// 只有事件流连着才轮询渲染诊断；断开就停（也避免 widget 测试留 pending timer）。
-  void _syncPolling() {
-    if (_client.connected) {
-      _poll ??= Timer.periodic(const Duration(seconds: 1), (_) {
-        unawaited(_refreshRenderState());
-      });
-    } else {
-      _poll?.cancel();
-      _poll = null;
-    }
+    if (widget.connect != null) unawaited(_connect());
   }
 
   @override
   void dispose() {
-    _poll?.cancel();
     _client.removeListener(_onChange);
     _input.dispose();
     _scroll.dispose();
+    _composer.dispose();
     super.dispose();
   }
 
-  void _onChange() {
-    if (!mounted) {
-      return;
+  Future<void> _connect() async {
+    if (_connecting) return;
+    setState(() {
+      _connecting = true;
+      _startupError = null;
+    });
+    try {
+      await widget.connect?.call();
+    } catch (error) {
+      if (mounted) _startupError = error.toString();
+    } finally {
+      if (mounted) setState(() => _connecting = false);
     }
-    _syncPolling();
+  }
+
+  void _onChange() {
+    if (!mounted) return;
+    final bool follow =
+        !_scroll.hasClients || _scroll.position.extentAfter < Space.s8;
     setState(() {});
+    if (follow) _followLatest();
+  }
+
+  void _followLatest() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scroll.hasClients) {
+      if (mounted && _scroll.hasClients) {
         _scroll.jumpTo(_scroll.position.maxScrollExtent);
       }
     });
   }
 
-  Future<void> _refreshRenderState() async {
-    if (!_client.connected) {
+  Future<void> _send() async {
+    final String draft = _input.text;
+    final TextRange composing = _input.value.composing;
+    if (draft.trim().isEmpty ||
+        !_client.connected ||
+        _submitting ||
+        (composing.isValid && !composing.isCollapsed)) {
       return;
     }
-    final Map<String, dynamic>? next = await _client.fetchRenderState();
-    if (mounted) {
-      setState(() {
-        _renderState = next;
-      });
-    }
-  }
-
-  void _send() {
-    final String text = _input.text.trim();
-    if (text.isEmpty || _client.busy) {
-      return;
-    }
-    _input.clear();
-    unawaited(
-      _client
-          .send(text)
-          .then((_) => _client.waitForTurn(const Duration(seconds: 90))),
-    );
-  }
-
-  Future<void> _openSettings() async {
-    final SessionSettings? next = await showDialog<SessionSettings>(
-      context: context,
-      builder: (BuildContext context) {
-        return _SettingsDialog(initial: _client.settings);
-      },
-    );
-    if (next == null) {
-      return;
-    }
+    setState(() {
+      _submitting = true;
+      _requestPending = true;
+    });
+    _followLatest();
     try {
-      await _client.saveSettings(next);
-      if (!mounted) {
-        return;
+      final bool accepted = await _client.send(draft);
+      if (!mounted) return;
+      setState(() => _requestPending = false);
+      if (!accepted) return;
+      if (_input.text == draft) _input.clear();
+      await _client.waitForTurn(const Duration(seconds: 90));
+    } finally {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _requestPending = false;
+        });
+        _composer.requestFocus();
       }
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('设置已保存')));
-    } catch (error) {
-      if (!mounted) {
-        return;
-      }
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('保存失败：$error')));
     }
   }
 
-  String _presetLabel() {
-    final Object? preset = _renderState == null
-        ? null
-        : _renderState!['preset'];
-    if (preset is! Map) {
-      return '动作 -';
+  Future<void> _stop() async {
+    setState(() => _stopping = true);
+    try {
+      await _client.stopTurn();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('$error')));
+      }
+    } finally {
+      if (mounted) setState(() => _stopping = false);
     }
-    final Object? face = preset['active_face'];
-    final Object? gesture = preset['active_gesture'];
-    final Object? remaining = preset['remaining_ms'];
-    final String id = face is String
-        ? face
-        : (gesture is String ? gesture : '');
-    if (id.isEmpty) {
-      return '动作 -';
-    }
-    final String tail = remaining is num ? ' · 剩 ${remaining.round()}ms' : '';
-    return '动作 $id$tail';
+  }
+
+  Future<void> _openSettings() => showDialog<void>(
+    context: context,
+    builder: (BuildContext context) =>
+        SessionSettingsDialog(controller: _client),
+  );
+
+  Future<void> _openModels() => showDialog<void>(
+    context: context,
+    builder: (BuildContext context) =>
+        SessionModelsDialog(models: _client.models),
+  );
+
+  void _setNotice(String? notice) {
+    if (!mounted || _stageNotice == notice) return;
+    setState(() {
+      _stageNotice = notice;
+      if (notice != null) {
+        _modelName = null;
+        _stageError = null;
+      }
+    });
+  }
+
+  void _retryStage() {
+    setState(() => _stageError = null);
+    _stageKey.currentState?.retry();
   }
 
   @override
   Widget build(BuildContext context) {
-    final TextTheme text = Theme.of(context).textTheme;
-    final SessionController client = widget.controller;
+    final AppPalette palette = appPaletteOf(context);
     return Scaffold(
       body: SafeArea(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            _header(text),
-            if (client.errorText != null) _errorBanner(client.errorText!),
-            const Expanded(flex: 5, child: ClipRect(child: Live2DStage())),
-            const Divider(height: 1),
-            Expanded(flex: 4, child: _chatList(text)),
-            const Divider(height: 1),
-            _inputRow(),
-          ],
+        child: LayoutBuilder(
+          builder: (BuildContext context, BoxConstraints limits) {
+            final bool wide = Breakpoints.sizeClassOf(limits.maxWidth)
+                .hasSideChat;
+            final bool veryShort = limits.maxHeight < 375;
+            final double inset = wide ? Space.s4 : Space.s2;
+            return Padding(
+              padding: EdgeInsets.all(inset),
+              child: Column(
+                children: <Widget>[
+                  _header(context),
+                  if (_startupError != null || _client.errorText != null)
+                    _problem(context, (_startupError ?? _client.errorText)!),
+                  const SizedBox(height: Space.s2),
+                  Expanded(
+                    child: Flex(
+                      direction: wide ? Axis.horizontal : Axis.vertical,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        Expanded(
+                          flex: wide ? 57 : (veryShort ? 2 : 4),
+                          child: _stage(context, palette, tight: !wide),
+                        ),
+                        const SizedBox(width: Space.s3, height: Space.s2),
+                        Expanded(
+                          flex: wide ? 43 : (veryShort ? 3 : 4),
+                          child: _panel(
+                            palette,
+                            Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: <Widget>[
+                                if (wide)
+                                  Padding(
+                                    padding: const EdgeInsets.fromLTRB(
+                                      Space.s4,
+                                      Space.s4,
+                                      Space.s4,
+                                      Space.s2,
+                                    ),
+                                    child: Text(
+                                      '对话记录',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .titleMedium,
+                                    ),
+                                  ),
+                                Expanded(child: _transcript(context, palette)),
+                                _composerRow(context),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
         ),
       ),
     );
   }
 
-  Widget _header(TextTheme text) {
-    final SessionController client = widget.controller;
-    final String turn = client.busy ? '回复中' : (client.turnFailed ? '失败' : '空闲');
-    final String clock = client.textSeq == null
-        ? '句子 -'
-        : '句子 ${client.textSeq} / 口型 ${client.audioSeq ?? 0}';
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(
-        Space.s4,
-        Space.s3,
-        Space.s3,
-        Space.s2,
+  Widget _header(BuildContext context) => Row(
+    children: <Widget>[
+      const Icon(Icons.graphic_eq_rounded),
+      const SizedBox(width: Space.s2),
+      Flexible(
+        child: Text(
+          '会话',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: Theme.of(context).textTheme.titleLarge,
+        ),
       ),
-      // C3（2026-12-06）：420 dip 窗口 + 200% 字号时，标题 + 4 个状态药丸
-      // 的固定 Row 会向右溢出（实测 102 px）。状态信息改用 Wrap 自然换行，
-      // 设置按钮钉在右侧；窗口足够宽时仍是单行，观感不变。
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
+      const SizedBox(width: Space.s2),
+      Flexible(
+        flex: 2,
+        child: Text(
+          _client.connected ? '已连接' : '连接中',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      ),
+      const Spacer(),
+      IconButton(
+        tooltip: '皮套库',
+        onPressed: _client.connected ? _openModels : null,
+        icon: const Icon(Icons.face_retouching_natural_outlined),
+      ),
+      IconButton(
+        tooltip: '设置',
+        onPressed: _openSettings,
+        icon: const Icon(Icons.settings_outlined),
+      ),
+    ],
+  );
+
+  Widget _problem(BuildContext context, String message) => Row(
+    children: <Widget>[
+      Expanded(
+        child: Text(
+          message,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: Theme.of(context).textTheme.bodySmall
+              ?.copyWith(color: Theme.of(context).colorScheme.error),
+        ),
+      ),
+      if (_startupError != null || !_client.connected && widget.connect != null)
+        TextButton(
+          onPressed: _connecting ? null : _connect,
+          child: const Text('重试'),
+        ),
+      IconButton(
+        tooltip: '错误详情',
+        onPressed: () => showDialog<void>(
+          context: context,
+          builder: (BuildContext context) => AlertDialog(
+            title: const Text('连接与对话详情'),
+            content: SingleChildScrollView(child: SelectableText(message)),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('关闭'),
+              ),
+            ],
+          ),
+        ),
+        icon: const Icon(Icons.info_outline),
+      ),
+    ],
+  );
+
+  Widget _panel(AppPalette palette, Widget child) => ClipRRect(
+    borderRadius: BorderRadius.circular(AppRadius.lg),
+    child: ColoredBox(color: palette.surfaceAlt, child: child),
+  );
+
+  Widget _stage(
+    BuildContext context,
+    AppPalette palette, {
+    required bool tight,
+  }) {
+    final TextTheme text = Theme.of(context).textTheme;
+    final String? notice = _stageError ?? _stageNotice;
+    return _panel(
+      palette,
+      Stack(
+        fit: StackFit.expand,
         children: <Widget>[
-          Expanded(
-            child: Wrap(
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: Space.s2,
-              runSpacing: Space.s2,
-              children: <Widget>[
-                Text('会话', style: text.titleMedium),
-                _chip(client.connected ? '已连接' : '连接中'),
-                _chip(turn),
-                _chip(clock),
-                _chip(_presetLabel()),
-              ],
+          if (widget.connect != null)
+            Live2DStage(
+              key: _stageKey,
+              desktopPort: _client.port,
+              onStageNotice: _setNotice,
+              onError: (String error) {
+                if (mounted && _stageError != error) {
+                  setState(() => _stageError = error);
+                }
+              },
+              onReady: () {
+                if (mounted && _stageError != null) {
+                  setState(() => _stageError = null);
+                }
+              },
+              onModelLoaded: (event) {
+                if (!mounted) return;
+                final String url = event.url;
+                final String name = url
+                    .split('/')
+                    .last
+                    .replaceFirst(
+                      RegExp(r'\.model3\.json$', caseSensitive: false),
+                      '',
+                    );
+                setState(() {
+                  _modelName = name;
+                  _stageError = null;
+                });
+              },
             ),
-          ),
-          IconButton(
-            tooltip: '设置',
-            onPressed: _openSettings,
-            icon: const Icon(Icons.settings_outlined),
-          ),
+          if (!tight || notice != null || _modelName != null)
+            Positioned(
+              left: Space.s2,
+              right: Space.s2,
+              top: Space.s2,
+              child: Align(
+                alignment: Alignment.topLeft,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: palette.raised,
+                    borderRadius: BorderRadius.circular(AppRadius.sm),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: Space.s3,
+                      vertical: Space.s1,
+                    ),
+                    child: Text(
+                      _modelName ?? 'Live2D 舞台',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: text.bodySmall,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          if (notice != null && (notice != _stageNotice || _client.connected))
+            Positioned.fill(
+              child: Center(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(Space.s2),
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: palette.raised,
+                      borderRadius: BorderRadius.circular(AppRadius.md),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.all(Space.s2),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Text(
+                            notice,
+                            textAlign: TextAlign.center,
+                            style: text.bodySmall,
+                          ),
+                          TextButton(
+                            onPressed: _stageError != null
+                                ? _retryStage
+                                : _openModels,
+                            child: Text(_stageError != null ? '重试舞台' : '打开皮套库'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
         ],
       ),
     );
   }
 
-  Widget _chip(String label) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: Space.s2, vertical: 2),
-      decoration: BoxDecoration(
-        color: Colors.white10,
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Text(label, style: const TextStyle(fontSize: 11)),
-    );
-  }
-
-  Widget _errorBanner(String message) {
-    return Container(
-      width: double.infinity,
-      color: const Color(0x33FF5252),
-      padding: const EdgeInsets.symmetric(
-        horizontal: Space.s4,
-        vertical: Space.s2,
-      ),
-      child: Row(
+  Widget _transcript(BuildContext context, AppPalette palette) {
+    final TextTheme text = Theme.of(context).textTheme;
+    return SelectionArea(
+      child: ListView(
+        controller: _scroll,
+        padding: const EdgeInsets.symmetric(
+          horizontal: Space.s3,
+          vertical: Space.s2,
+        ),
         children: <Widget>[
-          Expanded(
-            child: Text(
-              message,
-              style: const TextStyle(fontSize: 12),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
+          if (_client.lines.isEmpty)
+            Padding(
+              padding: const EdgeInsets.all(Space.s2),
+              child: Text('输入一句话开始对话。', style: text.bodyMedium),
             ),
-          ),
+          for (final ChatLine line in _client.lines)
+            _bubble(context, palette, line),
+          if (_client.assistant.isNotEmpty)
+            _bubble(
+              context,
+              palette,
+              ChatLine(
+                role: 'assistant',
+                text: _client.assistant + (_client.incomplete ? '（未收尾）' : ''),
+              ),
+            )
+          else if (_client.busy)
+            Padding(
+              padding: const EdgeInsets.all(Space.s2),
+              child: Text('正在回复…', style: text.bodySmall),
+            ),
         ],
       ),
     );
   }
 
-  Widget _chatList(TextTheme text) {
-    final List<Widget> items = <Widget>[];
-    for (final ChatLine line in widget.controller.lines) {
-      items.add(_bubble(text, line));
-    }
-    final SessionController client = widget.controller;
-    if (client.assistant.isNotEmpty) {
-      items.add(
-        _bubble(
-          text,
-          ChatLine(
-            role: 'assistant',
-            text: client.assistant + (client.incomplete ? '（未收尾）' : ''),
-          ),
-        ),
-      );
-    } else if (client.busy) {
-      items.add(
-        const Padding(
-          padding: EdgeInsets.all(Space.s3),
-          child: Text('正在回复…', style: TextStyle(fontSize: 12)),
-        ),
-      );
-    } else if (items.isEmpty) {
-      items.add(
-        Padding(
-          padding: const EdgeInsets.all(Space.s4),
-          child: Text('输入一句话开始对话。', style: text.bodyMedium),
-        ),
-      );
-    }
-    return ListView(
-      controller: _scroll,
-      padding: const EdgeInsets.all(Space.s3),
-      children: items,
-    );
-  }
-
-  Widget _bubble(TextTheme text, ChatLine line) {
+  Widget _bubble(BuildContext context, AppPalette palette, ChatLine line) {
     final bool user = line.role == 'user';
+    final TextTheme text = Theme.of(context).textTheme;
     return Align(
       alignment: user ? Alignment.centerRight : Alignment.centerLeft,
       child: Container(
         constraints: const BoxConstraints(maxWidth: 420),
-        margin: const EdgeInsets.symmetric(vertical: 3),
+        margin: const EdgeInsets.only(bottom: Space.s2),
         padding: const EdgeInsets.symmetric(
           horizontal: Space.s3,
           vertical: Space.s2,
         ),
         decoration: BoxDecoration(
-          color: user ? const Color(0x33203A5C) : const Color(0x22FFFFFF),
-          borderRadius: BorderRadius.circular(10),
+          color: user ? palette.accent : palette.raised,
+          borderRadius: BorderRadius.circular(AppRadius.md),
         ),
-        child: Text(line.text, style: text.bodyMedium),
+        child: Text(
+          line.text,
+          style: text.bodyMedium?.copyWith(
+            color: user ? palette.onAccent : palette.ink,
+          ),
+        ),
       ),
     );
   }
 
-  Widget _inputRow() {
-    final bool disabled = widget.controller.busy;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(
-        Space.s3,
-        Space.s2,
-        Space.s3,
-        Space.s3,
-      ),
-      child: Row(
-        children: <Widget>[
-          Expanded(
-            child: TextField(
-              controller: _input,
-              enabled: !disabled,
-              textInputAction: TextInputAction.send,
-              onSubmitted: (_) => _send(),
-              decoration: InputDecoration(
-                hintText: disabled ? '正在回复…' : '输入一句话，回车发送',
-                isDense: true,
-              ),
+  Widget _composerRow(BuildContext context) => Padding(
+    padding: const EdgeInsets.all(Space.s2),
+    child: Row(
+      children: <Widget>[
+        Expanded(
+          child: TextField(
+            focusNode: _composer,
+            controller: _input,
+            textInputAction: TextInputAction.send,
+            onSubmitted: (_) => _send(),
+            decoration: const InputDecoration(
+              hintText: '输入一句话，回车发送',
+              isDense: true,
             ),
           ),
-          const SizedBox(width: Space.s2),
+        ),
+        const SizedBox(width: Space.s2),
+        if (_submitting && !_requestPending)
           FilledButton(
-            onPressed: disabled ? null : _send,
+            onPressed: _stopping || !_client.busy ? null : _stop,
+            child: const Text('停止'),
+          )
+        else
+          FilledButton(
+            onPressed: _client.connected && !_submitting ? _send : null,
             child: const Text('发送'),
           ),
-        ],
-      ),
-    );
-  }
-}
-
-/// 设置对话框：只读当前值 → 用户改 → 返回新值，由调用方显式保存。
-class _SettingsDialog extends StatefulWidget {
-  const _SettingsDialog({required this.initial});
-
-  final SessionSettings initial;
-
-  @override
-  State<_SettingsDialog> createState() => _SettingsDialogState();
-}
-
-class _SettingsDialogState extends State<_SettingsDialog> {
-  late final TextEditingController _llmBase;
-  late final TextEditingController _llmModel;
-  late final TextEditingController _ttsBase;
-  late final TextEditingController _ttsVoice;
-  late bool _devMode;
-
-  @override
-  void initState() {
-    super.initState();
-    _llmBase = TextEditingController(text: widget.initial.llmBaseUrl);
-    _llmModel = TextEditingController(text: widget.initial.llmModel);
-    _ttsBase = TextEditingController(text: widget.initial.ttsBaseUrl);
-    _ttsVoice = TextEditingController(text: widget.initial.ttsVoice);
-    _devMode = widget.initial.devMode;
-  }
-
-  @override
-  void dispose() {
-    _llmBase.dispose();
-    _llmModel.dispose();
-    _ttsBase.dispose();
-    _ttsVoice.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('会话设置'),
-      content: SizedBox(
-        width: 520,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              TextField(
-                controller: _llmBase,
-                decoration: const InputDecoration(
-                  labelText: 'LLM base_url',
-                  hintText: 'https://api.deepseek.com/v1',
-                ),
-              ),
-              TextField(
-                controller: _llmModel,
-                decoration: const InputDecoration(labelText: 'LLM 模型'),
-              ),
-              TextField(
-                controller: _ttsBase,
-                decoration: const InputDecoration(
-                  labelText: 'TTS base_url',
-                  hintText: 'http://127.0.0.1:8011/v1',
-                ),
-              ),
-              TextField(
-                controller: _ttsVoice,
-                decoration: const InputDecoration(labelText: 'TTS 音色'),
-              ),
-              SwitchListTile(
-                value: _devMode,
-                onChanged: (bool value) => setState(() => _devMode = value),
-                title: const Text('dev_mode'),
-                contentPadding: EdgeInsets.zero,
-              ),
-            ],
-          ),
-        ),
-      ),
-      actions: <Widget>[
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: () {
-            Navigator.of(context).pop(
-              SessionSettings(
-                llmBaseUrl: _llmBase.text.trim(),
-                llmModel: _llmModel.text.trim(),
-                ttsBaseUrl: _ttsBase.text.trim(),
-                ttsVoice: _ttsVoice.text.trim(),
-                devMode: _devMode,
-              ),
-            );
-          },
-          child: const Text('保存'),
-        ),
       ],
-    );
-  }
+    ),
+  );
 }

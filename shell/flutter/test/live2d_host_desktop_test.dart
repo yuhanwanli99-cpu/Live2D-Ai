@@ -247,6 +247,27 @@ void main() {
       expect(link.state.value.frames, framesAfter5);
     });
 
+    test('停用清除旧画面，宿主重启后接收较小的帧号', () async {
+      final FakeFrameServer server = await FakeFrameServer.start();
+      addTearDown(server.dispose);
+      final DesktopFrameLink link = DesktopFrameLink(
+        uri: server.uri,
+        reconnectDelay: const Duration(milliseconds: 20),
+      );
+      addTearDown(link.dispose);
+      await link.connect();
+      final WebSocket initial = await server.firstSocket;
+      initial.add(frameBytes(width: 2, height: 2, seq: 20));
+      await waitFor(() => link.state.value.image != null);
+      initial.add('{"type":"no-model"}');
+      await waitFor(() => link.state.value.image == null);
+      await initial.close();
+      await waitFor(() => server.sockets.length == 2);
+      server.sockets.last.add(frameBytes(width: 2, height: 2, seq: 1));
+      await waitFor(() => link.state.value.seq == 1);
+      expect(link.state.value.frames, 2);
+    });
+
     test('断线：状态转 offline 且带错误，不崩', () async {
       final FakeFrameServer server = await FakeFrameServer.start();
       final DesktopFrameLink link = DesktopFrameLink(
@@ -289,7 +310,9 @@ void main() {
       await waitFor(() => transports.length == 1, reason: 'onTransport 回调一次');
       final Live2DTransport transport = transports.single;
       final List<String> events = <String>[];
-      final StreamSubscription<String> sub = transport.events.listen(events.add);
+      final StreamSubscription<String> sub = transport.events.listen(
+        events.add,
+      );
       addTearDown(sub.cancel);
 
       server.socket.add('{"version":1,"type":"ready","payload":{}}');
