@@ -1,5 +1,11 @@
 # Live2D-Ai 项目说明（AGENTS.md）
 
+## 0.8 Windows 原生工作的现行入口
+
+- 产品入口为 Flutter 启动器和原生会话窗口，Rust 无窗宿主负责对话、整句语音与原生渲染。桌宠是独立进程 Mod，基础包使用 noskin。Web 页面留作兼容迁移。支持与实现入口见 [贡献指南](CONTRIBUTING.md) 和 [现行契约](docs/architecture/CURRENT.md)。
+- WSL 构建 Rust 宿主，Windows 构建并运行原生 Flutter 入口 `lib/launcher_main.dart`。发布流程记录源码 SHA、包哈希与实物验收状态。调模型用获授权的本地工作样本，模型、凭据、日志和聊天数据不上库、不进基础包。
+- 用户显式保存设置，自动化和无人值守测试静音，整句 TTS 播放与口型保持独立。不推送、不打发布标签，除非维护者要求。以下有日期的版本、工作树和 Web 规则按其对应历史版本解读。
+
 > 先读 [现行契约 §0](docs/architecture/CURRENT.md) 确认工作线和实物，再读 [原生启动器与外置 Mod 路线](docs/versions/0.8.md) 认领下一项。2026-11-27 维护者已确认这条路线：下一轮只做 M1。边界在仓外 `D:\live2dai\plan\PLAN-0.8-direction-2026-11-27.md`。
 > 下面的长文是沿革与逐条记录，历史段落一行不改。历史段里的「唯一工作树是 `main`」「现行 6 个 Mod」「出厂不设人设」「ASR 在 sidecar」**不是** `pet/companion` 的规则。
 > **0.8 覆盖范围（2026-11-27）**：正文里「只推销 `--web`」「Windows 不跑二进制」「不得引入第二个 UI 壳」「不做动态加载器」描述 0.7 及更早。下一工作线是 Flutter Desktop 启动器与会话窗口、无窗宿主、进程型外置 Mod。不恢复已删除的 egui 壳，也不做 `.dll` / `.so`。历史段落不改写。

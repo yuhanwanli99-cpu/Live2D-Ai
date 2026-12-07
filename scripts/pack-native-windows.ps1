@@ -9,8 +9,7 @@
     - Live2D-Ai-<version>-windows-<variant>.zip（确定性 UTF-8 便携包）
     - SHA256SUMS.txt（包外：便携 ZIP 与可选安装程序的 SHA-256）
 
-  本脚本不构建、不下载、不发布。安装程序（Setup）编排在 B5 接入；
-  当前传 -BuildSetup 会明确失败，而不是产出半成品。
+  本脚本不构建、不下载、不发布。传 -BuildSetup 时同步生成安装程序。
 
 .PARAMETER Version
   产品版本，如 0.8.0-rc.5；包内 manifest 与包名都用它。
@@ -190,8 +189,11 @@ if (-not (Test-Path $LauncherDir)) { Fail "LauncherDir 不存在：$LauncherDir"
 $LauncherDir = (Resolve-Path $LauncherDir).Path
 $launcherExe = Join-Path $LauncherDir 'live2d-ai-launcher.exe'
 if (-not (Test-Path $launcherExe)) { Fail "LauncherDir 缺 live2d-ai-launcher.exe：$LauncherDir" }
-if (-not (Test-Path (Join-Path $LauncherDir 'flutter_windows.dll'))) {
-  Fail "LauncherDir 缺 flutter_windows.dll：$LauncherDir"
+$launcherDlls = @('flutter_windows.dll', 'file_selector_windows_plugin.dll')
+foreach ($name in $launcherDlls) {
+  if (-not (Test-Path -LiteralPath (Join-Path $LauncherDir $name) -PathType Leaf)) {
+    Fail "LauncherDir 缺 ${name}：$LauncherDir"
+  }
 }
 if (-not (Test-Path (Join-Path $LauncherDir 'data'))) {
   Fail "LauncherDir 缺 data\：$LauncherDir"
@@ -215,7 +217,9 @@ New-Item -ItemType Directory -Path $payload -Force | Out-Null
 
 # 1) 启动器 + Flutter 运行库 + data（不复制 pdb/lib 等构建中间物）
 Copy-Relative $launcherExe $payload 'live2d-ai-launcher.exe'
-Copy-Relative (Join-Path $LauncherDir 'flutter_windows.dll') $payload 'flutter_windows.dll'
+foreach ($name in $launcherDlls) {
+  Copy-Relative (Join-Path $LauncherDir $name) $payload $name
+}
 $dataSrc = Join-Path $LauncherDir 'data'
 $dataDst = Join-Path $payload 'data'
 Copy-Item -Path $dataSrc -Destination $dataDst -Recurse -Force
@@ -259,6 +263,11 @@ foreach ($relative in @('LICENSE', 'NOTICE')) {
     Copy-Relative $source $payload $relative
     $licenseArgs += @('--license', $relative)
   }
+}
+
+# Maintenance tools ship in both packages and are covered by the file manifest.
+foreach ($name in @('install-common.ps1', 'uninstall.ps1', 'uninstall.cmd')) {
+  Copy-Relative (Join-Path $repo ('packaging/windows/install/' + $name)) $payload $name
 }
 
 # 5) 可选功能包：独立版本目录

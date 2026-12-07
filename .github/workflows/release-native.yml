@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "产品版本（如 0.8.0-rc.5）"
+        description: "产品版本（如 0.8.0-rc.6）"
         required: true
         type: string
       build_setup:
@@ -85,6 +85,13 @@ jobs:
           flutter analyze --no-fatal-infos
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Test native Flutter entry
+        working-directory: shell/flutter
+        shell: pwsh
+        run: |
+          flutter test --no-pub test/launcher_view_test.dart test/launcher_state_test.dart test/session_view_product_test.dart test/session_window_matrix_test.dart test/session_client_test.dart test/live2d_host_desktop_test.dart test/live2d_stage_notice_test.dart test/function_packages_test.dart
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build launcher (Flutter Windows)
         working-directory: shell/flutter
         shell: pwsh
@@ -143,16 +150,33 @@ jobs:
 
       - name: Verify package identity (noskin, no function packages)
         shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
           $manifest = Get-Content build\native\out\payload\pack-manifest.json -Raw | ConvertFrom-Json
           if ($manifest.variant -ne "noskin") { throw "unexpected variant: $($manifest.variant)" }
-          if ($manifest.version -ne "${{ inputs.version }}") { throw "version mismatch: $($manifest.version)" }
+          if ($manifest.version -ne $env:VERSION) { throw "version mismatch: $($manifest.version)" }
+          if ($manifest.sources.host -ne $env:GITHUB_SHA -or $manifest.sources.launcher -ne $env:GITHUB_SHA -or $manifest.sources.worktree_dirty -ne 'false') {
+            throw 'Package source identity mismatch'
+          }
           if ($manifest.function_packages.Count -ne 0) { throw "unexpected function packages: $($manifest.function_packages.Count)" }
-          $required = @("live2d-ai-launcher.exe", "live2d-ai-desktop.exe", "data\app.so", "flutter_windows.dll", "pack-manifest.json")
+          $required = @("live2d-ai-launcher.exe", "live2d-ai-desktop.exe", "data\app.so", "flutter_windows.dll", "file_selector_windows_plugin.dll", "pack-manifest.json")
           foreach ($rel in $required) {
             if (-not (Test-Path -LiteralPath (Join-Path "build\native\out\payload" $rel))) { throw "missing $rel" }
           }
           "identity ok: variant=$($manifest.variant) version=$($manifest.version) files=$($manifest.files.Count)"
+
+      - name: Smoke-test Setup payload on Windows
+        if: inputs.build_setup
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem -LiteralPath build/native/out -Filter '*setup.exe' -File
+          if (@($setup).Count -ne 1) { throw 'Expected one Setup artifact' }
+          $extracted = Join-Path $env:RUNNER_TEMP 'live2d-ai-setup-extracted'
+          & $env:SEVEN_ZIP x $setup.FullName "-o$extracted" -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & pwsh -NoProfile -File scripts/test-install-transaction.ps1 -PayloadDir $extracted -SandboxRoot $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload package artifacts
         uses: actions/upload-artifact@v4

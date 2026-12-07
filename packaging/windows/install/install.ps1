@@ -1,47 +1,16 @@
-<#
+﻿<#
 .SYNOPSIS
-  Live2D-Ai 0.8 原生 Windows 安装/升级事务（per-user，可回滚）。
-
-.DESCRIPTION
-  设计目标（对应交接 B 批）：
-  - 先完整校验、再暂存、最后整目录原子换入；失败回滚旧目录，不留下半安装状态；
-  - 升级不覆盖用户数据（.env / live2d-ai.toml / mods.json / model_registry.json /
-    assets\models\ / mods-packages\ / logs\ / home\）；
-  - 运行中的启动器/宿主必须处理：默认拒绝并给可操作提示，-ForceStop 才结束进程；
-  - 快捷方式失败不静默：安装保留，但退出码 4 并打印可操作原因；
-  - 安装锁防并发；stale lock 有上限；
-  - -DryRun 只校验并打印计划，不改动磁盘。
-
-.PARAMETER SourceDir
-  解压后的 payload 目录（含 live2d-ai-launcher.exe / live2d-ai-desktop.exe / pack-manifest.json）。
-
-.PARAMETER InstallDir
-  安装目录；缺省 %LOCALAPPDATA%\Live2D-Ai。
-
-.PARAMETER DesktopDir
-  桌面目录；缺省系统桌面。测试可指向临时目录。
-
-.PARAMETER ForceStop
-  安装目录下的进程仍在运行时，结束它们继续安装（默认拒绝）。
-
-.PARAMETER NoLaunch
-  安装完成后不自动启动启动器。
-
-.PARAMETER NoShortcut
-  不创建桌面快捷方式（ZIP 用户/测试用）。
-
-.PARAMETER DryRun
-  只校验并打印计划，不修改磁盘。
-
+  Per-user Windows installation and upgrade for Live2D-Ai.
 .NOTES
-  退出码：0 成功；2 输入/校验失败；3 有进程在运行；4 已安装但快捷方式失败；
-  5 事务失败且已回滚；6 其他未预期失败（会尽量回滚）。
+  0 成功；2 输入/校验失败；3 有进程在运行；4 已安装，快捷方式失败；
+  5 目录切换失败，旧版保留；6 无法完成事务；7 已安装，启动失败。
 #>
 [CmdletBinding()]
 param(
-  [string]$SourceDir = $PSScriptRoot,
+  [string]$SourceDir,
   [string]$InstallDir = '',
   [string]$DesktopDir = '',
+  [string]$StartMenuDir = '',
   [switch]$ForceStop,
   [switch]$NoLaunch,
   [switch]$NoShortcut,
@@ -49,292 +18,177 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$LockStream = $null
-$StageRoot = ''
-$BackupPath = ''
+. (Join-Path $PSScriptRoot 'install-common.ps1')
+$lock = $null
+$stage = ''
+$backup = ''
 
-function Write-Step([string]$message) {
-  Write-Host "[install] $message"
-}
-
-function Stop-WithCode([int]$code, [string]$message) {
-  Write-Host "[install] 错误：$message" -ForegroundColor Red
+function Stop-Install([int]$code, [string]$reason) {
+  Write-Host "[install] $reason" -ForegroundColor Red
   exit $code
 }
 
-function Get-Sha256([string]$path) {
-  return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
-}
-
-function Resolve-FullPath([string]$path) {
-  if (-not $path) { return '' }
-  $full = [System.IO.Path]::GetFullPath($path)
-  return $full.TrimEnd([System.IO.Path]::DirectorySeparatorChar)
-}
-
-function Test-Payload([string]$source) {
-  foreach ($name in @('live2d-ai-launcher.exe', 'live2d-ai-desktop.exe', 'pack-manifest.json')) {
-    if (-not (Test-Path -LiteralPath (Join-Path $source $name))) {
-      Stop-WithCode 2 "payload 缺 $name：$source"
-    }
+function Confirm-PayloadEntry([string]$path, $entry) {
+  $file = Get-Item -LiteralPath $path -Force
+  if ($file.PSIsContainer -or $file.Length -ne [long]$entry.bytes -or
+      (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $entry.sha256) {
+    throw "文件大小或哈希不符：$($entry.path)"
   }
-  $manifestPath = Join-Path $source 'pack-manifest.json'
-  $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-  if (-not $manifest.version) { Stop-WithCode 2 'pack-manifest.json 缺 version' }
-  $bad = @()
+}
+
+function Read-Payload([string]$source) {
+  Assert-PlainPath (Join-Path $source 'pack-manifest.json')
+  $manifest = Read-InstallManifest $source
+  if ($manifest.platform -cne 'windows-x86_64' -or
+      [string]$manifest.variant -notmatch '^[a-z0-9][a-z0-9-]*$' -or
+      $manifest.files -isnot [array] -or $manifest.files.Count -eq 0) {
+    throw '发行清单缺少 Windows 平台、包类型或文件列表。'
+  }
+
+  $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $bootstrap = @('pack-manifest.json', 'install.ps1', 'install-and-launch.cmd')
   foreach ($entry in $manifest.files) {
-    $rel = [string]$entry.path
-    if (-not $rel -or $rel.Contains('..')) { Stop-WithCode 2 "manifest 路径非法：$rel" }
-    $file = Join-Path $source ($rel -replace '/', '\')
-    if (-not (Test-Path -LiteralPath $file)) { $bad += "缺文件 $rel"; continue }
-    $info = Get-Item -LiteralPath $file
-    if ($entry.bytes -and $info.Length -ne [int64]$entry.bytes) { $bad += "大小不符 $rel"; continue }
-    if ($entry.sha256 -and (Get-Sha256 $file) -ne ([string]$entry.sha256).ToLowerInvariant()) {
-      $bad += "哈希不符 $rel"
+    $relative = [string]$entry.path
+    if ($relative -in $bootstrap -or $relative -eq '.install-info.json' -or
+        $entry.bytes -isnot [ValueType] -or [string]$entry.bytes -notmatch '^\d+$' -or
+        [string]$entry.sha256 -notmatch '^[a-f0-9]{64}$' -or -not $names.Add($relative)) {
+      throw "清单文件记录无效或重复：$relative"
     }
+    foreach ($segment in $relative.Split('/')) {
+      if (-not $segment -or $segment -match '[<>:"\\|?*\x00-\x1f]|[. ]$' -or
+          $segment -match '^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(\.|$)') {
+        throw "清单文件的相对路径无效：$relative"
+      }
+    }
+    $path = Join-Path $source $relative
+    Assert-PlainPath $path
+    Confirm-PayloadEntry $path $entry
   }
-  if ($bad.Count -gt 0) {
-    Stop-WithCode 2 ("payload 校验失败：" + (($bad | Select-Object -First 5) -join '；'))
+  foreach ($required in $Live2DProgramFiles + $Live2DMaintenanceFiles + @('file_selector_windows_plugin.dll', 'live2d-ai.toml')) {
+    if (-not $names.Contains($required)) { throw "发行清单缺少必需文件：$required" }
+  }
+  foreach ($file in Get-PlainTreeFiles $source) {
+    $relative = $file.FullName.Substring($source.Length + 1).Replace('\', '/')
+    if ($relative -notin $bootstrap -and -not $names.Contains($relative)) {
+      throw "安装来源包含清单之外的文件：$relative"
+    }
   }
   return $manifest
 }
 
-function Get-InstallProcesses([string]$installDir) {
-  $prefix = $installDir + '\'
-  $result = @()
-  try {
-    $procs = Get-CimInstance Win32_Process -ErrorAction Stop |
-      Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) }
-    foreach ($p in $procs) {
-      $result += [pscustomobject]@{ Id = [int]$p.ProcessId; Name = [string]$p.Name; Path = [string]$p.ExecutablePath }
-    }
-  } catch {
-    $result = @()
-    try {
-      $result = @(Get-Process -ErrorAction Stop | Where-Object {
-        try { $_.Path -and $_.Path.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }
-      } | ForEach-Object { [pscustomobject]@{ Id = $_.Id; Name = $_.ProcessName; Path = $_.Path } })
-    } catch {
-      $result = @()
-    }
-  }
-  return $result
-}
-
-function Acquire-Lock([string]$lockPath, [string]$owner) {
-  $parent = Split-Path -Parent $lockPath
-  if (-not (Test-Path -LiteralPath $parent)) {
-    New-Item -ItemType Directory -Path $parent -Force | Out-Null
-  }
-  for ($attempt = 0; $attempt -lt 2; $attempt++) {
-    try {
-      $stream = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate,
-        [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-      $bytes = [System.Text.Encoding]::UTF8.GetBytes("$owner " + (Get-Date).ToUniversalTime().ToString('o'))
-      $stream.SetLength(0)
-      $stream.Write($bytes, 0, $bytes.Length)
-      $stream.Flush()
-      return $stream
-    } catch {
-      if ($attempt -eq 0 -and (Test-Path -LiteralPath $lockPath)) {
-        try {
-          $age = (Get-Date) - (Get-Item -LiteralPath $lockPath).LastWriteTime
-          if ($age.TotalMinutes -gt 30) {
-            Write-Host '[install] 发现过期安装锁（>30 分钟），按 stale 处理并重试一次'
-            Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
-            continue
-          }
-        } catch { }
-      }
-      Stop-WithCode 2 "另一个安装/卸载正在进行（锁：$lockPath）。请等它结束后重试。"
-    }
-  }
-  Stop-WithCode 2 "无法获取安装锁：$lockPath"
-}
-
-function Move-Directory([string]$from, [string]$to) {
-  if ([System.IO.Directory]::Exists($from)) {
-    [System.IO.Directory]::Move($from, $to)
-  }
-}
-
-function Copy-PreservedData([string]$fromInstall, [string]$toStage) {
-  if (-not (Test-Path -LiteralPath $fromInstall)) { return }
-  $files = @('live2d-ai.toml', '.env', 'mods.json', 'model_registry.json')
-  foreach ($name in $files) {
-    $src = Join-Path $fromInstall $name
-    if (Test-Path -LiteralPath $src) {
-      Copy-Item -LiteralPath $src -Destination (Join-Path $toStage $name) -Force
-    }
-  }
-  $dirs = @('assets\models', 'mods-packages', 'logs', 'home')
-  foreach ($rel in $dirs) {
-    $src = Join-Path $fromInstall $rel
-    if (Test-Path -LiteralPath $src) {
-      $dst = Join-Path $toStage $rel
-      if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
-      # 合并而不是整目录复制：目标目录已存在时 Copy-Item dir dst 会复制成 dstdir。
-      Get-ChildItem -LiteralPath $src -Force | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination $dst -Recurse -Force
-      }
-    }
-  }
-}
-
-function Create-Shortcut([string]$target, [string]$workingDir, [string]$desktop) {
-  $lnk = Join-Path $desktop 'Live2D-Ai.lnk'
+function Set-InstallShortcut([string]$path, [string]$target, [string]$workingDirectory) {
+  New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
+  Assert-PlainPath $path
   $shell = New-Object -ComObject WScript.Shell
-  $shortcut = $shell.CreateShortcut($lnk)
+  $shortcut = $shell.CreateShortcut($path)
+  if ($shortcut.TargetPath -and -not [string]::Equals($shortcut.TargetPath, $target, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "已有同名快捷方式指向另一个安装目录：$path"
+  }
   $shortcut.TargetPath = $target
-  $shortcut.WorkingDirectory = $workingDir
-  $shortcut.Description = 'Live2D-Ai'
+  $shortcut.WorkingDirectory = $workingDirectory
   $shortcut.Save()
-  if (-not (Test-Path -LiteralPath $lnk)) { throw "快捷方式未生成：$lnk" }
-  return $lnk
 }
 
 try {
-  $source = Resolve-FullPath $SourceDir
-  if (-not (Test-Path -LiteralPath $source)) { Stop-WithCode 2 "SourceDir 不存在：$source" }
-  $install = Resolve-FullPath $InstallDir
-  if (-not $install) { $install = Join-Path $env:LOCALAPPDATA 'Live2D-Ai' }
-  $parent = Split-Path -Parent $install
-  if (-not $parent) { Stop-WithCode 2 "InstallDir 非法：$install" }
-  if (-not $DesktopDir) {
-    $DesktopDir = [Environment]::GetFolderPath('Desktop')
-  }
-  $desktop = Resolve-FullPath $DesktopDir
-
-  Write-Step "校验 payload：$source"
-  $manifest = Test-Payload $source
-  $version = [string]$manifest.version
-  Write-Step "payload 校验通过：$([string]$manifest.product) $version ($($manifest.files.Count) 个文件)"
-
-  $running = @(Get-InstallProcesses $install)
-  if ($running.Count -gt 0) {
-    $list = ($running | ForEach-Object { "$($_.Name)(PID $($_.Id))" }) -join '、'
-    if (-not $ForceStop) {
-      Stop-WithCode 3 "安装目录下仍有进程在运行：$list。请先关闭启动器/会话窗口；或重新运行并加 -ForceStop。"
-    }
-    Write-Step "结束运行中的进程：$list"
-    foreach ($p in $running) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
-    $deadline = (Get-Date).AddSeconds(8)
-    do {
-      Start-Sleep -Milliseconds 200
-      $still = @(Get-InstallProcesses $install)
-    } until ($still.Count -eq 0 -or (Get-Date) -gt $deadline)
-    if ($still.Count -gt 0) { Stop-WithCode 3 "进程未能结束：$(($still | ForEach-Object { $_.Id }) -join ',')。请手动关闭后重试。" }
-  }
-
-  $lockPath = "$install.install.lock"
-  $LockStream = Acquire-Lock $lockPath ("install " + $PID)
+  try {
+    if (-not $SourceDir) { $SourceDir = $PSScriptRoot }
+    $source = Get-LocalFullPath $SourceDir
+    if (-not $InstallDir) { $InstallDir = Join-Path $env:LOCALAPPDATA 'Live2D-Ai' }
+    $install = Get-LocalFullPath $InstallDir
+    $parent = Split-Path -Parent $install
+    Assert-SeparateDirectories $source $install
+    Assert-PlainPath $source
+    Assert-PlainPath $install
+    $manifest = Read-Payload $source
+    if (Test-Path -LiteralPath $install) { Assert-ManagedInstall $install -AllowLegacy }
+  } catch { Stop-Install 2 $_.Exception.Message }
 
   if ($DryRun) {
-    Write-Step "[DryRun] 计划："
-    Write-Host "  源        : $source"
-    Write-Host "  安装目录  : $install"
-    Write-Host "  版本      : $version"
-    Write-Host "  快捷方式  : $(if ($NoShortcut) { '不创建' } else { Join-Path $desktop 'Live2D-Ai.lnk' })"
-    Write-Host "  备份      : $(if (Test-Path -LiteralPath $install) { '会保留为 ' + $install + '.backup-<ts>' } else { '（全新安装，无旧目录）' })"
+    Write-Host "[install] 预览：$($manifest.version)；$source → $install；不会停止进程、加锁或写入文件。"
     exit 0
   }
 
-  if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-  $StageRoot = Join-Path $parent ('.live2d-ai-stage-' + [guid]::NewGuid().ToString('N').Substring(0, 10))
-  New-Item -ItemType Directory -Path $StageRoot -Force | Out-Null
-  Write-Step "暂存：$StageRoot"
-  Get-ChildItem -LiteralPath $source -Force | Where-Object {
-    $_.Name -notin @('install.ps1', 'install-and-launch.cmd', 'uninstall.ps1')
-  } | ForEach-Object {
-    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $StageRoot $_.Name) -Recurse -Force
-  }
+  try {
+    New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    $lock = Open-InstallLock $install
+    if (Test-Path -LiteralPath $install) { Assert-ManagedInstall $install -AllowLegacy }
+  } catch { Stop-Install 2 "无法打开安装事务：$($_.Exception.Message)" }
+  try { Stop-InstallProcesses $install -ForceStop:$ForceStop }
+  catch { Stop-Install 3 $_.Exception.Message }
 
-  # 暂存后再按 manifest 校验一次（防复制损坏）。
-  Write-Step '复验暂存文件'
-  $stageBad = @()
+  $stage = Join-Path $parent ('.live2d-ai-stage-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $stage | Out-Null
   foreach ($entry in $manifest.files) {
-    $rel = ([string]$entry.path) -replace '/', '\'
-    $file = Join-Path $StageRoot $rel
-    if (-not (Test-Path -LiteralPath $file)) { $stageBad += "缺 $rel"; continue }
-    if ($entry.sha256 -and (Get-Sha256 $file) -ne ([string]$entry.sha256).ToLowerInvariant()) { $stageBad += "哈希不符 $rel" }
+    $target = Join-Path $stage $entry.path
+    New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $source $entry.path) -Destination $target
+    Confirm-PayloadEntry $target $entry
   }
-  if ($stageBad.Count -gt 0) { Stop-WithCode 2 ("暂存校验失败：" + (($stageBad | Select-Object -First 5) -join '；')) }
-
-  if (Test-Path -LiteralPath $install) {
-    Write-Step '迁移用户数据（升级不覆盖 .env/配置/模型/功能包/日志）'
-    Copy-PreservedData $install $StageRoot
-  }
-
-  $installInfo = [ordered]@{
-    product      = [string]$manifest.product
-    version      = $version
-    variant      = [string]$manifest.variant
+  Copy-Item -LiteralPath (Join-Path $source 'pack-manifest.json') -Destination $stage
+  if (Test-Path -LiteralPath $install) { Copy-InstallUserData $install $stage }
+  [ordered]@{
+    product = $Live2DProduct
+    version = [string]$manifest.version
+    variant = [string]$manifest.variant
     installed_at = (Get-Date).ToUniversalTime().ToString('o')
-    manifest     = 'pack-manifest.json'
-  }
-  $installInfo | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $StageRoot '.install-info.json') -Encoding UTF8
+    manifest = 'pack-manifest.json'
+    install_root = $install
+  } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage '.install-info.json') -Encoding UTF8
 
+  # Check again after copying in case the application restarted while files were staged.
+  try { Stop-InstallProcesses $install }
+  catch { Stop-Install 3 $_.Exception.Message }
   try {
     if (Test-Path -LiteralPath $install) {
-      $BackupPath = $install + '.backup-' + (Get-Date).ToString('yyyyMMdd-HHmmss')
-      Write-Step "备份旧目录：$BackupPath"
-      Move-Directory $install $BackupPath
+      $backup = $install + '.backup-' + (Get-Date).ToString('yyyyMMdd-HHmmssfff')
+      [IO.Directory]::Move($install, $backup)
     }
-    Write-Step "提交新目录：$install"
-    Move-Directory $StageRoot $install
-    $StageRoot = ''
+    [IO.Directory]::Move($stage, $install)
+    $stage = ''
   } catch {
-    $message = $_.Exception.Message
-    Write-Host "[install] 事务失败，开始回滚：$message" -ForegroundColor Red
-    try {
-      if ((Test-Path -LiteralPath $BackupPath) -and -not (Test-Path -LiteralPath $install)) {
-        Move-Directory $BackupPath $install
-      }
-    } catch {
-      Write-Host "[install] 回滚失败：$($_.Exception.Message)（旧目录在 $BackupPath）" -ForegroundColor Red
-      exit 6
+    $failure = $_.Exception.Message
+    if ($backup -and (Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $install)) {
+      try { [IO.Directory]::Move($backup, $install) }
+      catch { Stop-Install 6 "无法恢复旧安装，请保留备份 $backup。$($_.Exception.Message)" }
     }
-    Stop-WithCode 5 "安装失败，已回滚旧目录。原因：$message"
+    Stop-Install 5 "无法切换安装目录：$failure"
   }
 
-  $shortcutError = ''
+  $launcher = Join-Path $install 'live2d-ai-launcher.exe'
+  $shortcutFailures = @()
   if (-not $NoShortcut) {
-    try {
-      if (-not (Test-Path -LiteralPath $desktop)) { New-Item -ItemType Directory -Path $desktop -Force | Out-Null }
-      $lnk = Create-Shortcut (Join-Path $install 'live2d-ai-launcher.exe') $install $desktop
-      Write-Step "快捷方式：$lnk"
-    } catch {
-      $shortcutError = $_.Exception.Message
-    }
+    if (-not $DesktopDir) { $DesktopDir = [Environment]::GetFolderPath('Desktop') }
+    if (-not $StartMenuDir) { $StartMenuDir = [Environment]::GetFolderPath('Programs') }
+    try { Set-InstallShortcut (Join-Path $DesktopDir 'Live2D-Ai.lnk') $launcher $install }
+    catch { $shortcutFailures += $_.Exception.Message }
+    try { Set-InstallShortcut (Get-MaintenanceShortcutPath $StartMenuDir) (Join-Path $install 'uninstall.cmd') $env:TEMP }
+    catch { $shortcutFailures += $_.Exception.Message }
   }
 
+  # Startup is separate from the committed installation. Other maintenance can proceed.
+  $lock.Dispose()
+  $lock = $null
+  Write-Host "[install] 安装完成：$install"
+  if ($backup) { Write-Host "[install] 旧版本备份：$backup" }
+  $launchFailure = ''
   if (-not $NoLaunch) {
-    try {
-      Start-Process -FilePath (Join-Path $install 'live2d-ai-launcher.exe') -WorkingDirectory $install | Out-Null
-      Write-Step '已启动启动器'
-    } catch {
-      Write-Step "启动失败（安装已完成）：$($_.Exception.Message)"
-    }
+    try { Start-Process -FilePath $launcher -WorkingDirectory $install | Out-Null }
+    catch { $launchFailure = $_.Exception.Message }
   }
-
-  Write-Step "安装完成：$install（$version）"
-  if ($BackupPath) { Write-Step "旧版本备份：$BackupPath（确认新版本正常后可自行删除）" }
-  if ($shortcutError) {
-    Write-Host "[install] 已安装，但创建桌面快捷方式失败：$shortcutError" -ForegroundColor Yellow
-    Write-Host "[install] 可手动把 $install\live2d-ai-launcher.exe 发到桌面快捷方式。" -ForegroundColor Yellow
-    exit 4
+  foreach ($message in $shortcutFailures) { Write-Warning "已安装，快捷方式未创建：$message" }
+  if ($launchFailure) {
+    Write-Warning "已安装，请手动双击 $launcher。启动失败：$launchFailure"
+    exit 7
   }
+  if ($shortcutFailures.Count -gt 0) { exit 4 }
   exit 0
 } catch {
-  $message = $_.Exception.Message
-  Write-Host "[install] 未预期失败：$message" -ForegroundColor Red
-  exit 6
+  Stop-Install 6 $_.Exception.Message
 } finally {
-  if ($LockStream) {
-    try { $LockStream.Dispose() } catch { }
-    Remove-Item -LiteralPath "$install.install.lock" -Force -ErrorAction SilentlyContinue
+  if ($stage -and (Test-Path -LiteralPath $stage)) {
+    Assert-PlainPath $stage
+    $null = Get-PlainTreeFiles $stage
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
   }
-  if ($StageRoot -and (Test-Path -LiteralPath $StageRoot)) {
-    Remove-Item -LiteralPath $StageRoot -Recurse -Force -ErrorAction SilentlyContinue
-  }
+  if ($lock) { $lock.Dispose() }
 }

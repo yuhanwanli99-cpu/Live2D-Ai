@@ -17,7 +17,7 @@
 | AI-Vtuber 对照（导演层讨论） | `docs/research/调研结果-AI-Vtuber对照-2026-10-07.md` | 2026-10-07；只借鉴行为，不复制 GPL 源码 |
 | 导演层同类对照（N.E.K.O. + 12 项目） | `docs/research/调研结果-导演层同类对照-2026-10-07.md` | 2026-10-07；N.E.K.O. 快照 `a3c82b5a`；判据/证据纪律见文内 |
 | 本项目工程 / 底座定位评估 | `docs/research/评估-底座定位-Grok-2026-10-12.md` | **权威稿**：Grok 4.7，2026-10-12 22:48 CST。并行稿 `评估-底座定位与工程质量-2026-10-12.md`（deepseek-v4.1-flash，同日 22:45）冲突时改并行稿。**非契约真源** |
-| **当前产品路线 / 任务板 / 验收** | [原生启动器、原生会话与外置 Mod](versions/0.8.md) | 2026-11-27 维护者确认；当前是 0.8.0-rc.5 收口候选（分支 `rc6/blockers`）。真机验收清单：[packaging/windows/ACCEPTANCE-WIN11-x64.md](../packaging/windows/ACCEPTANCE-WIN11-x64.md)。Web 已停发（见 0.8.md 末节）。 |
+| **当前产品路线 / 任务板 / 验收** | [原生启动器、原生会话与外置 Mod](versions/0.8.md) | 2026-11-27 维护者确认；当前是 0.8.0-rc.6 原生候选（分支 `delivery/windows-native`）。真机验收清单：[packaging/windows/ACCEPTANCE-WIN11-x64.md](../packaging/windows/ACCEPTANCE-WIN11-x64.md)。Web 已停发（见 0.8.md 末节）。 |
 | **0.3.9 核心边界复位（计划 / 发布说明）** | [`PLAN-0.3.9-core-boundary-2026-10-19.md`](plans/PLAN-0.3.9-core-boundary-2026-10-19.md) · [`v0.3.9-rc.4.md`](releases/v0.3.9-rc.4.md) | 2026-10-19；A2A 拆出核心进第二仓 Mod `a2a`（缺省停用，工厂 6 → 7），设置收成「云端 / 本地 + 二级字段」，旧 toml 仍能加载 |
 | **0.3.10 标红 / 声明 / 皮套分发（计划 / 发布说明）** | [`PLAN-0.3.10-red-docs-statement-2026-10-19.md`](plans/PLAN-0.3.10-red-docs-statement-2026-10-19.md) · [`v0.3.10-rc.3.md`](releases/v0.3.10-rc.3.md) | 2026-10-19；两处标红恢复全绿（`dart-800` 归零、pytest 12 passed）、声明收成单一 AGPL-3.0、皮套入库≠仓库分发、活文档对齐；`0.4.0` 未开始 |
 | **主仓只留核心 / 一 Mod 一本地仓库（执行单）** | [`PLAN-main-core-mod-repos-2026-10-19.md`](plans/PLAN-main-core-mod-repos-2026-10-19.md) · 公开地址见 [`CURRENT.md`](architecture/CURRENT.md) §8 | 2026-10-19；主仓不依赖任何 Mod 实现、工厂 0、缺省 manifest 空；七个公开仓库的 `main` 已推 |
@@ -36,7 +36,7 @@
 | 已**删除** Mod（local-llm / wallpaper / pet-desktop） | `docs/architecture/ARCHIVED-mods.md` | §1.4/§2.4/§3.1 删除记录（W2-A，2026-10-01）；**禁止挂回** |
 | TTS 是核心（不是 Mod） | `docs/architecture/tts-is-core.md` | 2026-10-19：`[tts]` 那跳出声仍是核心，可以是云端 API。拉起 Melo 的 `local-tts-melo` 是 Mod。以 CURRENT §1 为准 |
 | 渲染算法 / 纹理档位 | `docs/architecture/renderer-*.md`、`mask-*.md` | |
-| 逐版发布说明 | **`docs/versions/0.8.md`（当前 0.8.0-rc.5 收口候选；上一版 0.7，`docs/versions/0.7.md` §7 为 v0.7.0-rc.1）**、`docs/releases/v0.3.1.md`、`v0.2.7.md`、`v0.2.6-rc.1.md`、`v0.2.5-rc.1.md`、`v0.2.4-rc.1.md`、`v0.2.3-rc.2.md`、`v0.2.3-rc.1.md`、`v0.2.2.md`、`v0.2.1-rc.1.md`、`docs/releases/v0.2.0*.md`（更早） | 版本四处以源码为准 |
+| 逐版发布说明 | **`docs/versions/0.8.md`（当前 0.8.0-rc.6 原生候选；上一版 0.7，`docs/versions/0.7.md` §7 为 v0.7.0-rc.1）**、`docs/releases/v0.3.1.md`、`v0.2.7.md`、`v0.2.6-rc.1.md`、`v0.2.5-rc.1.md`、`v0.2.4-rc.1.md`、`v0.2.3-rc.2.md`、`v0.2.3-rc.1.md`、`v0.2.2.md`、`v0.2.1-rc.1.md`、`docs/releases/v0.2.0*.md`（更早） | 版本四处以源码为准 |
 | 2026-10-07 任务账（历史） | **已移出工作树**（2026-10-17 rc2）——取回见 [REMOVED-docs-index-2026-10-06.md](REMOVED-docs-index-2026-10-06.md) §8 | T1–T9 已收口；现行计划见上文 3.0 行 |
 | **D1 休眠资产裁决 + 红线修订（W2）** | `docs/audit/2026-10-01-debloat/W2/D1-IMPACT-BRIEF.md` | 删/移边界、5 处主链触点、**红线修订 1/2**；`W2-A` = `d140604f`、`W2-B` = `03765bd3`（**两段均已执行**，见下 §3「结构性变更」） |
 | **0.2.0 阶段报告（欠账 / 事故 / 口径更正）** | `docs/audit/2026-10-01-debloat/PHASE-REPORT-0.2.0.md` | 与发布说明互指；**已入库**（`e8da68c0`，与发布说明同一次提交） |

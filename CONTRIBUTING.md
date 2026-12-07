@@ -42,7 +42,7 @@ docs 预算基线 45,071 > 45,000。**修复前不得宣称全绿**，也不得�
 ```bash
 cargo build -p live2d-ai-desktop --release --target x86_64-pc-windows-gnu
 cd shell/flutter && flutter build windows --release -t lib/launcher_main.dart
-pwsh scripts/pack-native-windows.ps1 -Version 0.8.0-rc.5 -Variant noskin -HostExe <host.exe> \
+pwsh scripts/pack-native-windows.ps1 -Version 0.8.0-rc.6 -Variant noskin -HostExe <host.exe> \
   -LauncherDir shell/flutter/build/windows/x64/runner/Release -OutDir build/native/out \
   -RustcVersion 1.98.1 -FlutterVersion 3.50.1 -SourceHost <sha> -SourceLauncher <sha> -Python py -BuildSetup
 pwsh scripts/test-install-transaction.ps1 -PayloadDir <payload>

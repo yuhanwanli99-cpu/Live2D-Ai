@@ -69,6 +69,7 @@ ALLOW_MODEL_ASSET_FILES = frozenset({"assets/models/README.txt", "assets/models/
 # 运行库白名单说明（只用于 manifest 的 runtime_components 字段，不强制校验文件）。
 RUNTIME_COMPONENTS = (
     "flutter_windows.dll",
+    "file_selector_windows_plugin.dll",
     "msvcp140.dll",
     "msvcp140_1.dll",
     "msvcp140_2.dll",

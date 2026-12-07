@@ -1,6 +1,6 @@
 # Live2D-Ai
 
-**0.8.0-rc.5 收口候选（未发布）** — 面向 **Windows 11 x64** 的本地优先 **Live2D 皮套 ↔ AI 对话**接入服务。
+**0.8.0-rc.6 收口候选（未发布）** — 面向 **Windows 11 x64** 的本地优先 **Live2D 皮套 ↔ AI 对话**接入服务。
 
 实际发行形态是 **Windows 原生启动器 + 会话窗口 + 无窗宿主**；产品核心仍是三块，其余都在 Mod 边界后面：
 
@@ -14,7 +14,7 @@
 0.8 起 Web（`--web`、`/app/`）**不再是发布形态**，路由只为过渡保留（见 [docs/versions/0.8.md](docs/versions/0.8.md)）。
 
 
-出厂不设人设。不绑定任何单一模型；出厂带白模型（条约见 [`assets/models/bai/MODEL_LICENSE.md`](assets/models/bai/MODEL_LICENSE.md)，**不是**作者授权再分发）。其余模型由你合法取得后自行导入，只留在本机模型库，不写入仓库。
+出厂不设人设。基础发行包不含任何模型；源码仓有白模开发样例（条约见 [`assets/models/bai/MODEL_LICENSE.md`](assets/models/bai/MODEL_LICENSE.md)，**不是**作者授权再分发）。其余模型由你合法取得后自行导入，只留在本机模型库，不写入仓库。
 
 克隆主仓、填好 `[llm]` / `[tts]` 就能编译并跑，不需要旁边再克隆 Mod。云端 TTS 也不需要本机 Melo。
 
@@ -77,7 +77,7 @@
 
 发布形态是 `scripts/pack-native-windows.ps1` 产出的 **Windows 11 x64 原生包**（便携 ZIP + 可选 setup.exe）。
 先核对 `SHA256SUMS.txt`，解压后双击 `live2d-ai-launcher.exe`；启动器负责拉起无窗宿主。
-包**未签名**，SmartScreen 可能提示；包内**不含任何皮套模型**，请自行合法取得后在 设置 → 模型库 导入。
+包**未签名**，SmartScreen 可能提示；包内**不含任何皮套模型**，请自行合法取得并解压，打开会话后在「皮套库」选择 `.model3.json` 导入并使用。已导入的皮套可就地切换。桌宠等独立 Mod 通过启动器的「功能包」安装和管理。
 详见 [packaging/windows/README.txt](packaging/windows/README.txt) 与 [Win11 x64 验收清单](packaging/windows/ACCEPTANCE-WIN11-x64.md)。
 
 ### 从源码构建
@@ -90,7 +90,7 @@ cargo build -p live2d-ai-desktop --release --target x86_64-pc-windows-gnu
 # 2) 启动器（Windows；入口必须是 launcher_main.dart）
 cd shell/flutter && flutter pub get && flutter build windows --release -t lib/launcher_main.dart
 # 3) 打包（加 -BuildSetup 出 setup.exe）
-pwsh scripts/pack-native-windows.ps1 -Version 0.8.0-rc.5 -Variant noskin \
+pwsh scripts/pack-native-windows.ps1 -Version 0.8.0-rc.6 -Variant noskin \
   -HostExe target/x86_64-pc-windows-gnu/release/live2d-ai-desktop.exe \
   -LauncherDir shell/flutter/build/windows/x64/runner/Release \
   -OutDir build/native/out -RustcVersion 1.98.1 -FlutterVersion 3.50.1 \
@@ -104,7 +104,7 @@ pwsh scripts/pack-native-windows.ps1 -Version 0.8.0-rc.5 -Variant noskin \
 无窗宿主仍保留少量开发参数；`--web` 仅为过渡 Web 路径保留，不是发布形态：
 
 ```bash
---web [--http-port P]   # 仅过渡：服务旧 /app/ Web UI
+--web [--http-port P]    # 启动宿主本地控制面与原生帧流，兼容旧 Web 路径
 ```
 
 原生第二壳已经不在构建里：`--chat` / `--window-smoke` / `--model-smoke` / `--pet-mode` / `--benchmark*` 都没有了。还在的工具项：
