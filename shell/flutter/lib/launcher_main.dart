@@ -18,7 +18,7 @@ import 'launcher/session_appearance.dart';
 import 'launcher/session_client.dart';
 import 'launcher/session_view.dart';
 
-/// 句柄活着，语义树才不会被收回。自动化和读屏都靠它找到「启动」。
+/// 句柄活着，语义树才不会被收回。自动化和读屏都靠它找到「开始对话」。
 SemanticsHandle? _semanticsKeepAlive;
 
 void main(List<String> args) {

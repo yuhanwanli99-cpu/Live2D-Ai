@@ -17,6 +17,52 @@ void main() {
       rig = _Rig();
     });
 
+    test('首次开始对话只启动一次，在就绪后才打开会话', () async {
+      final gate = Completer<StartedHost>();
+      rig.processes.gate = gate;
+      rig.ready.ok = true;
+      final pending = rig.controller.startConversation();
+      await _untilPhase(rig.controller, LauncherPhase.starting);
+      expect(rig.opened, 0);
+      expect(rig.controller.canStartConversation, isFalse);
+      await rig.controller.startConversation();
+
+      rig.processes.alive.add(7);
+      gate.complete(
+        const StartedHost(
+          pid: 7,
+          exePath: 'D:/app/live2d-ai-desktop.exe',
+          output: _emptyOutput,
+        ),
+      );
+      await pending;
+
+      expect(rig.processes.startCount, 1);
+      expect(rig.opened, 1);
+      expect(rig.controller.canStartConversation, isTrue);
+    });
+
+    test('已运行时接回同一个宿主并打开会话', () async {
+      rig.store.record = const InstanceRecord(
+        pid: 3,
+        port: 18080,
+        exePath: 'D:/app/live2d-ai-desktop.exe',
+      );
+      rig.processes.aliveWith(3, 'D:/app/live2d-ai-desktop.exe');
+      rig.ready.ok = true;
+      await rig.controller.startConversation();
+      expect(rig.processes.startCount, 0);
+      expect(rig.opened, 1);
+    });
+
+    test('宿主启动失败时保留提示，可重试且不会打开会话', () async {
+      rig.occupants.text = '端口已被占用';
+      await rig.controller.startConversation();
+      expect(rig.controller.snapshot.phase, LauncherPhase.portBusy);
+      expect(rig.opened, 0);
+      expect(rig.controller.canStartConversation, isTrue);
+    });
+
     test('打开时没有记录，停在未运行', () async {
       expect(rig.controller.snapshot.phase, LauncherPhase.idle);
       expect(rig.controller.snapshot.phaseLabel, '未运行');
@@ -329,6 +375,8 @@ Future<void> _untilPhase(LauncherController controller, LauncherPhase phase) {
 }
 
 class _Rig {
+  int opened = 0;
+
   _Rig() {
     controller = LauncherController(
       processes: processes,
@@ -336,6 +384,9 @@ class _Rig {
       occupants: occupants,
       store: store,
       locator: locator,
+      openSession: () async {
+        opened += 1;
+      },
       readyTimeout: const Duration(seconds: 3),
       now: clock.call,
       pause: () async {

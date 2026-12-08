@@ -16,11 +16,7 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           theme: buildAppTheme(),
-          home: LauncherView(
-            snapshot: snapshot,
-            onStart: () async {},
-            onStop: () async {},
-          ),
+          home: LauncherView(snapshot: snapshot, onStop: () async {}),
         ),
       );
       expect(find.text(snapshot.phaseLabel), findsOneWidget);
@@ -29,7 +25,7 @@ void main() {
 
   testWidgets('未运行可启动，占用可重试，就绪可停止', (WidgetTester tester) async {
     await _pump(tester, const LauncherSnapshot.notRunning());
-    expect(find.text('启动'), findsOneWidget);
+    expect(find.text('开始对话'), findsOneWidget);
     expect(find.text('停止'), findsNothing);
 
     await _pump(
@@ -40,7 +36,7 @@ void main() {
         message: '端口 18080 已被占用（pid 9，进程 other.exe）',
       ),
     );
-    expect(find.text('重试'), findsOneWidget);
+    expect(find.text('重试进入对话'), findsOneWidget);
     expect(find.text('端口占用'), findsOneWidget);
     expect(find.text('停止'), findsNothing);
 
@@ -54,8 +50,7 @@ void main() {
       ),
     );
     expect(find.text('停止'), findsOneWidget);
-    expect(find.text('打开会话'), findsNothing);
-    expect(find.text('启动'), findsNothing);
+    expect(find.widgetWithText(FilledButton, '开始对话'), findsOneWidget);
     expect(find.text('关闭本窗口不会停止宿主。'), findsOneWidget);
   });
 
@@ -71,15 +66,14 @@ void main() {
             port: 18080,
             message: '宿主已就绪',
           ),
-          onStart: () async {},
           onStop: () async {},
-          onOpenSession: () async {
+          onStartConversation: () async {
             opened += 1;
           },
         ),
       ),
     );
-    await tester.tap(find.text('打开会话'));
+    await tester.tap(find.text('开始对话'));
     await tester.pump();
     expect(opened, 1);
   });
@@ -89,11 +83,7 @@ Future<void> _pump(WidgetTester tester, LauncherSnapshot snapshot) {
   return tester.pumpWidget(
     MaterialApp(
       theme: buildAppTheme(),
-      home: LauncherView(
-        snapshot: snapshot,
-        onStart: () async {},
-        onStop: () async {},
-      ),
+      home: LauncherView(snapshot: snapshot, onStop: () async {}),
     ),
   );
 }

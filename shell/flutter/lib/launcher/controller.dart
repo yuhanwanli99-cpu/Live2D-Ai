@@ -97,6 +97,37 @@ class LauncherController {
     _emit(snapshot);
   }
 
+  bool get canStartConversation => !_op && openSession != null;
+
+  Future<void> startConversation() async {
+    final open = openSession;
+    if (_op || open == null) return;
+    _op = true;
+    final int generation = _generation;
+    _emit(snapshot);
+    try {
+      await _startBody(generation);
+      if (_generation == generation && snapshot.phase == LauncherPhase.ready) {
+        await open();
+      }
+    } catch (error) {
+      if (_generation == generation) {
+        _emit(
+          LauncherSnapshot(
+            phase: LauncherPhase.failed,
+            pid: snapshot.pid,
+            port: snapshot.port,
+            exePath: snapshot.exePath,
+            message: '无法打开对话：$error',
+          ),
+        );
+      }
+    } finally {
+      _op = false;
+      _emit(snapshot);
+    }
+  }
+
   Future<void> refresh() async {
     if (_op) return;
     _op = true;
@@ -104,6 +135,7 @@ class LauncherController {
       await _refreshBody();
     } finally {
       _op = false;
+      _emit(snapshot);
     }
   }
 

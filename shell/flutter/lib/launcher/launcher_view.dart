@@ -54,9 +54,10 @@ class _LauncherAppState extends State<LauncherApp> {
       home: Builder(
         builder: (BuildContext context) => LauncherView(
           snapshot: controller.snapshot,
-          onStart: controller.start,
+          onStartConversation: controller.canStartConversation
+              ? controller.startConversation
+              : null,
           onStop: controller.stop,
-          onOpenSession: controller.openSession,
           onManagePackages: controller.canManageFunctionPackages
               ? () async {
                   final installer = controller.createFunctionPackageInstaller();
@@ -75,9 +76,8 @@ class _LauncherAppState extends State<LauncherApp> {
 class LauncherView extends StatelessWidget {
   const LauncherView({
     required this.snapshot,
-    required this.onStart,
     required this.onStop,
-    this.onOpenSession,
+    this.onStartConversation,
     this.onInstallPackages,
     this.onManagePackages,
     this.installNotice,
@@ -85,9 +85,8 @@ class LauncherView extends StatelessWidget {
   });
 
   final LauncherSnapshot snapshot;
-  final Future<void> Function() onStart;
   final Future<void> Function() onStop;
-  final Future<void> Function()? onOpenSession;
+  final Future<void> Function()? onStartConversation;
   final Future<void> Function()? onInstallPackages;
   final Future<void> Function()? onManagePackages;
   final String? installNotice;
@@ -178,8 +177,11 @@ class LauncherView extends StatelessWidget {
                                     ),
                                   ),
                                 ),
-                                if (snapshot.port case final int port)
-                                  Text('端口 $port', style: text.bodySmall),
+                                if (failed && snapshot.port != null)
+                                  Text(
+                                    '端口 ${snapshot.port}',
+                                    style: text.bodySmall,
+                                  ),
                               ],
                             ),
                             const SizedBox(height: Space.s2),
@@ -204,23 +206,14 @@ class LauncherView extends StatelessWidget {
                               spacing: Space.s2,
                               runSpacing: Space.s2,
                               children: <Widget>[
-                                if (snapshot.canStart)
-                                  FilledButton.icon(
-                                    onPressed: () => unawaited(onStart()),
-                                    icon: const Icon(Icons.play_arrow_rounded),
-                                    label: Text(
-                                      snapshot.phase == LauncherPhase.idle
-                                          ? '启动'
-                                          : '重试',
-                                    ),
-                                  ),
-                                if (ready && onOpenSession != null)
-                                  FilledButton.icon(
-                                    onPressed: () =>
-                                        unawaited(onOpenSession!()),
-                                    icon: const Icon(Icons.chat_bubble_outline),
-                                    label: const Text('打开会话'),
-                                  ),
+                                FilledButton.icon(
+                                  onPressed:
+                                      starting || onStartConversation == null
+                                      ? null
+                                      : () => unawaited(onStartConversation!()),
+                                  icon: const Icon(Icons.chat_bubble_outline),
+                                  label: Text(failed ? '重试进入对话' : '开始对话'),
+                                ),
                                 if (snapshot.canStop)
                                   OutlinedButton(
                                     onPressed: () => unawaited(onStop()),

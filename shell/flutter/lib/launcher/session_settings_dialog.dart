@@ -316,6 +316,10 @@ class _SessionSettingsDialogState extends State<SessionSettingsDialog> {
           ],
         ),
       const SectionHeader(title: '对话服务'),
+      const InlineNotice(
+        message: '连接测试使用已保存的服务和凭据。修改后请先保存，再回来测试。',
+        dense: true,
+      ),
       _field(_llmBase, 'LLM base_url'),
       _field(_llmModel, 'LLM 模型'),
       SessionSettingsProbe(

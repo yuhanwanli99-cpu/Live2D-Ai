@@ -388,7 +388,6 @@ void main() {
             port: 18080,
             message: '宿主已就绪',
           ),
-          onStart: () async {},
           onStop: () async {},
           onInstallPackages: () async {
             taps += 1;
