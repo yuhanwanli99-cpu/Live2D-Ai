@@ -24,6 +24,37 @@ class SessionHistoryFile {
         : SessionHistoryFile(File('$directory/home/native-chat-history.json'));
   }
 
+  static Future<ChatSessionStore> readImport(File source) async {
+    final List<int> bytes = await source
+        .openRead(0, _maxBytes + 1)
+        .fold(<int>[], (List<int> all, List<int> chunk) => all..addAll(chunk));
+    if (bytes.length > _maxBytes) {
+      throw const FormatException('会话文件超过容量上限。');
+    }
+    final Object? data = jsonDecode(utf8.decode(bytes));
+    if (data is! Map ||
+        (data['version'] != kChatStoreVersion &&
+            data['version'] != kChatStoreLegacyVersion) ||
+        data['sessions'] is! List) {
+      throw const FormatException('请选择由 Live2D-Ai 导出的会话文件。');
+    }
+    final List<dynamic> raw = data['sessions'] as List<dynamic>;
+    final ChatSessionStore snapshot = ChatSessionStore.fromJson(data);
+    final Set<String> ids = <String>{};
+    if (snapshot.sessions.length != raw.length ||
+        snapshot.trimNotice != null ||
+        raw.any((Object? item) => item is! Map || item['messages'] is! List) ||
+        snapshot.sessions.asMap().entries.any(
+          (entry) =>
+              !ids.add(entry.value.id) ||
+              entry.value.messages.length !=
+                  (raw[entry.key]['messages'] as List).length,
+        )) {
+      throw const FormatException('会话文件含损坏、重复或超出上限的记录。');
+    }
+    return snapshot;
+  }
+
   Future<ChatSessionStore> load() async {
     if (!await file.exists() && !await _previous.exists()) {
       return ChatSessionStore.empty();
@@ -91,6 +122,13 @@ class SessionHistoryFile {
   }
 }
 
+class _HistoryImportLimit implements Exception {
+  const _HistoryImportLimit();
+
+  @override
+  String toString() => '导入后会话将超过 ${ChatSessionStore.maxSessions} 个，请先整理会话。';
+}
+
 extension SessionHistoryActions on SessionController {
   ChatSessionStore get sessions => _sessions;
   String? get historyNotice => _historyNotice;
@@ -130,6 +168,32 @@ extension SessionHistoryActions on SessionController {
       _historyUpdating = false;
       _notify();
     }
+  }
+
+  Future<int> importWebHistory(String path) async {
+    if (_historyFile == null) {
+      throw StateError('本机会话存档不可用。');
+    }
+    final ChatSessionStore incoming = await SessionHistoryFile.readImport(
+      File(path),
+    );
+    int imported = 0;
+    await _editHistory((ChatSessionStore store) {
+      final Set<String> known = {
+        for (final session in store.sessions) session.id,
+      };
+      final List<ChatSession> additions = incoming.sessions
+          .where((ChatSession session) => !known.contains(session.id))
+          .toList();
+      if (store.sessions.length + additions.length >
+          ChatSessionStore.maxSessions) {
+        throw const _HistoryImportLimit();
+      }
+      store.sessions.addAll(additions);
+      store.activeId ??= incoming.activeId ?? additions.firstOrNull?.id;
+      imported = additions.length;
+    }, syncHost: true);
+    return imported;
   }
 
   Future<void> createSession() => _editHistory((ChatSessionStore store) {
@@ -192,6 +256,8 @@ extension SessionHistoryActions on SessionController {
       if (syncHost && connected) {
         unawaited(settingsApi.setActiveSession(sessions.activeId));
       }
+    } on _HistoryImportLimit {
+      rethrow;
     } on Object {
       _historyNotice = '会话存档写入失败，尚未保存的内容只保留在本窗口';
       if (!preserveInMemory) throw const FileSystemException('会话存档写入失败');

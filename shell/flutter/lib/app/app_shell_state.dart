@@ -177,6 +177,7 @@ class AppShellState extends State<AppShell> {
     onRename: (String id, String title) =>
         widget.onRenameSession?.call(id, title),
     onDelete: (String id) => widget.onDeleteSession?.call(id),
+    onExport: widget.onExportSessions,
     // 会话存档的三条警告也带进浮层：用户正是在这里管理会话，
     // 「刚被裁掉的那条」必须在这一屏说得清。
     trimNotice: widget.sessionStore?.trimNotice,

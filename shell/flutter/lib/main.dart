@@ -319,7 +319,6 @@ class _ShellRootState extends State<ShellRoot> {
   bool _modelSwapFailed = false;
   List<ModInfo> _mods = const <ModInfo>[];
 
-
   List<LogLine> _logs = const <LogLine>[];
   String? _logsError;
   Map<String, Object?> _status = const <String, Object?>{};
@@ -497,7 +496,6 @@ class _ShellRootState extends State<ShellRoot> {
     _disposeShell();
     super.dispose();
   }
-
 
   /// 连通性自检：结果**内联在字段下方**（不用 toast，一闪而过看不清）。
   ///
@@ -769,6 +767,7 @@ class _ShellRootState extends State<ShellRoot> {
           onSelectSession: _chat.selectSession,
           onRenameSession: _chat.renameSession,
           onDeleteSession: _chat.deleteSession,
+          onExportSessions: () => downloadChatArchive(_chat.sessions),
           stageCorner: StageCornerControls(
             onZoom: (String dir) => unawaited(_zoom(dir)),
             scaleFromAck: _stageScaleFromAck,

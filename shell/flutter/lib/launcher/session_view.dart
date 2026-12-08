@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -204,6 +205,28 @@ class _SessionBodyState extends State<SessionBody> {
     ),
   );
 
+  Future<void> _importWebHistory(BuildContext dialogContext) async {
+    final XFile? file = await openFile(
+      acceptedTypeGroups: const <XTypeGroup>[
+        XTypeGroup(label: 'Live2D-Ai 会话', extensions: <String>['json']),
+      ],
+    );
+    if (file == null || !dialogContext.mounted) return;
+    try {
+      final int added = await _client.importWebHistory(file.path);
+      if (!dialogContext.mounted || !mounted) return;
+      Navigator.pop(dialogContext);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(added == 0 ? '文件中的会话已存在。' : '已导入 $added 个会话。')),
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('$error')));
+      }
+    }
+  }
+
   Future<void> _openSessions() async {
     await showDialog<void>(
       context: context,
@@ -237,6 +260,12 @@ class _SessionBodyState extends State<SessionBody> {
                     alignment: WrapAlignment.end,
                     spacing: Space.s2,
                     children: <Widget>[
+                      TextButton(
+                        onPressed: _client.busy || _client.historyUpdating
+                            ? null
+                            : () => unawaited(_importWebHistory(dialogContext)),
+                        child: const Text('导入 Web 会话'),
+                      ),
                       TextButton(
                         onPressed: _client.transcript.isEmpty
                             ? null

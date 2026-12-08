@@ -29,8 +29,7 @@ import 'theme.dart';
 ///    所以「换会话 = 换上下文」是真的，「跨设备还记得」是假的。
 ///
 /// 与 `chat/chat_session.dart` 的模型说明同源，放在 UI 侧只因为它是**给人看的文案**。
-const String kSessionsAreLocalNote =
-    '这些会话只存在本机；每轮会把本会话最近几轮一起发给模型，换会话就是换上下文。';
+const String kSessionsAreLocalNote = '这些会话只存在本机；每轮会把本会话最近几轮一起发给模型，换会话就是换上下文。';
 
 /// 打开会话浮层。
 ///
@@ -51,6 +50,7 @@ Future<void> showSessionSheet({
   required ValueChanged<String> onSelect,
   required void Function(String id, String title) onRename,
   required ValueChanged<String> onDelete,
+  VoidCallback? onExport,
 
   /// 存档裁剪提示（`ChatSessionStore.trimNotice`，#8）。
   String? trimNotice,
@@ -81,6 +81,7 @@ Future<void> showSessionSheet({
           onSelect: onSelect,
           onRename: onRename,
           onDelete: onDelete,
+          onExport: onExport,
           trimNotice: trimNotice,
           loadWarning: loadWarning,
           saveFailed: saveFailed,
@@ -103,6 +104,7 @@ class SessionSheet extends StatefulWidget {
     required this.onRename,
     required this.onDelete,
     this.onClose,
+    this.onExport,
     this.trimNotice,
     this.loadWarning,
     this.saveFailed = false,
@@ -117,6 +119,7 @@ class SessionSheet extends StatefulWidget {
   final ValueChanged<String> onSelect;
   final void Function(String id, String title) onRename;
   final ValueChanged<String> onDelete;
+  final VoidCallback? onExport;
 
   /// 选中/新建之后关闭浮层；`null` 时不自关（测试里用）。
   final VoidCallback? onClose;
@@ -221,6 +224,11 @@ class _SessionSheetState extends State<SessionSheet> {
           child: Row(
             children: <Widget>[
               Expanded(child: Text('会话', style: theme.textTheme.titleSmall)),
+              if (widget.onExport != null)
+                TextButton(
+                  onPressed: widget.sessions.isEmpty ? null : widget.onExport,
+                  child: const Text('导出会话'),
+                ),
               // 文字按钮（用户裁决「尽量少用图片用文字做按钮」）。
               TextButton(
                 onPressed: () {

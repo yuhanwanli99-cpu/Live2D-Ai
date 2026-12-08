@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:live2d_ai_shell/chat/chat_message.dart';
+import 'package:live2d_ai_shell/chat/chat_session.dart';
 import 'package:live2d_ai_shell/launcher/session_client.dart';
 
 void main() {
@@ -89,6 +90,85 @@ void main() {
     });
     expect(await session.waitForTurn(const Duration(seconds: 1)), isTrue);
   }
+
+  test('导入 Web 历史，重开后可读取且重复导入不会覆盖', () async {
+    final SessionController desktop = await controller();
+    await complete(desktop, '本机问', '本机答');
+    final String desktopId = desktop.sessions.activeId!;
+    final DateTime created = DateTime.utc(2026, 12, 8);
+    final ChatSession web = ChatSession(
+      id: 'web-chat',
+      title: '网页历史',
+      createdAt: created,
+      updatedAt: created,
+      messages: <ChatMessage>[
+        ChatMessage(role: ChatRole.user, text: '网页问'),
+        ChatMessage(role: ChatRole.assistant, text: '网页答'),
+      ],
+    );
+    final File archive = File('${directory.path}/web.json');
+    await archive.writeAsString(
+      jsonEncode(
+        ChatSessionStore(
+          sessions: <ChatSession>[web],
+          activeId: web.id,
+        ).toJson(),
+      ),
+    );
+
+    expect(await desktop.importWebHistory(archive.path), 1);
+    expect(desktop.sessions.activeId, desktopId);
+    await desktop.selectSession(web.id);
+    await desktop.renameSession(web.id, '桌面已重命名');
+    expect(await desktop.importWebHistory(archive.path), 0);
+
+    final SessionController reopened = await controller();
+    expect(reopened.sessions.sessions, hasLength(2));
+    expect(reopened.sessions.active?.title, '桌面已重命名');
+    expect(reopened.history.map((turn) => turn.text), ['网页问', '网页答']);
+  });
+
+  test('损坏的导入文件不会更改原生存档', () async {
+    final SessionController desktop = await controller();
+    await complete(desktop, '本机问', '本机答');
+    final String original = await storage.file.readAsString();
+    final File archive = File('${directory.path}/web.json');
+    await archive.writeAsString(
+      '{"version":2,"sessions":[{"id":"bad","messages":[42]}]}',
+    );
+
+    await expectLater(
+      desktop.importWebHistory(archive.path),
+      throwsFormatException,
+    );
+    expect(await storage.file.readAsString(), original);
+    expect(desktop.sessions.sessions, hasLength(1));
+  });
+
+  test('导入超过会话上限时保留现有存档', () async {
+    final SessionController desktop = await controller();
+    await complete(desktop, '本机问', '本机答');
+    final String original = await storage.file.readAsString();
+    final DateTime time = DateTime.utc(2026, 12, 8);
+    final File archive = File('${directory.path}/web.json');
+    await archive.writeAsString(
+      jsonEncode(
+        ChatSessionStore(
+          sessions: <ChatSession>[
+            for (int i = 0; i < ChatSessionStore.maxSessions; i++)
+              ChatSession(id: 'web-$i', createdAt: time, updatedAt: time),
+          ],
+        ).toJson(),
+      ),
+    );
+
+    await expectLater(
+      desktop.importWebHistory(archive.path),
+      throwsA(predicate((Object error) => error.toString().contains('超过'))),
+    );
+    expect(await storage.file.readAsString(), original);
+    expect(desktop.sessions.sessions, hasLength(1));
+  });
 
   test('可在原生窗口重新打开历史，使用独立的会话上下文', () async {
     final SessionController first = await controller();

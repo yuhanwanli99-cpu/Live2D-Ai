@@ -65,7 +65,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-
 import '../api/ws_status.dart';
 import '../chat/chat_message.dart';
 import '../design/background_item.dart';
@@ -154,6 +153,7 @@ class AppShell extends StatefulWidget {
     this.onSelectSession,
     this.onRenameSession,
     this.onDeleteSession,
+    this.onExportSessions,
     this.shortcuts = const AppShortcutCallbacks(isMacOS: false),
     this.announcement,
     this.modelName,
@@ -375,6 +375,7 @@ class AppShell extends StatefulWidget {
   final ValueChanged<String>? onSelectSession;
   final void Function(String id, String title)? onRenameSession;
   final ValueChanged<String>? onDeleteSession;
+  final VoidCallback? onExportSessions;
 
   /// 全局快捷键（规格 §9.3）。外壳只负责**挂上去**，动作由宿主给。
   final AppShortcutCallbacks shortcuts;

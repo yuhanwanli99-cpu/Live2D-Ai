@@ -19,6 +19,22 @@ import 'package:web/web.dart' as web;
 import '../chat/chat_session.dart';
 import '../settings/display_prefs.dart';
 
+void downloadChatArchive(ChatSessionStore store) {
+  final web.Blob archive = web.Blob(
+    <JSAny>[jsonEncode(store.toJson()).toJS].toJS,
+    web.BlobPropertyBag(type: 'application/json;charset=utf-8'),
+  );
+  final String url = web.URL.createObjectURL(archive);
+  try {
+    web.HTMLAnchorElement()
+      ..href = url
+      ..download = 'live2d-ai-web-chats.json'
+      ..click();
+  } finally {
+    Timer.run(() => web.URL.revokeObjectURL(url));
+  }
+}
+
 /// 本地显示偏好的存储键（localStorage）。
 const String kDisplayPrefsKey = 'live2d-ai.display-prefs';
 
