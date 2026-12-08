@@ -37,6 +37,7 @@ struct Timeline {
     spans: VecDeque<SentenceSpan>,
     /// 最近一次登记的 epoch；epoch 前进时清掉上一轮的区间。
     last_epoch: u64,
+    device_samples_per_second: u64,
 }
 
 fn timeline() -> &'static Mutex<Timeline> {
@@ -76,6 +77,12 @@ pub(crate) fn note_sentence_range(epoch: u64, sentence_seq: u64, start: u64, end
     } else if epoch < tl.last_epoch {
         return;
     }
+    if let Some(last) = tl.spans.back_mut()
+        && last.epoch == epoch && last.sentence_seq == sentence_seq && last.end == start
+    {
+        last.end = end;
+        return;
+    }
     tl.spans.push_back(SentenceSpan {
         start,
         end,
@@ -85,6 +92,10 @@ pub(crate) fn note_sentence_range(epoch: u64, sentence_seq: u64, start: u64, end
     while tl.spans.len() > MAX_SPANS {
         tl.spans.pop_front();
     }
+}
+
+pub(crate) fn set_device_samples_per_second(rate: u64) {
+    timeline().lock().unwrap_or_else(|e| e.into_inner()).device_samples_per_second = rate;
 }
 
 /// 当前正在播放的 (epoch, sentence_seq)；还没进入任何句子时为 None。
@@ -111,13 +122,15 @@ pub(crate) fn reset() {
 /// 诊断快照（/api/v1/render/state 用）。
 pub(crate) fn diag_json() -> serde_json::Value {
     let played = PLAYED_SAMPLES.load(Ordering::Relaxed);
-    let current = current_sentence();
+    let tl = timeline().lock().unwrap_or_else(|e| e.into_inner());
+    let current = tl.spans.iter().rev().find(|span| played >= span.start && played < span.end);
     serde_json::json!({
         "clock_live": clock_live(),
         "played_samples": played,
-        "current": current.map(|(epoch, sentence_seq)| serde_json::json!({
-            "epoch": epoch,
-            "sentence_seq": sentence_seq,
+        "current": current.map(|span| serde_json::json!({
+            "epoch": span.epoch,
+            "sentence_seq": span.sentence_seq,
+            "position_ms": (played - span.start).saturating_mul(1000) / tl.device_samples_per_second.max(1),
         })),
     })
 }

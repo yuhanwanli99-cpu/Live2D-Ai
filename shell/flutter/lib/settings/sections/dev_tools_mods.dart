@@ -18,6 +18,7 @@ class ModsSection extends StatelessWidget {
     this.onSaveConfig,
     this.onLoadState,
     this.onReload,
+    this.onInstallPackages,
     this.busyId,
     this.restartNotice,
     this.onDismissRestart,
@@ -89,6 +90,7 @@ class ModsSection extends StatelessWidget {
   final ModStateLoader? onLoadState;
 
   final Future<void> Function()? onReload;
+  final VoidCallback? onInstallPackages;
   final String? busyId;
 
   @override
@@ -105,6 +107,14 @@ class ModsSection extends StatelessWidget {
         // 标题跟导航枚举走（2026-10-08：`SettingsSection.mods.label` = 「扩展」）。
         // 底层仍是 Mod 边界，但那是架构词，不该当分区标题。
         const SectionHeader(title: '扩展'),
+        if (onInstallPackages != null)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton(
+              onPressed: onInstallPackages,
+              child: const Text('安装功能包'),
+            ),
+          ),
         // L1 基座：统一的「需重新点火 / 重启后生效」提示。常驻在本分区顶部，
         // 直到用户主动关掉——它回答的是「我重启了没有」，只有用户知道答案。
         if (restartNotice != null)
@@ -133,7 +143,7 @@ class ModsSection extends StatelessWidget {
           const AdminEmpty(
             icon: Icons.extension_outlined,
             title: '没有注册任何 Mod',
-            hint: 'Mod 通过 live2d-ai-mod-system 的 trait 注册中心接入。',
+            hint: '可以用上方按钮安装本地功能包。',
           )
         else
           for (final ModInfo m in visibleMods)

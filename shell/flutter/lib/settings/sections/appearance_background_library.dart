@@ -150,10 +150,26 @@ class _LibraryManagerState extends State<_LibraryManager> {
               dragHandle: _items > 1
                   ? ReorderableDragStartListener(
                       index: index,
-                      child: Icon(
-                        Icons.drag_indicator,
-                        size: 16,
-                        color: colors.contentFaint,
+                      child: PopupMenuButton<int>(
+                        tooltip: '调整背景顺序',
+                        icon: Icon(
+                          Icons.drag_indicator,
+                          size: 16,
+                          color: colors.contentFaint,
+                        ),
+                        onSelected: (target) => widget.onReorder(index, target),
+                        itemBuilder: (_) => [
+                          if (index > 0)
+                            PopupMenuItem(
+                              value: index - 1,
+                              child: const Text('上移'),
+                            ),
+                          if (index + 1 < _items)
+                            PopupMenuItem(
+                              value: index + 1,
+                              child: const Text('下移'),
+                            ),
+                        ],
                       ),
                     )
                   : null,
@@ -450,4 +466,3 @@ class _RowNotice extends StatelessWidget {
     ),
   );
 }
-

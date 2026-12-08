@@ -89,7 +89,7 @@ jobs:
         working-directory: shell/flutter
         shell: pwsh
         run: |
-          flutter test --no-pub test/launcher_view_test.dart test/launcher_state_test.dart test/session_view_product_test.dart test/session_window_matrix_test.dart test/session_client_test.dart test/session_history_test.dart test/session_appearance_test.dart test/session_settings_dialog_test.dart test/live2d_host_desktop_test.dart test/live2d_stage_notice_test.dart test/function_packages_test.dart
+          flutter test --no-pub test/launcher_state_test.dart test/app_shell_layout_test.dart test/session_client_test.dart test/session_history_test.dart test/live2d_host_desktop_test.dart test/live2d_stage_notice_test.dart test/function_packages_test.dart
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build launcher (Flutter Windows)

@@ -13,7 +13,7 @@ import 'host_port.dart';
 import 'instance_record.dart';
 import 'port_listen.dart';
 
-LauncherController buildDesktopController() {
+LauncherController buildDesktopController({int? requestedPort}) {
   final SiblingHostLocator locator = SiblingHostLocator();
   final String? exe = locator.findExeSync();
   final String? dir = chooseConfigDir(
@@ -23,7 +23,9 @@ LauncherController buildDesktopController() {
   );
   final InstanceStore store = dir == null
       ? UnavailableInstanceStore()
-      : FileInstanceStore(File(instanceFilePath(dir)));
+      : FileInstanceStore(File(requestedPort != null && requestedPort != defaultHostPort
+          ? '$dir/launcher-host-$requestedPort.json'
+          : instanceFilePath(dir)));
   FunctionPackageInstaller? createInstaller(int port) {
     final String? directory = FunctionPackageInstaller.exeDir();
     return directory == null
@@ -32,7 +34,7 @@ LauncherController buildDesktopController() {
   }
 
   late final LauncherController holder;
-  final int? configuredPort = int.tryParse(
+  final int? configuredPort = requestedPort ?? int.tryParse(
     Platform.environment['LIVE2D_AI_PORT'] ?? '',
   );
   holder = LauncherController(

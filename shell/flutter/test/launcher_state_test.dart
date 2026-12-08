@@ -343,18 +343,22 @@ void main() {
     });
   });
 
-  test('启动器源码不引用会话壳和浏览器库', () {
+  test('启动器复用完整界面且移除浏览器库', () {
     final List<File> files = <File>[
       ...Directory('lib/launcher').listSync().whereType<File>(),
       File('lib/launcher_main.dart'),
     ];
+    expect(
+      File("lib/launcher_main.dart").readAsStringSync(),
+      contains("Live2DShellApp("),
+    );
     expect(files, isNotEmpty);
     for (final File file in files) {
       final String text = file.readAsStringSync();
       expect(text.contains("import 'package:web"), isFalse, reason: file.path);
       expect(text.contains('dart:html'), isFalse, reason: file.path);
       expect(text.contains('live2d_host_web'), isFalse, reason: file.path);
-      expect(text.contains("import 'main.dart'"), isFalse, reason: file.path);
+      expect(text.contains('SessionApp('), isFalse, reason: file.path);
     }
   });
 }

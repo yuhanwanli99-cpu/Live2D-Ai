@@ -52,6 +52,12 @@
 library;
 
 import 'dart:async';
+import 'dart:io';
+import 'dart:ui' show AppExitType;
+import 'dart:convert';
+
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/services.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -61,13 +67,13 @@ import 'api/diagnostics_api.dart';
 import 'api/env_api.dart';
 import 'api/models_api.dart';
 import 'api/mods_api.dart';
-import 'api/playback_api.dart';
+import 'api/local_host_client.dart';
 import 'api/settings_models.dart';
 import 'api/voice_api.dart';
 import 'api/ws_client.dart';
 import 'app/app_shell.dart';
 import 'app/app_shortcuts.dart';
-import 'app/browser_io.dart';
+import 'app/desktop_io.dart';
 import 'app/shortcut_help_dialog.dart';
 import 'audio/audio_player.dart';
 import 'audio/epoch_gate.dart';
@@ -79,6 +85,9 @@ import 'chat/turn_liveness.dart';
 import 'data/background_hydration.dart';
 import 'data/background_reorder.dart';
 import 'data/background_store.dart';
+import 'data/chat_archive_file.dart';
+import 'launcher/function_packages.dart';
+import 'launcher/function_packages_dialog.dart';
 import 'design/background_item.dart';
 import 'design/tokens.dart';
 import 'live2d/action_scales_sync.dart';
@@ -117,6 +126,7 @@ import 'ui/theme.dart';
 
 part 'app/shell_admin.dart';
 part 'app/shell_chat.dart';
+part 'app/shell_history.dart';
 part 'app/shell_prefs.dart';
 part 'app/shell_settings.dart';
 part 'app/shell_settings_panes.dart';
@@ -126,11 +136,8 @@ part 'app/shell_section_wiring.dart';
 part 'app/shell_app_root.dart';
 part 'app/shell_lifecycle_wiring.dart';
 part 'app/shell_draft_wiring.dart';
-part 'app/shell_playback_wiring.dart';
 
-void main() {
-  runApp(const Live2DShellApp());
-}
+
 
 /// 应用根：Material 3 主题 + **本地显示偏好的持有者**。
 ///
@@ -160,21 +167,20 @@ class _ShellRootState extends State<ShellRoot> {
 
   late final ApiClient _api;
   late final WsClient _ws;
+  late final LocalHostClient _hostClient;
   late final AudioPlayer _audio;
+  late String _savedArchive;
+  Future<void> _archiveWrites = Future<void>.value();
   late final ChatController _chat;
 
   /// 播放忙闲的**静默**上报（0.3.14）：`POST /api/v1/playback`，失败不影响播放。
   /// 接线在 `app/shell_playback_wiring.dart`（main.dart 贴着 800 行硬棘轮）。
-  late final PlaybackApi _playbackApi;
-  late final PlaybackReporter _playbackReporter;
 
   /// 界面相位派生（WS 信号 + 渲染面状态 → `UiPhase`）。**纯逻辑，可单测。**
   final UiStateTracker _ui = UiStateTracker();
 
-  StreamSubscription<double>? _levelSubscription;
   StreamSubscription<WsStatus>? _statusSubscription;
   StreamSubscription<WsEvent>? _eventSubscription;
-  StreamSubscription<int?>? _sentenceCueSubscription;
   StreamSubscription<StageClockSample>? _stageClockSubscription;
 
   /// 渲染面事件 → **喂导演的日志文本**（协议 §7.3）。
@@ -527,6 +533,7 @@ class _ShellRootState extends State<ShellRoot> {
         _chat,
         _ui,
         _audio.unlockState,
+        _audio.pendingState,
         _settings,
         _voiceListen,
         // T2（2026-10-13）：Mod 表单草稿的脏 / 净决定底部操作条的可见性，
@@ -550,6 +557,9 @@ class _ShellRootState extends State<ShellRoot> {
         return AppShell(
           key: _shellKey,
           stage: Live2DStage(
+            desktopPort: widget.host.port,
+            transparentBackdrop: true,
+            allowDragZoom: _shownPrefs.allowDragZoom,
             key: _stageKey,
             // 激活过的模型（null = 渲染面默认模型）。传它是为了让 retry /
             // 重建 iframe 之后不只是「没换皮」，而是回到用户选的那个。
@@ -653,7 +663,7 @@ class _ShellRootState extends State<ShellRoot> {
           // 2026-11-16：不再走浏览器 Web Speech（那会把音频送到浏览器厂商的
           // 云端），也不再常驻等唤醒词 / 不再有 PTT——那条链随 `voice-input`
           // Mod 一起退休。
-          listenSupported: _voiceListen.supported,
+          listenSupported: true,
           listening: _voiceListen.listening,
           listenStatus: _voiceListen.statusLine,
           listenError: _voiceListen.error,
@@ -767,7 +777,8 @@ class _ShellRootState extends State<ShellRoot> {
           onSelectSession: _chat.selectSession,
           onRenameSession: _chat.renameSession,
           onDeleteSession: _chat.deleteSession,
-          onExportSessions: () => downloadChatArchive(_chat.sessions),
+          onExportSessions: _exportSessions,
+          onImportSessions: _importSessions,
           stageCorner: StageCornerControls(
             onZoom: (String dir) => unawaited(_zoom(dir)),
             scaleFromAck: _stageScaleFromAck,

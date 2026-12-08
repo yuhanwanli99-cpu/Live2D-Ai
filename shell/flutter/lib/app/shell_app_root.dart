@@ -1,7 +1,18 @@
 part of 'package:live2d_ai_shell/main.dart';
 
 class Live2DShellApp extends StatefulWidget {
-  const Live2DShellApp({super.key});
+  const Live2DShellApp({
+    required this.host,
+    required this.configDirectory,
+    required this.archive,
+    required this.sessions,
+    super.key,
+  });
+
+  final Uri host;
+  final String configDirectory;
+  final SessionHistoryFile archive;
+  final ChatSessionStore sessions;
 
   @override
   State<Live2DShellApp> createState() => _Live2DShellAppState();
@@ -20,7 +31,7 @@ class _Live2DShellAppState extends State<Live2DShellApp> {
   /// 内存库**，界面却说「已加进背景库」——下次启动那张图被判孤儿摘除。
   /// 故障面没有变：`put` 写不进去会返回 `false`，调用方照样如实转述。
   ///（`final`：**一次构造、一个实例**——水合不再换库，见上。）
-  final BackgroundStore _store = createBackgroundStore();
+  late final BackgroundStore _store = createBackgroundStore(widget.configDirectory);
 
   /// **水合这一次读**的兜底时限。
   ///
@@ -47,7 +58,7 @@ class _Live2DShellAppState extends State<Live2DShellApp> {
   void initState() {
     super.initState();
     // 读盘只在启动时一次：之后的每一次写都是 `_update` 的副作用。
-    _prefs = loadDisplayPrefs();
+    _prefs = loadDisplayPrefs(widget.configDirectory);
     unawaited(_hydrateBackgrounds());
   }
 
@@ -75,7 +86,7 @@ class _Live2DShellAppState extends State<Live2DShellApp> {
     // 搬了旧档（把大 base64 从 localStorage 挪进 IndexedDB）/ 摘掉了确认没有的
     // 孤儿就写回**合并后**的偏好（不是那份旧快照），否则那份 base64 会永远留在
     // 偏好里，下次启动再搬一次。
-    if (hydrated.migrated) saveDisplayPrefs(_prefs);
+    if (hydrated.migrated) saveDisplayPrefs(widget.configDirectory, _prefs);
   }
 
   Future<BackgroundHydration> _hydrateSafely(
@@ -106,7 +117,7 @@ class _Live2DShellAppState extends State<Live2DShellApp> {
   bool _update(DisplayPrefs next) {
     if (next == _prefs) return true;
     setState(() => _prefs = next);
-    return saveDisplayPrefs(next);
+    return saveDisplayPrefs(widget.configDirectory, next);
   }
 
   @override
@@ -120,6 +131,10 @@ class _Live2DShellAppState extends State<Live2DShellApp> {
       AppMaterial(uiTransparency: _prefs.uiTransparency),
     ),
     home: ShellRoot(
+      host: widget.host,
+      configDirectory: widget.configDirectory,
+      archive: widget.archive,
+      sessions: widget.sessions,
       prefs: _prefs,
       store: _store,
       backgroundHydrating: _backgroundHydrating,
@@ -131,6 +146,10 @@ class _Live2DShellAppState extends State<Live2DShellApp> {
 /// 组合根：持有全部长生命周期对象，把回调接到新外壳上。
 class ShellRoot extends StatefulWidget {
   const ShellRoot({
+    required this.host,
+    required this.configDirectory,
+    required this.archive,
+    required this.sessions,
     required this.prefs,
     required this.store,
     required this.backgroundHydrating,
@@ -139,6 +158,10 @@ class ShellRoot extends StatefulWidget {
   });
 
   /// 本地显示偏好（**由根持有**；见 `Live2DShellApp` 的说明）。
+  final Uri host;
+  final String configDirectory;
+  final SessionHistoryFile archive;
+  final ChatSessionStore sessions;
   final DisplayPrefs prefs;
 
   /// 背景图字节库（见 `data/background_store.dart`）。

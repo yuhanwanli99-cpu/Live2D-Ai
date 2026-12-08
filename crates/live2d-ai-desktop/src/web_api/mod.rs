@@ -118,6 +118,7 @@ pub mod models_routes;
 /// `GET /api/v1/mods` 与 `POST /api/v1/mods/{id}/{action}`。
 pub mod mods_routes;
 mod native_output;
+mod render_control;
 /// 0.4.6：**打包临时树专用**的宿主接线（七 Mod 静态链进 binary 时才编译）。
 /// 缺省提交不引用任何 Mod 实现，见 [`mod_front_routes`] 与 Cargo.toml 的
 /// `packed-mods` 特性说明。
@@ -233,6 +234,9 @@ pub enum RouteId {
     Playback,
     /// `GET/PATCH /api/v1/audio/output` (native device volume and mute).
     NativeOutput,
+    NativePlayback,
+    RenderControl,
+    RenderPreview,
     /// `GET /api/v1/logs`（dev_mode 门控；W3 任务）。
     LogsGet,
     /// `GET /api/v1/logs/levels`（dev_mode 门控；W3 任务）。
@@ -266,6 +270,9 @@ impl RouteId {
             Self::ChatStop => "chat.stop",
             Self::Playback => "playback",
             Self::NativeOutput => "audio.output",
+            Self::NativePlayback => "audio.playback",
+            Self::RenderControl => "render.control",
+            Self::RenderPreview => "render.preview",
             Self::LogsGet => "logs.get",
             Self::LogsLevels => "logs.levels",
             Self::Models => "models",
@@ -331,6 +338,12 @@ pub fn match_route(method: &Method, path: &str) -> RouteId {
         // 按既有口径落回 `NotImplemented`（与 `settings/test/*` 等 POST-only
         // 端点同款；不在路由表里单独写 405）。
         RouteId::Playback
+    } else if path == "/api/v1/audio/playback" && *method == Method::Get {
+        RouteId::NativePlayback
+    } else if path == "/api/v1/render/control" && *method == Method::Patch {
+        RouteId::RenderControl
+    } else if path == "/api/v1/render/preview" && *method == Method::Post {
+        RouteId::RenderPreview
     } else if path == "/api/v1/audio/output" && matches!(*method, Method::Get | Method::Patch) {
         RouteId::NativeOutput
     } else if path == "/api/v1/logs" && *method == Method::Get {

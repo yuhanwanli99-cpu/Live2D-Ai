@@ -7,8 +7,6 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:live2d_ai_shell/launcher/function_packages.dart';
 import 'package:live2d_ai_shell/launcher/function_packages_dialog.dart';
-import 'package:live2d_ai_shell/launcher/launcher_view.dart';
-import 'package:live2d_ai_shell/launcher/phase.dart';
 import 'package:live2d_ai_shell/ui/theme.dart';
 
 void main() {
@@ -376,34 +374,7 @@ void main() {
     expect(result.message, contains('已启用：desk-pet'));
   });
 
-  testWidgets('就绪时启动器有安装功能包入口，点击回调；多行结果可见', (WidgetTester tester) async {
-    var taps = 0;
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: buildAppTheme(),
-        home: LauncherView(
-          snapshot: const LauncherSnapshot(
-            phase: LauncherPhase.ready,
-            pid: 4,
-            port: 18080,
-            message: '宿主已就绪',
-          ),
-          onStop: () async {},
-          onInstallPackages: () async {
-            taps += 1;
-          },
-          installNotice: '已运行：old-pack\n已安装并启用：good1\n启动失败：bad（未出现 READY）',
-        ),
-      ),
-    );
-    expect(find.text('安装功能包'), findsOneWidget);
-    await tester.tap(find.text('安装功能包'));
-    await tester.pump();
-    expect(taps, 1);
-    // 逐包结果按多行文本显示（Text 原生支持换行）。
-    expect(find.textContaining('已运行：old-pack'), findsOneWidget);
-    expect(find.textContaining('启动失败：bad'), findsOneWidget);
-  });
+
 }
 
 Directory _tempRoot() {

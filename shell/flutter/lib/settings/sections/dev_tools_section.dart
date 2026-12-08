@@ -188,7 +188,7 @@ class ModelsSection extends StatelessWidget {
   /// 后端不做文件上传（ZIP 上传是后置项且**曾被我方能力快照谎报为 supported**）：
   /// 用户把模型放进目录，这里登记 + 校验。没有这个入口，「导入 → 激活 → 换皮」
   /// 这条 DoD 主路径在界面上就没有起点。
-  final Future<void> Function(String id)? onImport;
+  final Future<void> Function()? onImport;
 
   /// 正在激活的模型 id（禁用该行按钮，防重复提交）。
   final String? busyId;
@@ -276,7 +276,14 @@ class ModelsSection extends StatelessWidget {
             ),
         if (onImport != null) ...<Widget>[
           const SizedBox(height: Space.s3),
-          _ImportModelField(onImport: onImport!, busy: busyId != null),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              onPressed: busyId != null ? null : onImport,
+              icon: const Icon(Icons.folder_open),
+              label: const Text('导入模型文件'),
+            ),
+          ),
         ],
         if (onReload != null) ...<Widget>[
           const SizedBox(height: Space.s3),
@@ -293,8 +300,7 @@ class ModelsSection extends StatelessWidget {
           const Padding(
             padding: EdgeInsets.only(top: Space.s3),
             child: Text(
-              '开发者提示：导入只接受 assets/models/ 下已存在的目录名；'
-              '删除激活中的模型会被服务端拒绝（409 model_active）。',
+              '请选择模型的 .model3.json 文件，并保留同一目录下的贴图和动作文件。',
             ),
           ),
       ],
@@ -302,61 +308,6 @@ class ModelsSection extends StatelessWidget {
   }
 }
 
-/// 「导入」输入行：填 `assets/models/` 下的目录名 → `POST /models/import`。
-///
-/// 有状态只是为了拿住 `TextEditingController`；导入本身由宿主执行
-/// （它负责刷新列表与提示），成功后清空输入框。
-class _ImportModelField extends StatefulWidget {
-  const _ImportModelField({required this.onImport, required this.busy});
-
-  final Future<void> Function(String id) onImport;
-  final bool busy;
-
-  @override
-  State<_ImportModelField> createState() => _ImportModelFieldState();
-}
-
-class _ImportModelFieldState extends State<_ImportModelField> {
-  final TextEditingController _id = TextEditingController();
-
-  @override
-  void dispose() {
-    _id.dispose();
-    super.dispose();
-  }
-
-  Future<void> _submit() async {
-    final String id = _id.text.trim();
-    if (id.isEmpty) return;
-    await widget.onImport(id);
-    if (mounted) _id.clear();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: <Widget>[
-        Expanded(
-          child: TextField(
-            controller: _id,
-            enabled: !widget.busy,
-            decoration: const InputDecoration(
-              isDense: true,
-              labelText: '导入模型（目录名）',
-              hintText: '例如 bai',
-            ),
-            onSubmitted: (_) => unawaited(_submit()),
-          ),
-        ),
-        const SizedBox(width: Space.s2),
-        FilledButton.tonal(
-          onPressed: widget.busy ? null : () => unawaited(_submit()),
-          child: const Text('导入'),
-        ),
-      ],
-    );
-  }
-}
 
 // ──────────────────────────────────────────────── Mod 运行态（Wave 3）
 

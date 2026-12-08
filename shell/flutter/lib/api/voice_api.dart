@@ -88,8 +88,7 @@ String _normalize(String raw) {
     value = value.substring(0, value.length - 1);
   }
   if (value.isEmpty) {
-    final Uri base = Uri.base;
-    if (base.scheme == 'http' || base.scheme == 'https') return base.origin;
+
     return 'http://127.0.0.1';
   }
   return value;

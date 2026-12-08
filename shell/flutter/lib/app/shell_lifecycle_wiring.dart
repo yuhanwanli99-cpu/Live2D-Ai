@@ -4,15 +4,18 @@ extension _ShellLifecycleWiring on _ShellRootState {
   void _initShell() {
     // 会话 baseline 的第 ① 路交付（D28）：host 随 chat/stop 响应体回。
     // 值不进任何字段——回调里解析成一次性下发清单，立即应用后即丢。
-    _api = ApiClient(onSessionBaseline: _onSessionBaselineDelivered);
-    _modelsApi = ModelsApi();
-    _envApi = EnvApi();
-    _modsApi = ModsApi();
-    _diagApi = DiagnosticsApi();
+    _hostClient = LocalHostClient(widget.host);
+    final base = widget.host.origin;
+    _api = ApiClient(base: base, client: _hostClient,
+        onSessionBaseline: _onSessionBaselineDelivered);
+    _modelsApi = ModelsApi(base: base, client: _hostClient);
+    _envApi = EnvApi(base: base, client: _hostClient);
+    _modsApi = ModsApi(base: base, client: _hostClient);
+    _diagApi = DiagnosticsApi(base: base, client: _hostClient);
     // 语音**听写**（2026-11-16）：录一段 16 位单声道 WAV → `POST /api/v1/voice/asr`
     // → 文本进输入框。**不自动发送**、不唤醒词、不打已退休的 /voice/transcript。
     // 录音平台能力由 `createWavRecorder()` 条件导入（VM/不支持 → null，按钮禁用并说明）。
-    _voiceApi = VoiceApi();
+    _voiceApi = VoiceApi(base: base, client: _hostClient);
     _voiceListen = VoiceListenController(
       recorder: createWavRecorder(),
       transcribe: (List<int> wav) async {
@@ -29,8 +32,9 @@ extension _ShellLifecycleWiring on _ShellRootState {
     // builder 只在「有东西重建」时跑，而拖动滑条恰好**只改草稿**；
     // 监听器与「保存 / 放弃 / 重新加载」共用同一条路（那三条都会 notify）。
     _settings.addListener(_onActionScalesModelContextChanged);
-    _ws = WsClient();
-    _audio = AudioPlayer();
+    _ws = WsClient(url: widget.host.replace(scheme: 'ws', path: '/ws/state').toString(),
+        origin: base);
+    _audio = AudioPlayer(widget.host, _hostClient)..start();
     // 静音与音量是纯本机输出设置（不经渲染面）：**默认出声**。
     _audio.muted = widget.prefs.muted;
     _audio.volume = widget.prefs.volume;
@@ -56,47 +60,24 @@ extension _ShellLifecycleWiring on _ShellRootState {
     //
     // **落盘时机由 `ChatController` 决定**（一轮结束 / 会话操作），
     // 不是每条消息——`text_delta` 是毫秒级的，逐条写会把主线程拖垮。
+    _savedArchive = jsonEncode(widget.sessions.toJson());
     _chat = ChatController(
       api: _api,
       ws: _ws,
       audio: _audio,
-      sessions: loadChatSessions(),
-      persistSessions: saveChatSessions,
+      sessions: widget.sessions,
+      persistSessions: _saveSessions,
     );
     // 2026-11-16（热槽记忆 M3 前端半边）：草稿探针要读 `_api` 与 `_chat`，
     // 所以必须排在**这两个 late final 赋值之后**——提前一行就是
     // `LateInitializationError`（启动即崩，debug 红屏）。
     _initDraftProbe();
 
-    // 音频 RMS → 舞台口型（30 Hz 高频信号，**不进 Widget 树**，原则 P6）。
-    _levelSubscription = _audio.levels.listen((level) {
-      _stageKey.currentState?.setMouth(level);
-    });
-
-    // 导演 cue（P1-3）：一句音频**开始播放**时按 seq apply（动作与声音同拍）。
-    _sentenceCueSubscription = _audio.sentenceStarts.listen(
-      _applyDirectorCueForSeq,
-    );
-
-    // stage-clock（协议 §6.5 / O13）：**段内播放位置 30ms** 下发渲染面，让编排
-    // 锚在音频时钟（V7 §6.1）而不是 performance.now()。节奏由 AudioPlayer 的
-    // 30ms ticker 保证；停止后它只发一次 playing:false，不补帧。
-    _stageClockSubscription = _audio.stageClock.listen((StageClockSample s) {
+    _stageClockSubscription = _audio.stageClock.listen((sample) {
       DirectorObserverFeed.instance.pushStageClock(
-        seg: s.seg,
-        posMs: s.posMs,
-        playing: s.playing,
-      );
-      _stageKey.currentState?.sendStageClock(
-        seg: s.seg,
-        posMs: s.posMs,
-        playing: s.playing,
+        seg: sample.seg, posMs: sample.posMs, playing: sample.playing,
       );
     });
-
-    // 播放忙闲的静默上报 + 「播完且不在 streaming」清按句计划（0.3.14）。
-    // 放在这里而不是更早：处理函数要读 `_chat.streaming`（此时已构造好）。
-    _initPlaybackWiring();
 
     // 相位跟踪器自己订阅 WS（只读消费，与 ChatController 互不干扰）。
     _statusSubscription = _ws.statuses.listen(_ui.onWsStatus);
@@ -234,13 +215,10 @@ extension _ShellLifecycleWiring on _ShellRootState {
 
   void _disposeShell() {
     _disposeDraftProbe();
-    unawaited(_levelSubscription?.cancel());
     unawaited(_statusSubscription?.cancel());
     unawaited(_eventSubscription?.cancel());
-    unawaited(_sentenceCueSubscription?.cancel());
     unawaited(_stageClockSubscription?.cancel());
     // 先摘播放忙闲的监听（`_audio.dispose` 会销毁那个 ValueNotifier）。
-    _disposePlaybackWiring();
     _actionScalesSyncer.dispose();
     _settings.removeListener(_onActionScalesModelContextChanged);
     _ui.dispose();
@@ -330,7 +308,7 @@ extension _ShellDeskPetSwitch on _ShellRootState {
     if (!ok || !mounted) return;
     _rebuild(() => _enteredDeskPet = true);
     WidgetsBinding.instance.addPostFrameCallback((Duration _) {
-      closeAppPage();
+      unawaited(ServicesBinding.instance.exitApplication(AppExitType.cancelable));
     });
   }
 }

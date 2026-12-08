@@ -51,6 +51,7 @@ Future<void> showSessionSheet({
   required void Function(String id, String title) onRename,
   required ValueChanged<String> onDelete,
   VoidCallback? onExport,
+  VoidCallback? onImport,
 
   /// 存档裁剪提示（`ChatSessionStore.trimNotice`，#8）。
   String? trimNotice,
@@ -82,6 +83,7 @@ Future<void> showSessionSheet({
           onRename: onRename,
           onDelete: onDelete,
           onExport: onExport,
+          onImport: onImport,
           trimNotice: trimNotice,
           loadWarning: loadWarning,
           saveFailed: saveFailed,
@@ -105,6 +107,7 @@ class SessionSheet extends StatefulWidget {
     required this.onDelete,
     this.onClose,
     this.onExport,
+    this.onImport,
     this.trimNotice,
     this.loadWarning,
     this.saveFailed = false,
@@ -120,6 +123,7 @@ class SessionSheet extends StatefulWidget {
   final void Function(String id, String title) onRename;
   final ValueChanged<String> onDelete;
   final VoidCallback? onExport;
+  final VoidCallback? onImport;
 
   /// 选中/新建之后关闭浮层；`null` 时不自关（测试里用）。
   final VoidCallback? onClose;
@@ -224,6 +228,8 @@ class _SessionSheetState extends State<SessionSheet> {
           child: Row(
             children: <Widget>[
               Expanded(child: Text('会话', style: theme.textTheme.titleSmall)),
+              if (widget.onImport != null)
+                TextButton(onPressed: widget.onImport, child: const Text('导入会话')),
               if (widget.onExport != null)
                 TextButton(
                   onPressed: widget.sessions.isEmpty ? null : widget.onExport,

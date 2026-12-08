@@ -1,6 +1,6 @@
 /// Flutter Desktop 启动器入口。
 ///
-/// 不引用会话壳，也不引用浏览器页面那套库。
+/// 宿主就绪后，在当前窗口打开完整界面。
 /// 构建：`flutter build windows -t lib/launcher_main.dart`。
 library;
 
@@ -13,12 +13,13 @@ import 'package:flutter/rendering.dart';
 
 import 'launcher/config_dir.dart';
 import 'launcher/launcher_io.dart';
-import 'launcher/launcher_view.dart';
-import 'launcher/session_appearance.dart';
+import 'chat/chat_session.dart';
+import 'data/chat_archive_file.dart';
+import 'launcher/phase.dart';
+import 'main.dart' show Live2DShellApp;
 import 'launcher/session_client.dart';
-import 'launcher/session_view.dart';
 
-/// 句柄活着，语义树才不会被收回。自动化和读屏都靠它找到「开始对话」。
+/// 句柄活着，语义树才不会被收回。让读屏和 Windows 自动化能看到界面控件。
 SemanticsHandle? _semanticsKeepAlive;
 
 void main(List<String> args) {
@@ -33,41 +34,124 @@ void main(List<String> args) {
   final List<String> entryArgs = args.isNotEmpty
       ? args
       : Platform.executableArguments;
-  final bool sessionMode =
-      entryArgs.contains('--session') ||
-      Platform.environment['LIVE2D_AI_SESSION'] == '1';
-  if (sessionMode) {
-    final SessionController session = _sessionFromArgs(entryArgs);
-    bool diagnosticsPending = true;
-    final String? configDir = chooseConfigDir(
-      exePath: Platform.resolvedExecutable,
-      env: Platform.environment,
-      writable: directoryIsWritable,
-    );
+  final portText =
+      _arg(entryArgs, '--port') ?? Platform.environment['LIVE2D_AI_PORT'];
+  final port = int.tryParse(portText ?? '');
+  if (portText != null && (port == null || port < 1 || port > 65535)) {
     runApp(
-      SessionApp(
-        controller: session,
-        appearanceStore: configDir == null
-            ? null
-            : SessionAppearanceStore(configDir),
-        connect: () async {
-          if (diagnosticsPending) {
-            diagnosticsPending = false;
-            await _runSession(session, entryArgs);
-          } else {
-            await ensureHostListening(session.port);
-            await session.loadSettings();
-            await session.connectEvents();
-          }
-        },
+      const MaterialApp(
+        home: Scaffold(body: Center(child: Text('宿主端口须在 1 到 65535 之间'))),
       ),
     );
     return;
   }
-  final controller = buildDesktopController();
-  runApp(LauncherApp(controller: controller));
-  // 先出窗口（初始是未运行），再读记录。有存活宿主才接回。
-  unawaited(controller.refresh());
+  final diagnostic =
+      ['--say', '--out', '--llm', '--tts'].any(entryArgs.contains) ||
+      [
+        'LIVE2D_AI_SAY',
+        'LIVE2D_AI_OUT',
+        'LIVE2D_AI_LLM',
+        'LIVE2D_AI_TTS',
+      ].any(Platform.environment.containsKey);
+  if (diagnostic) {
+    final session = _sessionFromArgs(entryArgs);
+    unawaited(
+      _runSession(
+        session,
+        entryArgs,
+      ).then((_) => exit(0), onError: (Object _) => exit(1)),
+    );
+    return;
+  }
+  runApp(DesktopStartup(port: port));
+}
+
+class DesktopStartup extends StatefulWidget {
+  const DesktopStartup({required this.port, super.key});
+
+  final int? port;
+
+  @override
+  State<DesktopStartup> createState() => _DesktopStartupState();
+}
+
+class _DesktopStartupState extends State<DesktopStartup> {
+  late final _controller = buildDesktopController(requestedPort: widget.port);
+  bool _starting = true;
+  String? _error;
+  Live2DShellApp? _app;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_start());
+  }
+
+  Future<void> _start() async {
+    setState(() {
+      _starting = true;
+      _error = null;
+    });
+    try {
+      await _controller.start();
+      final current = _controller.snapshot;
+      if (current.phase != LauncherPhase.ready || current.port == null) {
+        if (mounted) setState(() => _error = current.message);
+        return;
+      }
+      final configDirectory = chooseConfigDir(
+        exePath: current.exePath,
+        env: Platform.environment,
+        writable: directoryIsWritable,
+      );
+      if (configDirectory == null) throw StateError('找不到本机配置目录');
+      final archive =
+          SessionHistoryFile.desktop() ??
+          SessionHistoryFile(
+            File('$configDirectory/home/native-chat-history.json'),
+          );
+      ChatSessionStore sessions;
+      try {
+        sessions = await archive.load();
+      } catch (_) {
+        sessions = ChatSessionStore.empty()..markArchiveUnreadable();
+      }
+      if (!mounted) return;
+      setState(() {
+        _app = Live2DShellApp(
+          host: Uri.http('127.0.0.1:${current.port}'),
+          configDirectory: configDirectory,
+          archive: archive,
+          sessions: sessions,
+        );
+      });
+    } catch (error) {
+      if (mounted) setState(() => _error = '$error');
+    } finally {
+      if (mounted) setState(() => _starting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _app ??
+      MaterialApp(
+        title: 'Live2D Ai',
+        home: Scaffold(
+          body: Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (_starting) const CircularProgressIndicator(),
+                const SizedBox(height: 16),
+                Text(_error ?? '正在连接本地宿主…'),
+                if (_error != null)
+                  TextButton(onPressed: _start, child: const Text('重试')),
+              ],
+            ),
+          ),
+        ),
+      );
 }
 
 SessionController _sessionFromArgs(List<String> args) {

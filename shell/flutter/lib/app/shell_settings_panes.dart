@@ -158,6 +158,12 @@ extension _ShellSettingsPanes on _ShellRootState {
         );
         return DirectorSection(
           devMode: _devMode,
+          observer: DirectorObserverSection(
+            loadLogLines: () async => [
+              for (final line in await _diagApi.logs())
+                '${line.level} ${line.target} ${line.message}',
+            ],
+          ),
           // 两条动作偏好下拉：值 / 回调都来自宿主草稿，改选零网络。
           motion: DirectorMotionWiring(
             bias: _directorMotion.bias,
@@ -253,6 +259,9 @@ extension _ShellSettingsPanes on _ShellRootState {
           // 一起提交。导演不再走这里（它已不是 Mod）。
           drafts: _modDrafts,
           onToggle: _toggleMod,
+          onLoadState: _modsApi.state,
+          onCommand: (id, command, args) => _modsApi.command(id, command, args: args),
+          onInstallPackages: () => unawaited(_installFunctionPackages()),
           // M2：有 settings_spec 的 Mod 展开后按 spec 渲表单，保存走这里。
           onSaveConfig: _saveModConfig,
           onReload: _loadAdmin,

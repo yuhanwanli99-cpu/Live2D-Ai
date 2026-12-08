@@ -154,6 +154,7 @@ class AppShell extends StatefulWidget {
     this.onRenameSession,
     this.onDeleteSession,
     this.onExportSessions,
+    this.onImportSessions,
     this.shortcuts = const AppShortcutCallbacks(isMacOS: false),
     this.announcement,
     this.modelName,
@@ -376,6 +377,7 @@ class AppShell extends StatefulWidget {
   final void Function(String id, String title)? onRenameSession;
   final ValueChanged<String>? onDeleteSession;
   final VoidCallback? onExportSessions;
+  final VoidCallback? onImportSessions;
 
   /// 全局快捷键（规格 §9.3）。外壳只负责**挂上去**，动作由宿主给。
   final AppShortcutCallbacks shortcuts;

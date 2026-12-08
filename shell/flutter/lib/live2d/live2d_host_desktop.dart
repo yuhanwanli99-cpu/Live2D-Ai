@@ -55,6 +55,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
+import '../api/local_host_client.dart';
 import '../design/tokens.dart';
 import '../ui/theme.dart';
 import 'live2d_transport.dart';
@@ -265,7 +266,7 @@ class DesktopFrameLink {
         cancelOnError: false,
       );
       // 文本 JSON 通道就绪：创建 transport 并回调一次（舞台据此挂桥）。
-      final DesktopTextTransport transport = DesktopTextTransport(_sendText);
+      final DesktopTextTransport transport = DesktopTextTransport(Uri.http('127.0.0.1:$hostPort'));
       _transport = transport;
       onTransport?.call(transport);
       final DesktopRenderState current = state.value;
@@ -283,17 +284,7 @@ class DesktopFrameLink {
     }
   }
 
-  /// Flutter → 宿主的 JSON 文本帧；连接不在时返回 false（由 transport 报错）。
-  bool _sendText(String json) {
-    final WebSocket? socket = _socket;
-    if (socket == null) return false;
-    try {
-      socket.add(json);
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
+  String? _loadedBeforePaint;
 
   void _onMessage(Object? data) {
     if (_disposed) return;
@@ -303,6 +294,10 @@ class DesktopFrameLink {
         final Object? message = jsonDecode(data);
         if (message is Map) {
           if (measurePresentedFps && message['type'] == 'fps') return;
+          if (measurePresentedFps && message['type'] == 'loaded') {
+            _loadedBeforePaint = data;
+            return;
+          }
           if (const <String>{
             'loading',
             'no-model',
@@ -412,6 +407,9 @@ class DesktopFrameLink {
         !identical(rendered.image, state.value.image)) {
       return;
     }
+    final loaded = _loadedBeforePaint;
+    _loadedBeforePaint = null;
+    if (loaded != null) _transport?.addFromHost(loaded);
     if (!_presentWindow.isRunning) _presentWindow.start();
     _lastPresentedSeq = seq;
     _presentCount++;
@@ -429,6 +427,7 @@ class DesktopFrameLink {
 
   void _resetFrameGeneration() {
     _frameGeneration++;
+    _loadedBeforePaint = null;
     _pendingFrame = null;
     _presentCount = 0;
     _lastPresentedSeq = null;
@@ -517,9 +516,11 @@ class DesktopFrameLink {
 /// - `dispose` **只关自己的流，不关连接**——连接归 [DesktopFrameLink] 管，
 ///   断线重连复用同一份连接生命周期（重连后换新 transport 实例）。
 class DesktopTextTransport implements Live2DTransport {
-  DesktopTextTransport(this._sendText);
+  DesktopTextTransport(this.base) : _client = LocalHostClient(base);
 
-  final bool Function(String json) _sendText;
+  final Uri base;
+  final LocalHostClient _client;
+  Future<void> _writes = Future<void>.value();
   final StreamController<String> _events = StreamController<String>.broadcast();
   bool _closed = false;
 
@@ -529,12 +530,41 @@ class DesktopTextTransport implements Live2DTransport {
   Stream<String> get events => _events.stream;
 
   @override
-  Future<void> send(String json) async {
-    if (_closed) {
-      throw StateError('帧通道未连接，JSON 发不出去');
-    }
-    if (!_sendText(json)) {
-      throw StateError('帧通道已断开，JSON 发不出去');
+  Future<void> send(String json) {
+    final pending = _writes.then((_) => _send(json));
+    _writes = pending.then<void>((_) {}, onError: (Object _) {});
+    return pending;
+  }
+
+  Future<void> _send(String raw) async {
+    if (_closed) throw StateError('舞台连接已断开');
+    final message = jsonDecode(raw) as Map<String, dynamic>;
+    final payload = message['payload'] as Map<String, dynamic>? ?? {};
+    const headers = {'Content-Type': 'application/json'};
+    final command = message['type'];
+    if (command == 'sync') {
+      final patch = <String, dynamic>{
+        for (final name in ['lipSync', 'mouthSensitivity', 'idleEnabled', 'paused', 'actionScales'])
+          if (payload.containsKey(name)) name: payload[name],
+      };
+      if (patch.isEmpty) return;
+      final response = await _client.patch(base.resolve('/api/v1/render/control'),
+        headers: headers, body: jsonEncode(patch))
+          .timeout(const Duration(seconds: 2));
+      if (response.statusCode != 200) throw StateError('宿主未应用舞台设置');
+    } else if (command == 'preset') {
+      final source = payload['source'];
+      if (source == 'director' || (source is String && source.startsWith('baseline'))) return;
+      if (payload['id'] == 'none' && source != 'debug' && source != 'ui') return;
+      final response = await _client.post(base.resolve('/api/v1/render/preview'),
+        headers: headers, body: jsonEncode(payload)).timeout(const Duration(seconds: 2));
+      if (response.statusCode != 200) {
+        final message = jsonDecode(response.body) as Map<String, dynamic>;
+        addFromHost(jsonEncode({
+          'type': 'preset-dropped',
+          'payload': {'id': payload['id'], 'reason': message['message'] ?? '动作未应用'},
+        }));
+      }
     }
   }
 
@@ -548,6 +578,7 @@ class DesktopTextTransport implements Live2DTransport {
   void endEvents() {
     if (_closed) return;
     _closed = true;
+    _client.close();
     unawaited(_events.close());
   }
 
@@ -555,6 +586,7 @@ class DesktopTextTransport implements Live2DTransport {
   Future<void> dispose() async {
     if (_closed) return;
     _closed = true;
+    _client.close();
     await _events.close();
   }
 }

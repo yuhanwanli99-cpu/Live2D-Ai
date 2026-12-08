@@ -318,7 +318,9 @@ pub fn is_mutating_route(route: crate::web_api::RouteId, method: &tiny_http::Met
         RouteId::Models => matches!(*method, Method::Post | Method::Patch | Method::Delete),
         // `/api/v1/env`：GET 只读；PUT 写密钥文件（rc.2）。
         RouteId::Env => *method == Method::Put,
-        RouteId::NativeOutput => *method == Method::Patch,
+        RouteId::NativeOutput | RouteId::RenderControl => *method == Method::Patch,
+        RouteId::RenderPreview => *method == Method::Post,
+        RouteId::NativePlayback => false,
         // 其余 mutating 端点（method 由 dispatch 入口先做校验）。
         RouteId::SettingsPatch
         | RouteId::SettingsTestLlm

@@ -581,9 +581,16 @@ fn frame_loop(
             }
         }
         // 口型：宿主播放时钟（cpal 回调发布的 RMS 电平）→ ParamMouthOpenY。
-        let mouth = published_mouth();
+        let settings = super::render_control::current();
+        let mouth = if settings.lip_sync {
+            (published_mouth() * settings.mouth_sensitivity).min(1.0)
+        } else {
+            0.0
+        };
         hub.set_mouth(mouth);
         renderer.core().set_mouth_open(mouth);
+        renderer.core().set_idle_enabled(settings.idle_enabled);
+        presets.set_scales(settings.scales);
 
         // 动作预设（M2）：WS 泵投递的 action_cue → 宿主端 preset 状态机。
         // 口型走 set_parameter（input 层），preset 写 final_override 层，互不覆盖；
@@ -603,6 +610,11 @@ fn frame_loop(
             }
             for payload in &cues {
                 presets.on_action_cue(payload, &mut sink);
+            }
+            if let Some(request) = super::render_control::take_preview() {
+                let applied = request.generation == generation
+                    && presets.preview(request.preview, &mut sink);
+                let _ = request.answer.send(applied);
             }
             presets.frame(dt_ms, &mut sink);
         }
@@ -643,7 +655,7 @@ fn frame_loop(
         }
         // The physics engine subdivides large steps internally. Keep idle
         // motion on the same clock when the target or achieved rate changes.
-        let model_dt = (dt_ms / 1000.0).max(0.000_001) as f32;
+        let model_dt = if settings.paused { 0.0 } else { (dt_ms / 1000.0).max(0.000_001) as f32 };
         if let Err(err) = renderer.update(model_dt) {
             hub.publish_model_error(generation, "render", format!("模型步进失败：{err}"));
             return FrameLoopOutcome::Fatal;
@@ -678,6 +690,10 @@ fn frame_loop(
 /// 只读诊断 JSON：{frames, subscribers, width, height, mouth}。
 ///
 /// frames = 已广播帧数（seq 终值）；mouth = 最近一次 cpal 发布的口型电平。
+pub(super) fn current_generation() -> u64 {
+    hub().model_generation()
+}
+
 pub fn render_state_json() -> String {
     let hub = hub();
     let (width, height) = hub.size();
@@ -697,7 +713,7 @@ pub fn render_state_json() -> String {
         "width": width,
         "height": height,
         "target_fps": hub.target_fps,
-        "mouth": published_mouth(),
+        "mouth": hub.mouth(),
         "model_generation": hub.model_generation(),
         "model": model,
         "playback": crate::audio::sentence_clock::diag_json(),

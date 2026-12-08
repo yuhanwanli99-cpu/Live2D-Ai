@@ -22,6 +22,10 @@ import '../chat/chat_session.dart';
 import 'config_dir.dart';
 import 'launcher_io.dart' show directoryIsWritable;
 
+import '../data/chat_archive_file.dart';
+
+export '../data/chat_archive_file.dart' show SessionHistoryFile;
+
 part 'session_history.dart';
 
 /// 一条已完成的会话行（用户 / 助手）。

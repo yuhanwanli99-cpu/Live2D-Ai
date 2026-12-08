@@ -76,6 +76,15 @@ class AppShellState extends State<AppShell> {
     }
     // 宿主换了另一个 `settingsChanges`（测试里常见）→ 换订阅对象。
     _subscribeSettingsChanges();
+    if (oldWidget.settingsRevision != widget.settingsRevision ||
+        oldWidget.settingsDirty != widget.settingsDirty ||
+        oldWidget.settingsSaving != widget.settingsSaving ||
+        oldWidget.settingsStatus != widget.settingsStatus) {
+      // 等主界面完成这一帧，再刷新另一个路由里的设置面板。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _onSettingsChanges();
+      });
+    }
   }
 
   @override
@@ -178,6 +187,7 @@ class AppShellState extends State<AppShell> {
         widget.onRenameSession?.call(id, title),
     onDelete: (String id) => widget.onDeleteSession?.call(id),
     onExport: widget.onExportSessions,
+    onImport: widget.onImportSessions,
     // 会话存档的三条警告也带进浮层：用户正是在这里管理会话，
     // 「刚被裁掉的那条」必须在这一屏说得清。
     trimNotice: widget.sessionStore?.trimNotice,
@@ -229,7 +239,7 @@ class AppShellState extends State<AppShell> {
       builder: (BuildContext sheetContext) => ListenableBuilder(
         // `PopScope.canPop` 必须**跟着草稿变**：浮层 builder 只跑一次，
         // 不订阅的话 canPop 冻结在打开那一刻（打开时通常还不脏）。
-        listenable: widget.settingsChanges,
+        listenable: _settingsTick,
         builder: (BuildContext context, Widget? _) => PopScope(
           // 脏草稿时不放行 Esc / 点遮罩，先过确认框——与换分区、✕ 同一个入口。
           canPop: !widget.settingsDirty,

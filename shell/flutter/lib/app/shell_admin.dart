@@ -49,7 +49,7 @@ extension _ShellAdminWiring on _ShellRootState {
   /// 表在服务端静态路由 `GET /actions/preset_labels.json`（与渲染面读的
   /// `presets.json` 同一棵树）。取不到 → 空表，调试面板回落显示稳定 id。
   Future<void> _loadPresetLabels() async {
-    final PresetLabelTable table = await fetchPresetLabels();
+    final PresetLabelTable table = await fetchPresetLabels(widget.host);
     if (!mounted || table.length == 0) return;
     _presetLabels = table;
     // T3（2026-10-13 执行单）：B 栏的 action_cue 行把 preset_id 显示成这张表的
@@ -232,28 +232,40 @@ extension _ShellAdminWiring on _ShellRootState {
     _refresh();
   }
 
-  /// 导入一个已在 `assets/models/<id>/` 下的模型目录。
-  ///
-  /// 后端不做文件上传（ZIP 上传是后置项，且此前被能力快照谎报为 supported）：
-  /// 用户放好文件，这里登记 + 校验。**先刷新 registry 视图，再让用户点激活**——
-  /// 不自动激活：激活会让舞台换皮，属于用户可见的动作，不该由一次「导入」代劳。
-  Future<void> _importModel(String id) async {
-    _busyId = id;
-    _adminMessage = '正在导入 $id…';
+  Future<void> _importModel() async {
+    _busyId = '导入模型';
     _refresh();
     try {
-      await _modelsApi.import(id);
+      final file = await openFile(acceptedTypeGroups: [
+        const XTypeGroup(label: 'Live2D 模型', extensions: ['json']),
+      ]);
+      if (file == null || !mounted) return;
+      if (!file.name.toLowerCase().endsWith('.model3.json')) {
+        _adminMessage = '请选择以 .model3.json 结尾的模型文件';
+        return;
+      }
+      final id = await _modelsApi.importLocal(file.path);
       if (!mounted) return;
-      _busyId = null;
       _adminMessage = '已导入 $id，点「激活」即可换皮';
-      _refresh();
       await _loadAdmin();
-    } on ApiException catch (e) {
-      if (!mounted) return;
-      _busyId = null;
-      _adminMessage = '导入失败：${e.message}';
-      _refresh();
+    } catch (error) {
+      if (mounted) _adminMessage = '导入失败：$error';
+    } finally {
+      if (mounted) {
+        _busyId = null;
+        _refresh();
+      }
     }
+  }
+
+  Future<void> _installFunctionPackages() async {
+    final baseDir = FunctionPackageInstaller.exeDir();
+    if (baseDir == null) return;
+    await showFunctionPackagesDialog(
+      context,
+      FunctionPackageInstaller(port: widget.host.port, baseDir: baseDir),
+    );
+    if (mounted) await _loadAdmin();
   }
 
   Future<void> _toggleMod(String id, bool enabled) async {

@@ -77,7 +77,7 @@ extension _ShellSettingsWiring on _ShellRootState {
       }
       if (result.prefsWriteFailed) {
         _prefsSaveError =
-            '偏好没能写入本机存储（无痕模式 / 存储被禁 / 配额满）——草稿保留，未落盘。';
+            '写入本机偏好失败，改动仍保留在设置页。';
       }
       if (!mounted) return result.outcome;
       _refresh();
@@ -237,7 +237,8 @@ extension _ShellSettingsWiring on _ShellRootState {
       await Future<void>.delayed(AppDurations.reveal);
     }
     if (!mounted) return;
-    reloadAppPage();
+    _ws.ensureConnected();
+    await Future.wait<void>([_settings.load(), _loadAdmin(), _loadAppStatus()]);
   }
 
   // ── 本模型动作幅度覆盖：**走设置草稿**（0.3.6 T3，2026-10-18） ──

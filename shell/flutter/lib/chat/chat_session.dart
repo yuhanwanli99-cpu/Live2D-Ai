@@ -535,7 +535,7 @@ const int kChatStoreLegacyVersion = 1;
 ///
 /// 放在纯逻辑层而不是 UI：它是**事实陈述**，不是排版；UI 只决定显示在哪。
 /// 不说这句话，用户会以为记录还在，刷新后才发现全没了。
-const String kSessionsNotPersistedNote = '会话只保留在本次页面里（浏览器存储不可用或已满）。';
+const String kSessionsNotPersistedNote = '本机会话存档写入失败，当前会话仍可继续使用。';
 
 /// 会话列表里给 id 短提示加的标签（#7：必须读起来像「编号」，不是标题）。
 const String kSessionIdHintLabel = '编号';

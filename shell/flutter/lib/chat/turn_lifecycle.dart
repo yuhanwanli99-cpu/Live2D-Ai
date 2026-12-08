@@ -341,7 +341,6 @@ extension _ChatTurnLifecycle on ChatController {
     // final_chunk 样本数为 0，那一句就永远等不到 end（end=true 才是
     // 句尾，见 audio/sentence_assembler.dart），尾巴卡在累积里播不出来。
     // 失败 / 停止的轮次**不**收尾——那半截没合成完，播出来就是断句。
-    if (!failed && !stopped) audio.flush();
     // 失败 / 停止的轮次没有「后续音频」，高亮就地灭。**正常收口不清**：最后
     // 几句可能还在播，提前灭了就是「话没说完高亮先没了」。
     if (failed || stopped) _highlight.clear();

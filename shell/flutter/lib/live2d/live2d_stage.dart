@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart' show mapEquals, visibleForTesting;
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
 import '../design/tokens.dart';
@@ -9,10 +10,7 @@ import '../ui/soft_motion.dart';
 import '../ui/theme.dart';
 import 'director_cue_plan.dart';
 import 'live2d_bridge.dart';
-import 'live2d_host_stub.dart'
-    if (dart.library.js_interop) 'live2d_host_web.dart'
-    if (dart.library.io) 'live2d_host_io.dart'
-    as host;
+import 'live2d_host_desktop.dart' as host;
 import 'live2d_transport.dart';
 import 'preset_status.dart';
 import 'render_events.dart';
@@ -36,6 +34,7 @@ class Live2DStage extends StatefulWidget {
     this.desktopPort,
     this.transparentBackdrop = false,
     this.showFps = true,
+    this.allowDragZoom = true,
     this.onFpsChanged,
     this.scale = 1.0,
     this.dark = true,
@@ -66,6 +65,7 @@ class Live2DStage extends StatefulWidget {
   // Desktop may paint a backdrop outside the zoomable frame surface.
   final bool transparentBackdrop;
   final bool showFps;
+  final bool allowDragZoom;
   final ValueChanged<int?>? onFpsChanged;
   final double scale;
   final bool dark;
@@ -189,6 +189,9 @@ class Live2DStageState extends State<Live2DStage>
     with SingleTickerProviderStateMixin {
   Live2DBridge? _bridge;
   String? _hostError;
+  double? _viewScale;
+  Offset _viewOffset = Offset.zero;
+  double get viewScale => _viewScale ?? widget.scale;
 
   /// 正在等回执的换模 URL（0.3.5）：`didUpdateWidget` 用它避免和
   /// `_activateModel` 的显式 `swapModel` 重复发同一帧。
@@ -274,6 +277,7 @@ class Live2DStageState extends State<Live2DStage>
   @override
   void didUpdateWidget(Live2DStage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.scale != widget.scale) _viewScale = null;
     // 模型是独立通道（0.3.5）：父级换了 model（activate / app/status 恢复）
     // 就热换，**不重载 iframe**。显式 swapModel 已占住同一 URL 时不重复发。
     final String? nextModel = widget.model;
@@ -545,12 +549,28 @@ class Live2DStageState extends State<Live2DStage>
   /// 渲染面自己算缩放（±10%，clamp 0.5..2.0），所以**不发数值**；
   /// 应用后的真值从 [lastAck] 取（`scale`/`offsetX`/`offsetY`）。
   Future<void> sendStageZoom(String dir) async {
-    await _bridge?.sendStageZoom(dir);
-    _captureAck();
+    if (widget.desktopPort == null) {
+      await _bridge?.sendStageZoom(dir);
+      _captureAck();
+      return;
+    }
+    if (!widget.allowDragZoom || !mounted) return;
+    setState(() {
+      _viewScale = switch (dir) {
+        'in' => (viewScale * 1.1).clamp(0.5, 2.0),
+        'out' => (viewScale / 1.1).clamp(0.5, 2.0),
+        _ => 1.0,
+      };
+      if (dir == 'reset') _viewOffset = Offset.zero;
+    });
+    widget.onAck?.call(
+      StageAckEvent(applied: true, msgType: 'stage-zoom', scale: viewScale),
+    );
   }
 
   /// 协议 v1 `stage-bg`（dataURL；`null` = 清除）。
   Future<void> sendStageBg(String? dataUrl) async {
+    if (widget.desktopPort != null) return;
     await _bridge?.sendStageBg(dataUrl);
     _captureAck();
   }
@@ -681,6 +701,13 @@ class Live2DStageState extends State<Live2DStage>
   @override
   Widget build(BuildContext context) {
     final bridge = _bridge;
+    final surface = host.buildLive2DHost(
+      desktopPort: widget.desktopPort,
+      key: ValueKey<int>(_generation),
+      onTransport: _attach,
+      onError: _handleHostError,
+    );
+    final draggable = widget.allowDragZoom && (bridge?.modelLoaded ?? false);
     return Stack(
       fit: StackFit.expand,
       children: <Widget>[
@@ -696,12 +723,62 @@ class Live2DStageState extends State<Live2DStage>
               color: _displayedStageColor ?? appPaletteOf(context).stage,
             ),
           ),
-        host.buildLive2DHost(
-          desktopPort: widget.desktopPort,
-          key: ValueKey<int>(_generation),
-          onTransport: _attach,
-          onError: _handleHostError,
-        ),
+        if (widget.desktopPort == null)
+          surface
+        else
+          ClipRect(
+            child: LayoutBuilder(
+              builder: (context, size) {
+                return Listener(
+                  behavior: HitTestBehavior.opaque,
+                  onPointerSignal: !draggable
+                      ? null
+                      : (event) {
+                          if (event is PointerScrollEvent &&
+                              event.scrollDelta.dy != 0) {
+                            unawaited(
+                              sendStageZoom(
+                                event.scrollDelta.dy < 0 ? 'in' : 'out',
+                              ),
+                            );
+                          }
+                        },
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    // 鼠标只发一次大位移时，第一段位移也要计入拖动。
+                    dragStartBehavior: DragStartBehavior.down,
+                    onDoubleTap: draggable
+                        ? () => unawaited(sendStageZoom('reset'))
+                        : null,
+                    onPanUpdate: !draggable
+                        ? null
+                        : (event) {
+                            final moved = _viewOffset + event.delta;
+                            setState(
+                              () => _viewOffset = Offset(
+                                moved.dx.clamp(
+                                  -size.maxWidth / 2,
+                                  size.maxWidth / 2,
+                                ),
+                                moved.dy.clamp(
+                                  -size.maxHeight / 2,
+                                  size.maxHeight / 2,
+                                ),
+                              ),
+                            );
+                          },
+                    child: Transform.translate(
+                      offset: _viewOffset,
+                      child: Transform.scale(
+                        scale: viewScale,
+                        child: RepaintBoundary(child: surface),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
         // ── 加载态与错误态**不在这里画**（2026-09-11 修的双覆盖层） ──
         //
         // 过去这里另有一套「渲染面加载中 N%」徽标 + 「渲染面错误 + 重试」条，

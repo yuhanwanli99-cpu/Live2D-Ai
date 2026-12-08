@@ -17,10 +17,8 @@ library;
 // 条件导入 + 条件导出各写一次：
 // - **导入**：本库自己要用 `createPlatformWavRecorder`（见文件末尾的工厂函数）；
 // - **导出**：调用方只 `import 'wav_recorder.dart'` 就够，不用知道平台分派。
-import 'wav_recorder_stub.dart'
-    if (dart.library.js_interop) 'wav_recorder_web.dart' as platform;
+import 'wav_recorder_stub.dart' as platform;
 export 'wav_recorder_stub.dart'
-    if (dart.library.js_interop) 'wav_recorder_web.dart'
     show createPlatformWavRecorder;
 
 /// 一段录好的音频。

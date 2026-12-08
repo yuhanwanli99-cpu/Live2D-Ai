@@ -61,7 +61,7 @@ extension _ShellPrefsWiring on _ShellRootState {
   Future<void> _zoom(String dir) async {
     await _stageKey.currentState?.sendStageZoom(dir);
     if (!mounted) return;
-    _stageScaleFromAck = _stageKey.currentState?.lastAck?.scale;
+    _stageScaleFromAck = _stageKey.currentState?.viewScale;
     _refresh();
   }
 

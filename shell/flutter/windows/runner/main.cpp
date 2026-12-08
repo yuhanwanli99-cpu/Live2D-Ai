@@ -18,11 +18,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
   const wchar_t* window_title = L"Live2D-Ai";
-  if (command_line != nullptr && wcsstr(command_line, L"--session") != nullptr) {
-    // Universal escapes: the source file has no BOM, MSVC would read the
-    // literal as GBK on Chinese Windows and the title becomes mojibake.
-    window_title = L"Live2D-Ai \u4F1A\u8BDD";
-  }
 
   flutter::DartProject project(L"data");
 
@@ -33,12 +28,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   FlutterWindow window(project);
   Win32Window::Point origin(10, 10);
-  // The session window hosts stage, chat transcript and input row (M2):
-  // give it a larger default. The launcher window stays a 480x360 panel.
-  Win32Window::Size size(480, 360);
-  if (command_line != nullptr && wcsstr(command_line, L"--session") != nullptr) {
-    size = Win32Window::Size(1120, 720);
-  }
+  Win32Window::Size size(1120, 720);
   if (!window.Create(window_title, origin, size)) {
     return EXIT_FAILURE;
   }

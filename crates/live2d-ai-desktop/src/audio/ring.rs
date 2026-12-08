@@ -179,6 +179,9 @@ impl PlaybackHandle {
         if accepted > 0
             && let Some((epoch, sentence_seq)) = self.sentence
         {
+            crate::audio::sentence_clock::set_device_samples_per_second(
+                u64::from(self.device_spec.sample_rate()) * u64::from(self.device_spec.channels()),
+            );
             crate::audio::sentence_clock::note_sentence_range(
                 epoch,
                 sentence_seq,

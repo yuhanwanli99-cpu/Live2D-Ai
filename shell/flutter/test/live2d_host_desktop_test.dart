@@ -53,7 +53,9 @@ Uint8List frameBytes({
   return out;
 }
 
-/// 假宿主：普通 HTTP 404，`/ws/render` 升级成 WebSocket。
+class _LoopbackHttpOverrides extends HttpOverrides {}
+
+/// 测试宿主接收舞台设置，其余普通 HTTP 返回 404，`/ws/render` 升级成 WebSocket。
 class FakeFrameServer {
   FakeFrameServer._(this._server, this._completer);
 
@@ -61,8 +63,8 @@ class FakeFrameServer {
   final Completer<WebSocket> _completer;
   final List<WebSocket> sockets = <WebSocket>[];
 
-  /// 服务端收到的消息（C7：断言 transport.send 写成文本帧）。
-  final List<Object?> received = <Object?>[];
+  /// 记录舞台设置请求的来源和内容。
+  final List<(String?, Object?)> renderSettings = [];
 
   int get port => _server.port;
 
@@ -76,6 +78,16 @@ class FakeFrameServer {
     final Completer<WebSocket> completer = Completer<WebSocket>();
     final FakeFrameServer fake = FakeFrameServer._(server, completer);
     server.listen((HttpRequest request) async {
+      if (request.method == 'PATCH' &&
+          request.uri.path == '/api/v1/render/control') {
+        fake.renderSettings.add((
+          request.headers.value('origin'),
+          jsonDecode(await utf8.decoder.bind(request).join()),
+        ));
+        request.response.statusCode = HttpStatus.ok;
+        await request.response.close();
+        return;
+      }
       final bool upgrade =
           request.uri.path == desktopFramePath &&
           WebSocketTransformer.isUpgradeRequest(request);
@@ -86,9 +98,7 @@ class FakeFrameServer {
       }
       final WebSocket socket = await WebSocketTransformer.upgrade(request);
       fake.sockets.add(socket);
-      socket.listen((Object? data) {
-        fake.received.add(data);
-      });
+      socket.listen((_) {});
       if (!completer.isCompleted) completer.complete(socket);
     });
     return fake;
@@ -368,27 +378,29 @@ void main() {
       await waitFor(() => link.state.value.seq == 1, reason: '二进制帧照旧');
     });
 
-    test('transport.send 写成文本帧，服务端收到', () async {
-      final FakeFrameServer server = await FakeFrameServer.start();
-      final List<Live2DTransport> transports = <Live2DTransport>[];
-      final DesktopFrameLink link = DesktopFrameLink(
-        uri: server.uri,
-        autoReconnect: false,
-        onTransport: transports.add,
-      );
-      addTearDown(() async {
-        await link.dispose();
-        await server.dispose();
-      });
-      await link.connect();
-      await server.firstSocket;
-      await waitFor(() => transports.length == 1);
-      await transports.single.send(
-        '{"version":1,"type":"sync","payload":{"scale":1.0}}',
-      );
-      await waitFor(() => server.received.isNotEmpty, reason: '服务端收到 JSON');
-      expect(server.received.single, isA<String>());
-      expect(server.received.single as String, contains('"sync"'));
+    test('口型等舞台设置通过同源 HTTP 送到宿主', () async {
+      final fake = await FakeFrameServer.start();
+      addTearDown(fake.dispose);
+      // Flutter 测试默认拦截 HTTP 并返回 400。这里需要真的访问本机测试服务器。
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final ready = Completer<Live2DTransport>();
+        final link = DesktopFrameLink(
+          uri: fake.uri,
+          onTransport: ready.complete,
+        );
+        try {
+          await link.connect();
+          final transport = await ready.future;
+          await transport.send(
+            '{"type":"sync","payload":{"lipSync":false,"scale":1.2}}',
+          );
+        } finally {
+          await link.dispose();
+        }
+      }, _LoopbackHttpOverrides());
+      final (origin, payload) = fake.renderSettings.single;
+      expect(origin, 'http://127.0.0.1:${fake.port}');
+      expect(payload, {'lipSync': false});
     });
 
     test('接桥：收到 ready 后 Live2DBridge.isReady 为真', () async {

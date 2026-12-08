@@ -27,9 +27,8 @@
 /// - **只有 `put` 可能失败**，`delete` 失败无害（幂等）。
 library;
 
-import 'background_store_stub.dart'
-    if (dart.library.js_interop) 'background_store_web.dart'
-    as impl;
+import 'background_store_disk.dart';
+import 'background_store_stub.dart';
 
 export 'background_store_stub.dart' show MemoryBackgroundStore;
 
@@ -121,4 +120,6 @@ abstract class BackgroundStore {
 /// 打开本平台的字节库。
 ///
 /// web 走 IndexedDB；其它平台（VM 单测、桌面调试）走内存实现。
-BackgroundStore createBackgroundStore() => impl.createBackgroundStore();
+BackgroundStore createBackgroundStore([String? directory]) => directory == null
+    ? MemoryBackgroundStore()
+    : DiskBackgroundStore(directory);

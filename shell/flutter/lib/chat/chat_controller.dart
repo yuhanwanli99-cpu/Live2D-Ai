@@ -151,7 +151,6 @@ class ChatController extends ChangeNotifier {
   /// 写回去也看不见，那不是「同一轮一个气泡」的落点。
   ChatMessage? _settledAssistant;
 
-  int? _audioEpoch;
 
   bool get streaming => _streaming;
   UserLineAction? get lastUserLineAction => _lastUserLine;
@@ -481,7 +480,6 @@ class ChatController extends ChangeNotifier {
         // `audio/epoch_gate.dart`（纯函数，**可单测**）——那是钉子 13，
         // 而本文件必须 `import 'package:web'`，在 `flutter test` 里加载不了。
         if (mustInterruptAudio(event)) {
-          _audioEpoch = null;
           audio.interrupt();
           // 音频被抢占 = 这一句不响了：高亮就地灭（舞台时钟也会报 playing:false，
           // 这里显式一次，不依赖那条流的时序）。
@@ -503,28 +501,9 @@ class ChatController extends ChangeNotifier {
           }
           _guard.onNewEpoch();
         }
-      case AudioEvent(
-        :final pcm,
-        :final sampleRate,
-        :final epoch,
-        :final start,
-        :final end,
-        :final volume,
-        :final muted,
-        :final sentenceSeq,
-        :final wav,
-      ):
-        _onAudio(
-          pcm,
-          sampleRate,
-          epoch,
-          start,
-          end,
-          volume,
-          muted,
-          sentenceSeq,
-          wav,
-        );
+      case AudioEvent():
+        // 声卡播放由宿主负责。
+        break;
       case WsErrorEvent(
         :final code,
         :final message,
@@ -546,42 +525,6 @@ class ChatController extends ChangeNotifier {
           _finishTurn(failed: true);
         }
     }
-  }
-
-  void _onAudio(
-    Uint8List pcm,
-    int sampleRate,
-    int epoch,
-    bool start,
-    bool end,
-    double? volume,
-    bool muted,
-    int? sentenceSeq,
-    Uint8List? wav,
-  ) {
-    final AudioGateDecision decision = decideAudioFrame(
-      currentEpoch: _audioEpoch,
-      incomingEpoch: epoch,
-    );
-    if (decision.interrupt) audio.interrupt();
-    _audioEpoch = decision.epoch;
-    audio.feed(
-      PcmFrame(
-        pcm: pcm,
-        sampleRate: sampleRate,
-        start: start,
-        end: end,
-        volume: volume,
-        // 服务端静音**观测值**（PCM 已被置零）：播放侧不据此改行为，
-        // 口型照常用 volume 驱动——见 `PcmFrame.muted`。
-        muted: muted,
-        // 2026-09-11 新契约的可选字段：句内分片归组；整句 WAV 直通（当前
-        // 服务端不发，缺省 null）。两者都只是**透传**——攒句规则住在
-        // `audio/sentence_assembler.dart`（纯逻辑，可单测）。
-        sentenceSeq: sentenceSeq,
-        wav: wav,
-      ),
-    );
   }
 
   // ─────────────────────────────────────────────────────────────────────

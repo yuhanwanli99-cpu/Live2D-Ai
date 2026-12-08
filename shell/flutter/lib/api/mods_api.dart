@@ -486,7 +486,7 @@ String _normalize(String raw) {
   while (value.endsWith('/')) {
     value = value.substring(0, value.length - 1);
   }
-  return value.isEmpty ? Uri.base.origin : value;
+  return value.isEmpty ? 'http://127.0.0.1:18080' : value;
 }
 
 Map<String, Object?> _decode(String body) {

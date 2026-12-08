@@ -247,6 +247,32 @@ impl DesktopPresetDriver {
         });
     }
 
+    pub(super) fn set_scales(&mut self, scales: l2d_preset::preset::PresetScales) {
+        self.runtime.set_scales(scales);
+    }
+
+    pub(super) fn preview(
+        &mut self, preview: super::render_control::Preview, sink: &mut impl PresetSink,
+    ) -> bool {
+        let command = self.runtime.resolve(
+            Some(&preview.id), preview.intensity, preview.ttl_ms, Some("preview"),
+        );
+        let l2d_preset::preset::PresetCommand::Apply { intensity, ttl_ms, .. } = &command else {
+            return self.runtime.handle(command, self.play_ms, sink);
+        };
+        let (intensity, ttl_ms) = (*intensity, *ttl_ms);
+        if !self.runtime.handle(command, self.play_ms, sink) {
+            return false;
+        }
+        if crate::audio::sentence_clock::current_sentence().is_none() {
+            self.audible_seen = false;
+        }
+        self.events.push(PresetEvent::Applied {
+            id: preview.id, ttl_ms, intensity: f64::from(intensity), epoch: None, sentence_seq: None,
+        });
+        true
+    }
+
     fn has_active(&self) -> bool {
         self.face_id().is_some() || self.gesture_id().is_some()
     }

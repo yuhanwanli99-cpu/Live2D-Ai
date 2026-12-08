@@ -124,10 +124,10 @@ class PresetLabelTable {
 }
 
 /// 从同源静态路由读标签表（best-effort；失败 → [PresetLabelTable.empty]）。
-Future<PresetLabelTable> fetchPresetLabels() async {
+Future<PresetLabelTable> fetchPresetLabels(Uri base) async {
   try {
     final http.Response res = await http.get(
-      Uri.base.resolve('/actions/preset_labels.json'),
+      base.resolve('/actions/preset_labels.json'),
     );
     if (res.statusCode != 200) return PresetLabelTable.empty;
     return PresetLabelTable.parse(res.body);

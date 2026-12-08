@@ -30,8 +30,7 @@ import 'wav_recorder.dart';
 const String kDictationBusyMessage = '正在出声：说完再点「听」';
 
 /// 这个构建没有录音能力时的一句（Web 才有 `getUserMedia`）。
-const String kDictationUnsupportedMessage =
-    '这个构建不能录音（需要浏览器 + 麦克风权限）';
+const String kDictationUnsupportedMessage = '当前 Windows 版本暂不支持麦克风听写，可以用键盘输入。';
 
 /// 听写按钮旁的一句**诚实说明**。
 ///
