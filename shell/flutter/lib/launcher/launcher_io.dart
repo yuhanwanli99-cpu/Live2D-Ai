@@ -32,7 +32,14 @@ LauncherController buildDesktopController() {
   }
 
   late final LauncherController holder;
+  final int? configuredPort = int.tryParse(
+    Platform.environment['LIVE2D_AI_PORT'] ?? '',
+  );
   holder = LauncherController(
+    port:
+        configuredPort != null && configuredPort > 0 && configuredPort <= 65535
+        ? configuredPort
+        : defaultHostPort,
     processes: DesktopHostProcess(),
     ready: HttpReadyProbe(),
     occupants: LoopbackOccupantLookup(),
