@@ -53,6 +53,7 @@ use std::fmt;
 
 use live2d_ai_runtime::AudioSpec;
 
+pub(crate) mod native_volume;
 pub mod output;
 pub mod prepared;
 pub mod ring;

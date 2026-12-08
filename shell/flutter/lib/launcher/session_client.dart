@@ -11,16 +11,26 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
+import '../api/api_client.dart';
 import '../api/env_api.dart';
 import '../api/models_api.dart';
+import '../api/mods_api.dart';
 import '../api/settings_models.dart';
+import '../chat/chat_history.dart';
+import '../chat/chat_message.dart';
+import '../chat/chat_session.dart';
+import 'config_dir.dart';
+import 'launcher_io.dart' show directoryIsWritable;
+
+part 'session_history.dart';
 
 /// 一条已完成的会话行（用户 / 助手）。
 class ChatLine {
-  const ChatLine({required this.role, required this.text});
+  const ChatLine({required this.role, required this.text, this.reasoning = ''});
 
   final String role;
   final String text;
+  final String reasoning;
 }
 
 /// 宿主里现有的对话服务设置（只读展示 + 显式保存用）。
@@ -31,6 +41,7 @@ class SessionSettings {
     this.ttsBaseUrl = '',
     this.ttsVoice = '',
     this.ttsProvider,
+    this.showReasoning = false,
     this.devMode = false,
   });
 
@@ -39,6 +50,7 @@ class SessionSettings {
   final String ttsBaseUrl;
   final String ttsVoice;
   final String? ttsProvider;
+  final bool showReasoning;
   final bool devMode;
 
   SessionSettings copyWith({
@@ -47,6 +59,7 @@ class SessionSettings {
     String? ttsBaseUrl,
     String? ttsVoice,
     String? ttsProvider,
+    bool? showReasoning,
     bool? devMode,
   }) {
     return SessionSettings(
@@ -55,6 +68,7 @@ class SessionSettings {
       ttsBaseUrl: ttsBaseUrl ?? this.ttsBaseUrl,
       ttsVoice: ttsVoice ?? this.ttsVoice,
       ttsProvider: ttsProvider ?? this.ttsProvider,
+      showReasoning: showReasoning ?? this.showReasoning,
       devMode: devMode ?? this.devMode,
     );
   }
@@ -77,7 +91,21 @@ class SessionController {
   late final http.Client _apiClient = _SessionApiClient(_client, _origin);
   late final ModelsApi models = ModelsApi(base: _origin, client: _apiClient);
   late final EnvApi credentials = EnvApi(base: _origin, client: _apiClient);
+  late final ApiClient settingsApi = ApiClient(
+    base: _origin,
+    client: _apiClient,
+  );
+  late final ModsApi modsApi = ModsApi(base: _origin, client: _apiClient);
+
   ChatLine? _pendingUser;
+  String? _pendingSessionId;
+  int? _pendingEpoch;
+  bool _pendingNewSession = false;
+  SessionHistoryFile? _historyFile;
+  bool _historyUpdating = false;
+  ChatSessionStore _sessions = ChatSessionStore.empty();
+  String? _historyNotice;
+  final List<void Function(ChatSessionStore)> _unsavedHistory = [];
 
   /// 诊断路径的记录（--out 用），产品路径不依赖它。
   final List<String> calls = <String>[];
@@ -104,6 +132,7 @@ class SessionController {
 
   /// 当前一轮流式正文（按句追加）。
   String assistant = '';
+  String reasoning = '';
   int? textSeq;
   int? audioSeq;
   bool settingSaved = false;
@@ -170,6 +199,7 @@ class SessionController {
         ttsBaseUrl: _str(tts['base_url']),
         ttsVoice: _str(tts['voice']),
         ttsProvider: tts['provider'] as String?,
+        showReasoning: llm['show_reasoning'] == true,
         devMode: body['dev_mode'] == true,
       );
       _notify();
@@ -187,9 +217,11 @@ class SessionController {
       headers: _headers,
       body: jsonEncode(<String, Object>{
         'dev_mode': next.devMode,
-        'llm': <String, String>{
+        'llm': <String, Object>{
           'base_url': next.llmBaseUrl,
           'model': next.llmModel,
+          if (next.showReasoning != settings.showReasoning)
+            'show_reasoning': next.showReasoning,
         },
         'tts': <String, String>{
           'base_url': next.ttsBaseUrl,
@@ -269,6 +301,9 @@ class SessionController {
       return;
     }
     connected = true;
+    if (_historyFile != null && sessions.activeId != null) {
+      unawaited(settingsApi.setActiveSession(sessions.activeId));
+    }
     if (_reconnectNotice) {
       _reconnectNotice = false;
       errorText = null;
@@ -320,13 +355,26 @@ class SessionController {
       return;
     }
     final Map<String, dynamic> frame = Map<String, dynamic>.from(decoded);
-    final String? type = frame['type'] as String?;
+    final Object? type = frame['type'];
     final Object? data = frame['data'];
     if (data is! Map) {
       return;
     }
     final Map<String, dynamic> payload = Map<String, dynamic>.from(data);
     final Object? seq = payload['sentence_seq'];
+    final Object? epoch = payload['epoch'];
+    if (_historyFile != null && epoch is int) {
+      if (type == 'user_line') {
+        if (_pendingUser?.text == payload['text'] &&
+            _pendingSessionId == payload['session_id']) {
+          _pendingEpoch = epoch;
+        }
+        return;
+      }
+      // All native windows share /ws/runtime. Only accept frames anchored
+      // by the user_line for the turn this window submitted.
+      if (_pendingUser == null || _pendingEpoch != epoch) return;
+    }
     switch (type) {
       case 'text_delta':
         if (seq is int) {
@@ -340,6 +388,12 @@ class SessionController {
           turnDone = true;
           turnFailed = payload['completed'] != true;
           busy = !turnDone;
+        }
+        break;
+      case 'reasoning_delta':
+        if (settings.showReasoning) {
+          final String delta = _str(payload['text']);
+          if (delta.isNotEmpty) reasoning += delta;
         }
         break;
       case 'text_fallback':
@@ -384,12 +438,13 @@ class SessionController {
   /// 产品入口：发一句并开始接收流式正文。网络失败不抛，写进 [errorText]。
   Future<bool> send(String text) async {
     final String trimmed = text.trim();
-    if (trimmed.isEmpty || busy) {
+    if (trimmed.isEmpty || busy || _historyUpdating || _pendingUser != null) {
       return false;
     }
     errorText = null;
     incomplete = false;
     assistant = '';
+    reasoning = '';
     textSeq = null;
     audioSeq = null;
     turnDone = false;
@@ -397,6 +452,9 @@ class SessionController {
     busy = true;
     final ChatLine line = ChatLine(role: 'user', text: trimmed);
     _pendingUser = line;
+    _pendingNewSession = sessions.active == null;
+    _pendingSessionId = sessions.ensureActive().id;
+    _pendingEpoch = null;
     lines.add(line);
     _notify();
     calls.add('/api/v1/chat');
@@ -407,6 +465,7 @@ class SessionController {
             headers: _headers,
             body: jsonEncode(<String, Object>{
               'text': trimmed,
+              'session_id': _pendingSessionId!,
               'history': history
                   .map((SessionTurn turn) => turn.toJson())
                   .toList(),
@@ -431,7 +490,13 @@ class SessionController {
       errorText = '发送失败：$error';
     }
     lines.remove(line);
+    if (_pendingSessionId case final String id when _pendingNewSession) {
+      sessions.delete(id);
+    }
     _pendingUser = null;
+    _pendingSessionId = null;
+    _pendingEpoch = null;
+    _pendingNewSession = false;
     turnDone = true;
     turnFailed = true;
     busy = false;
@@ -459,42 +524,73 @@ class SessionController {
     final DateTime deadline = DateTime.now().add(timeout);
     while (DateTime.now().isBefore(deadline)) {
       if (turnDone) {
-        _finalizeTurn();
+        await _finalizeTurn();
         return !turnFailed;
       }
       await Future<void>.delayed(const Duration(milliseconds: 50));
     }
     errorText = '没有在时限内收到完整回复';
     turnFailed = true;
-    _finalizeTurn();
+    await _finalizeTurn();
     return false;
   }
 
-  void _finalizeTurn() {
-    if (assistant.isNotEmpty) {
-      lines.add(
-        ChatLine(
-          role: 'assistant',
-          text: turnFailed ? '$assistant（未收尾）' : assistant,
-        ),
-      );
-      final ChatLine? user = _pendingUser;
-      if (!turnFailed && user != null) {
-        history.add(SessionTurn(role: 'user', text: user.text));
-        history.add(SessionTurn(role: 'assistant', text: assistant));
-      }
-      // 已经收口进 lines：清掉流式正文，避免聊天区出现两遍。
-      assistant = '';
-    }
+  Future<void> _finalizeTurn() async {
+    final ChatLine? user = _pendingUser;
+    final ChatSession? localSession = sessions.active;
+    final bool newSession = _pendingNewSession;
+    final bool failed = turnFailed || assistant.isEmpty;
+    final String answer = assistant;
+    final String thoughts = capPersistedReasoning(reasoning);
+    assistant = '';
+    reasoning = '';
     _pendingUser = null;
+    _pendingSessionId = null;
+    _pendingEpoch = null;
+    _pendingNewSession = false;
     busy = false;
     incomplete = false;
-    _notify();
+    if (user == null || localSession == null) {
+      _notify();
+      return;
+    }
+
+    await _editHistory((ChatSessionStore store) {
+      if (store.activeId != localSession.id && !store.select(localSession.id)) {
+        // A locally created conversation has no disk counterpart yet.
+        if (!newSession) return;
+        store.sessions.add(
+          ChatSession(
+            id: localSession.id,
+            title: localSession.title,
+            createdAt: localSession.createdAt,
+            updatedAt: localSession.updatedAt,
+          ),
+        );
+        store.activeId = localSession.id;
+      }
+
+      store.append(
+        ChatMessage(role: ChatRole.user, text: user.text, failed: failed),
+      );
+      if (answer.isNotEmpty || thoughts.isNotEmpty) {
+        store.append(
+          ChatMessage(
+            role: ChatRole.assistant,
+            text: answer,
+            reasoning: thoughts,
+            failed: failed,
+            unfinished: failed && answer.isNotEmpty,
+          ),
+        );
+      }
+    }, preserveInMemory: true);
   }
 
   /// 诊断路径：发一句（抛错），保留给 --say 与既有集成测试。
   Future<void> say(String text) async {
     assistant = '';
+    reasoning = '';
     textSeq = null;
     audioSeq = null;
     turnDone = false;

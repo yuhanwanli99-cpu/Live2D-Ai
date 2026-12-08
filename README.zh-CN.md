@@ -1,6 +1,6 @@
 # Live2D-Ai
 
-**0.8.0-rc.6 收口候选（未发布）** — 面向 **Windows 11 x64** 的本地优先 **Live2D 皮套 ↔ AI 对话**接入服务。
+**0.8.0-rc.7 收口候选（未发布）** — 面向 **Windows 11 x64** 的本地优先 **Live2D 皮套 ↔ AI 对话**接入服务。
 
 实际发行形态是 **Windows 原生启动器 + 会话窗口 + 无窗宿主**；产品核心仍是三块，其余都在 Mod 边界后面：
 
@@ -77,7 +77,7 @@
 
 发布形态是 `scripts/pack-native-windows.ps1` 产出的 **Windows 11 x64 原生包**（便携 ZIP + 可选 setup.exe）。
 先核对 `SHA256SUMS.txt`，解压后双击 `live2d-ai-launcher.exe`；启动器负责拉起无窗宿主。
-包**未签名**，SmartScreen 可能提示；包内**不含任何皮套模型**，请自行合法取得并解压，打开会话后在「皮套库」选择 `.model3.json` 导入并使用。已导入的皮套可就地切换。桌宠等独立 Mod 通过启动器的「功能包」安装和管理。
+包**未签名**，SmartScreen 可能提示；包内**不含任何皮套模型**，请自行合法取得并解压，打开会话后在「皮套库」选择 `.model3.json` 导入并使用。已导入的皮套可就地切换。原生窗口支持舞台缩放和外观、本地会话历史，以及对话/语音独立自检。桌宠等独立 Mod 通过启动器的「功能包」安装和管理。
 详见 [packaging/windows/README.txt](packaging/windows/README.txt) 与 [Win11 x64 验收清单](packaging/windows/ACCEPTANCE-WIN11-x64.md)。
 
 ### 从源码构建
@@ -90,7 +90,7 @@ cargo build -p live2d-ai-desktop --release --target x86_64-pc-windows-gnu
 # 2) 启动器（Windows；入口必须是 launcher_main.dart）
 cd shell/flutter && flutter pub get && flutter build windows --release -t lib/launcher_main.dart
 # 3) 打包（加 -BuildSetup 出 setup.exe）
-pwsh scripts/pack-native-windows.ps1 -Version 0.8.0-rc.6 -Variant noskin \
+pwsh scripts/pack-native-windows.ps1 -Version 0.8.0-rc.7 -Variant noskin \
   -HostExe target/x86_64-pc-windows-gnu/release/live2d-ai-desktop.exe \
   -LauncherDir shell/flutter/build/windows/x64/runner/Release \
   -OutDir build/native/out -RustcVersion 1.98.1 -FlutterVersion 3.50.1 \

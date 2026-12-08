@@ -350,7 +350,7 @@ impl RenderCore {
 
     /// 渲染任意设备样本格式的回调缓冲：分块借道预分配 scratch，逐样本转换。
     /// `convert` 必须是纯函数（不得分配/加锁）。
-    pub(crate) fn render_into<T: Copy>(&mut self, out: &mut [T], convert: fn(f32) -> T) {
+    pub(crate) fn render_into<T: Copy>(&mut self, out: &mut [T], convert: impl Fn(f32) -> T) {
         for chunk in out.chunks_mut(self.scratch.len()) {
             // 字段级拆借：scratch 与其余状态互不相交，块内循环复用同一分配。
             let buf = &mut self.scratch[..chunk.len()];

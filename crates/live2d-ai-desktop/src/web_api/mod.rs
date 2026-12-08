@@ -117,6 +117,7 @@ pub mod models_routes;
 /// Mod 管理 HTTP API（节点 E5 补充，2026-08-30）：
 /// `GET /api/v1/mods` 与 `POST /api/v1/mods/{id}/{action}`。
 pub mod mods_routes;
+mod native_output;
 /// 0.4.6：**打包临时树专用**的宿主接线（七 Mod 静态链进 binary 时才编译）。
 /// 缺省提交不引用任何 Mod 实现，见 [`mod_front_routes`] 与 Cargo.toml 的
 /// `packed-mods` 特性说明。
@@ -230,6 +231,8 @@ pub enum RouteId {
     /// `POST /api/v1/playback`（0.3.14：浏览器播放忙上报；body `{"busy":bool}`）。
     /// 只映射 POST；其它 method 不命中，按既有口径落 `NotImplemented`。
     Playback,
+    /// `GET/PATCH /api/v1/audio/output` (native device volume and mute).
+    NativeOutput,
     /// `GET /api/v1/logs`（dev_mode 门控；W3 任务）。
     LogsGet,
     /// `GET /api/v1/logs/levels`（dev_mode 门控；W3 任务）。
@@ -262,6 +265,7 @@ impl RouteId {
             Self::ChatPost => "chat.post",
             Self::ChatStop => "chat.stop",
             Self::Playback => "playback",
+            Self::NativeOutput => "audio.output",
             Self::LogsGet => "logs.get",
             Self::LogsLevels => "logs.levels",
             Self::Models => "models",
@@ -327,6 +331,8 @@ pub fn match_route(method: &Method, path: &str) -> RouteId {
         // 按既有口径落回 `NotImplemented`（与 `settings/test/*` 等 POST-only
         // 端点同款；不在路由表里单独写 405）。
         RouteId::Playback
+    } else if path == "/api/v1/audio/output" && matches!(*method, Method::Get | Method::Patch) {
+        RouteId::NativeOutput
     } else if path == "/api/v1/logs" && *method == Method::Get {
         RouteId::LogsGet
     } else if path == "/api/v1/logs/levels" && *method == Method::Get {
@@ -418,6 +424,7 @@ pub struct ServerContext {
     /// 缺省闲；`busy=true` 后 120s 无新上报视为闲（warn 一次，**不丢队列**）。
     /// 外部注入泵的 `ready` 判据来源。
     pub playback_gate: std::sync::Arc<crate::web_api::playback_gate::PlaybackGate>,
+    pub(super) native_volume: Arc<crate::audio::native_volume::NativeVolume>,
     /// desk-pet 拆分 M1（2026-11-21）：HTTP bind 就绪信号（通用宿主能力）。
     ///
     /// `start_server` bind 成功后发布真实端口；前端 Mod（原生桌宠）的 UI
@@ -482,6 +489,7 @@ impl ServerContext {
             )),
             folder_processes: Arc::new(crate::folder_spawn::FolderProcesses::new()),
             playback_gate: Arc::new(crate::web_api::playback_gate::PlaybackGate::new()),
+            native_volume: Arc::default(),
             // M1：缺省 disabled；cli_entry 装配真实通道（见 with_readiness_signal）。
             readiness_signal: live2d_ai_mod_system::HostReadinessSignal::disabled(),
             frontend_events_hub,
@@ -598,6 +606,7 @@ impl ServerContext {
             // M1：动态装配路径与启动路径共享同一个前端事件 hub 与播放闸门。
             std::sync::Arc::clone(&self.frontend_events_hub),
             std::sync::Arc::clone(&self.playback_gate),
+            Arc::clone(&self.native_volume),
             // M1R：动态装配成功后 Playback 读数装进晚绑定持有者
             //（HostChannels 的 playback 能力从它现取）。
             self.playback_source.clone(),

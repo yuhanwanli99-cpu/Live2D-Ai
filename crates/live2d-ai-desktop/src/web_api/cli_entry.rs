@@ -177,6 +177,7 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
             // M1：启动路径与动态装配路径共享同一个前端事件 hub / 播放闸门。
             std::sync::Arc::clone(&ctx.frontend_events_hub),
             std::sync::Arc::clone(&ctx.playback_gate),
+            Arc::clone(&ctx.native_volume),
         ) {
             // M1：supervisor 与它的 Playback 读数一起返回（后者装进
             // `ctx.playback_source`，HostChannels 的 playback 能力从它现取）。
@@ -558,6 +559,7 @@ pub(crate) fn build_web_supervisor(
     show_reasoning: ReasoningGate,
     frontend_events: std::sync::Arc<live2d_ai_mod_system::FrontendEventHub>,
     playback_gate: std::sync::Arc<crate::web_api::playback_gate::PlaybackGate>,
+    native_volume: Arc<crate::audio::native_volume::NativeVolume>,
 ) -> Result<(Arc<SupervisorHandle>, live2d_ai_mod_system::ModPlayback), String> {
     let path = PathBuf::from(config_path);
     let settings =
@@ -582,8 +584,12 @@ pub(crate) fn build_web_supervisor(
     // browser：忙闸门 + `None` 电平（服务端无真实输出）；声卡失败：静音读数。
     let playback: live2d_ai_mod_system::ModPlayback;
     let audio: Option<Box<dyn crate::audio::PcmProducer>> = if server_audio {
-        match AudioOutputFacade::open_default(resolved.tts.spec, Duration::from_millis(200), muted)
-        {
+        native_volume.set_device(false, muted);
+        match AudioOutputFacade::open_default(
+            resolved.tts.spec,
+            Duration::from_millis(200),
+            Arc::clone(&native_volume),
+        ) {
             Ok(facade) => {
                 // S6：`desk_pet::bridge::install_mouth_snapshot` 已删除。
                 // 快照现在只喂通用的 `ModPlayback` 能力——任何 Mod 都能读，

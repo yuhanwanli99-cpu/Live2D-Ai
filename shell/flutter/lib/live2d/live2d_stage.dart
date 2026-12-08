@@ -34,6 +34,9 @@ class Live2DStage extends StatefulWidget {
     super.key,
     this.model,
     this.desktopPort,
+    this.transparentBackdrop = false,
+    this.showFps = true,
+    this.onFpsChanged,
     this.scale = 1.0,
     this.dark = true,
     this.stageColor,
@@ -60,6 +63,10 @@ class Live2DStage extends StatefulWidget {
   /// 会走热换并等**匹配 URL 的 loaded**；不会重载 iframe。
   final String? model;
   final int? desktopPort;
+  // Desktop may paint a backdrop outside the zoomable frame surface.
+  final bool transparentBackdrop;
+  final bool showFps;
+  final ValueChanged<int?>? onFpsChanged;
   final double scale;
   final bool dark;
 
@@ -317,10 +324,13 @@ class Live2DStageState extends State<Live2DStage>
     final bridge = _bridge;
     if (bridge != null) {
       bridge.removeListener(_onBridgeChanged);
+      bridge.fpsListenable.removeListener(_onFpsChanged);
       bridge.dispose();
     }
     super.dispose();
   }
+
+  void _onFpsChanged() => widget.onFpsChanged?.call(_bridge?.fps);
 
   void _onBridgeChanged() {
     if (!mounted) return;
@@ -398,6 +408,7 @@ class Live2DStageState extends State<Live2DStage>
     final previous = _bridge;
     if (previous != null) {
       previous.removeListener(_onBridgeChanged);
+      previous.fpsListenable.removeListener(_onFpsChanged);
       previous.dispose();
     }
     unawaited(_renderSubscription?.cancel());
@@ -406,6 +417,8 @@ class Live2DStageState extends State<Live2DStage>
     _renderSubscription = bridge.renderEvents.listen(_onRenderEvent);
     _modelLoadedSubscription = bridge.modelLoadedEvents.listen(_onModelLoaded);
     _bridge = bridge;
+    bridge.fpsListenable.addListener(_onFpsChanged);
+    _onFpsChanged();
     setState(() {});
     bridge.start();
     // ready 前会入队，ready 后按序 flush。
@@ -676,12 +689,13 @@ class Live2DStageState extends State<Live2DStage>
         // 拒绝了这个颜色时的兜底面）。两层必须同时变，否则会看到
         // 「底下的面已经到终色、上面的 iframe 还在旧色」。
         // 所以这里也读同一个插值值（P1-3）。
-        AnimatedBuilder(
-          animation: _stageColorMotion,
-          builder: (BuildContext context, Widget? _) => ColoredBox(
-            color: _displayedStageColor ?? appPaletteOf(context).stage,
+        if (!widget.transparentBackdrop)
+          AnimatedBuilder(
+            animation: _stageColorMotion,
+            builder: (BuildContext context, Widget? _) => ColoredBox(
+              color: _displayedStageColor ?? appPaletteOf(context).stage,
+            ),
           ),
-        ),
         host.buildLive2DHost(
           desktopPort: widget.desktopPort,
           key: ValueKey<int>(_generation),
@@ -706,7 +720,7 @@ class Live2DStageState extends State<Live2DStage>
         // 渲染面每秒一帧 fps，靠整棵舞台 `setState` 刷新等于每秒重建一次
         // 平台视图那一层；订阅之后重建面只剩这个几十像素的药丸
         // （值还没到 → 角标自己占零尺寸，不需要舞台重建）。
-        if (bridge != null && bridge.isReady)
+        if (widget.showFps && bridge != null && bridge.isReady)
           Positioned(right: 12, top: 12, child: _FpsBadge(bridge: bridge)),
       ],
     );

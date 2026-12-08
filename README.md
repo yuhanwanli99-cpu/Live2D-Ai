@@ -1,6 +1,6 @@
 # Live2D-Ai
 
-**0.8.0-rc.6 收口候选（未发布）** — a minimal, general-purpose **Live2D avatar ↔ AI dialogue** platform for **Windows 11 x64**.
+**0.8.0-rc.7 收口候选（未发布）** — a minimal, general-purpose **Live2D avatar ↔ AI dialogue** platform for **Windows 11 x64**.
 
 The shipped product is the **native Windows launcher + session windows + windowless host**;
 text → LLM (chat only) → TTS → lip-sync → Live2D render all run on the local host:
@@ -32,7 +32,7 @@ The base installer and ZIP ship without models. The source tree contains the **b
 - **Renderer** — [Ayagami](https://github.com/AyagamiDev/ayagami) (MIT OR Apache-2.0) + wgpu; **no** Live2D Cubism proprietary SDK in the Rust baseline.
 - **Native windows** — Flutter Desktop launcher + session windows; the host runs windowless
   and streams render/state over the local WS (see [docs/versions/0.8.md](docs/versions/0.8.md)).
-- **Model library** — extract the model and select its Cubism 3 `.model3.json` file in the native session. Switch and deactivate models in the same window.
+- **Model library** — extract the model and select its Cubism 3 `.model3.json` file in the native session. Switch and deactivate models in the same window, adjust the stage, and manage conversations stored locally.
 - **Desktop pet** — an optional process Mod. Install a trusted, separately obtained package from the launcher's Function Packages screen.
 
 ### Mods
@@ -115,7 +115,7 @@ cargo build -p live2d-ai-desktop --release --target x86_64-pc-windows-gnu
 # 2) launcher (from Windows; entry must be launcher_main.dart)
 cd shell/flutter && flutter pub get && flutter build windows --release -t lib/launcher_main.dart
 # 3) package (add -BuildSetup for setup.exe)
-pwsh scripts/pack-native-windows.ps1 -Version 0.8.0-rc.6 -Variant noskin \
+pwsh scripts/pack-native-windows.ps1 -Version 0.8.0-rc.7 -Variant noskin \
   -HostExe target/x86_64-pc-windows-gnu/release/live2d-ai-desktop.exe \
   -LauncherDir shell/flutter/build/windows/x64/runner/Release \
   -OutDir build/native/out -RustcVersion 1.98.1 -FlutterVersion 3.50.1 \

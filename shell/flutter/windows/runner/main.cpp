@@ -37,7 +37,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // give it a larger default. The launcher window stays a 480x360 panel.
   Win32Window::Size size(480, 360);
   if (command_line != nullptr && wcsstr(command_line, L"--session") != nullptr) {
-    size = Win32Window::Size(960, 640);
+    size = Win32Window::Size(1120, 720);
   }
   if (!window.Create(window_title, origin, size)) {
     return EXIT_FAILURE;

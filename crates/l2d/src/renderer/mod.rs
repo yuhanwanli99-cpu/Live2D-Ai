@@ -26,6 +26,7 @@
 mod gpu;
 mod model_core;
 mod offscreen;
+mod readback;
 pub mod tier;
 
 pub use gpu::GpuContext;
@@ -36,7 +37,6 @@ pub use tier::{RenderTier, texture_dimension_fits, texture_tier_notice};
 use std::{path::Path, sync::Arc};
 
 use ayagami_render::ModelRenderer;
-use ayagami_render::texture::{Texture, TextureManager};
 use glam::f32::{Affine2, Vec2};
 
 use crate::model::LoadedModel;
@@ -218,39 +218,6 @@ impl RgbaFrame {
             .save_with_format(path, image::ImageFormat::Png)
             .map_err(|e| std::io::Error::other(e.to_string()))
     }
-}
-
-/// 从离屏目标纹理阻塞读回直通 alpha 的 RGBA8 帧。
-///
-/// # 阻塞语义（诚实命名）
-///
-/// 1. `unpremultiply` 转直通 alpha 并提交 copy；
-/// 2. `device.poll(wait_indefinitely)` **真实阻塞**至队列排空——wgpu 保证
-///    buffer 映射回调在该次 poll 内触发；
-/// 3. 阻塞 `recv()` 收取回调结果（正常情况下此刻立即返回）。
-///
-/// 没有人为的重试循环、没有伪造的超时预算；若回调通道意外关闭
-/// （设备丢失等异常路径），返回类型化的 [`RenderError::ReadbackClosed`]。
-pub(crate) fn readback_rgba(gpu: &GpuContext, target: &Texture) -> Result<RgbaFrame, RenderError> {
-    let manager = TextureManager::new(gpu.device());
-    let straight = manager.unpremultiply(gpu.device(), gpu.queue(), target, true);
-
-    let (tx, rx) = std::sync::mpsc::channel::<image::DynamicImage>();
-    straight.download_to_image(gpu.device(), gpu.queue(), move |img| {
-        let _ = tx.send(img);
-    });
-
-    gpu.device()
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| RenderError::Poll(format!("readback wait failed: {e}")))?;
-
-    let img = rx.recv().map_err(|_| RenderError::ReadbackClosed)?;
-    let rgba = img.to_rgba8();
-    Ok(RgbaFrame {
-        width: rgba.width(),
-        height: rgba.height(),
-        pixels: rgba.into_raw(),
-    })
 }
 
 /// 由绑定的 [`LoadedModel`] 计算 Layout × 整画布的**逻辑**变换

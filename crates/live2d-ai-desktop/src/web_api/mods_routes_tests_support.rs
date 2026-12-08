@@ -29,6 +29,7 @@ pub(super) fn dummy_ctx(sec: SecurityContext) -> ServerContext {
         )),
         folder_processes: std::sync::Arc::new(crate::folder_spawn::FolderProcesses::new()),
         playback_gate: std::sync::Arc::new(crate::web_api::playback_gate::PlaybackGate::new()),
+        native_volume: std::sync::Arc::default(),
         // M1（2026-11-21）：测试上下文用缺省（disabled 信号 + 空 hub）。
         readiness_signal: live2d_ai_mod_system::HostReadinessSignal::disabled(),
         frontend_events_hub: std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::new()),

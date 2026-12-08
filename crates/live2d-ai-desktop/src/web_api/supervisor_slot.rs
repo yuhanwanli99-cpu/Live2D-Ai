@@ -116,6 +116,7 @@ impl SupervisorSlot {
         mod_registry: std::sync::Arc<std::sync::Mutex<crate::mod_registry::ModRegistry>>,
         frontend_events: std::sync::Arc<live2d_ai_mod_system::FrontendEventHub>,
         playback_gate: std::sync::Arc<crate::web_api::playback_gate::PlaybackGate>,
+        native_volume: Arc<crate::audio::native_volume::NativeVolume>,
         // M1R：动态装配成功后把 Playback 读数装进**晚绑定持有者**——
         // HostChannels 的 playback 能力从它现取，Mod 因此拿到完整能力
         //（旧实现把这里返回的 ModPlayback 直接丢弃，动态装配后
@@ -171,6 +172,7 @@ impl SupervisorSlot {
             reasoning_gate,
             frontend_events,
             playback_gate,
+            native_volume,
         ) {
             Ok((handle, playback)) => {
                 // M1R：Playback 读数进晚绑定持有者（say / session_prompts 走

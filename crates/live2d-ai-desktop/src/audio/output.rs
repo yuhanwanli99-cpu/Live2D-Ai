@@ -6,16 +6,17 @@
 //!   经完整链路播放并观测）。
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use live2d_ai_runtime::AudioSpec;
 
+use crate::audio::native_volume::NativeVolume;
 use crate::audio::prepared::AudioSmokeReport;
 use crate::audio::prepared::PreparedPcm;
 use crate::audio::prepared::TryEnqueue;
-use crate::audio::ring::PlaybackHandle;
-use crate::audio::ring::detached_pair;
+use crate::audio::ring::{PlaybackHandle, RenderCore, detached_pair};
 use crate::audio::{
     AudioOutputError, MouthSnapshot, OutputStats, f32_to_i16, f32_to_u16, passthrough_f32,
 };
@@ -62,14 +63,14 @@ impl AudioOutputFacade {
     ///
     /// - `source_spec`：入队 PCM 的源规格（如 TTS 默认 24 kHz mono）；
     /// - `buffering`：环形缓冲目标时长（按设备域换算容量，≥10 ms）。
-    /// - `muted`：保留设备时钟和口型读数，只将送往设备的样本置静音。
+    /// - `volume`：在口型电平采样后调整实际设备的输出音量。
     ///
     /// 无默认设备/配置不可用 → [`AudioOutputError::NoDevice`] /
     /// [`AudioOutputError::Config`]（环境类错误）。
-    pub fn open_default(
+    pub(crate) fn open_default(
         source_spec: AudioSpec,
         buffering: Duration,
-        muted: bool,
+        volume: Arc<NativeVolume>,
     ) -> Result<Self, AudioOutputError> {
         let host = cpal::default_host();
         let device = host
@@ -106,19 +107,20 @@ impl AudioOutputFacade {
         // 流错误回调（非实时数据路径）：置位健康闩并记录（只置位不复位，
         // 复位/重开设备属上层策略 D8）。
         let fault_sink = handle.shared_state();
+        let device_volume = Arc::clone(&volume);
+        let forced_muted = volume.level().forced_muted;
         let err_fn = move |err: cpal::Error| {
             fault_sink.mark_fault();
+            device_volume.set_device(false, forced_muted);
             tracing::warn!(%err, "audio output stream error（声卡健康闩已置位）");
         };
 
+        let device_volume = Arc::clone(&volume);
         let stream = match sample_format {
             cpal::SampleFormat::F32 => device.build_output_stream::<f32, _, _>(
                 config,
                 move |data: &mut [f32], _| {
-                    render.render_into(data, passthrough_f32);
-                    if muted {
-                        data.fill(0.0);
-                    }
+                    render_device(&mut render, data, &volume, passthrough_f32);
                 },
                 err_fn,
                 None,
@@ -126,10 +128,7 @@ impl AudioOutputFacade {
             cpal::SampleFormat::I16 => device.build_output_stream::<i16, _, _>(
                 config,
                 move |data: &mut [i16], _| {
-                    render.render_into(data, f32_to_i16);
-                    if muted {
-                        data.fill(0);
-                    }
+                    render_device(&mut render, data, &volume, f32_to_i16);
                 },
                 err_fn,
                 None,
@@ -137,10 +136,7 @@ impl AudioOutputFacade {
             cpal::SampleFormat::U16 => device.build_output_stream::<u16, _, _>(
                 config,
                 move |data: &mut [u16], _| {
-                    render.render_into(data, f32_to_u16);
-                    if muted {
-                        data.fill(f32_to_u16(0.0));
-                    }
+                    render_device(&mut render, data, &volume, f32_to_u16);
                 },
                 err_fn,
                 None,
@@ -148,9 +144,11 @@ impl AudioOutputFacade {
             other => unreachable!("format_label 分支已拦截其它格式: {other}"),
         }
         .map_err(|e| AudioOutputError::Stream(format!("{e}")))?;
-        stream
-            .play()
-            .map_err(|e| AudioOutputError::Stream(format!("{e}")))?;
+        device_volume.set_device(true, forced_muted);
+        if let Err(e) = stream.play() {
+            device_volume.set_device(false, forced_muted);
+            return Err(AudioOutputError::Stream(format!("{e}")));
+        }
 
         Ok(Self {
             stream,
@@ -232,6 +230,36 @@ impl AudioOutputFacade {
     }
 }
 
+/// The render core meters speech before the final device gain is applied.
+fn render_device<T: Copy>(
+    render: &mut RenderCore,
+    data: &mut [T],
+    volume: &NativeVolume,
+    convert: impl Fn(f32) -> T,
+) {
+    let gain = volume.gain();
+    render.render_into(data, |sample| convert(sample * gain));
+}
+
+#[cfg(test)]
+#[test]
+fn native_volume_applies_after_mouth_meter() {
+    let spec = AudioSpec::default();
+    let (mut handle, mut render) = detached_pair(1024, spec, spec).unwrap();
+    let volume = NativeVolume::default();
+    let mut data = [0.0_f32; 1024];
+    handle.enqueue_pcm_f32(&[0.5; 1024]);
+    volume.update(Some(50), None);
+    render_device(&mut render, &mut data, &volume, passthrough_f32);
+    assert_eq!(data, [0.25; 1024]);
+
+    handle.enqueue_pcm_f32(&[0.5; 1024]);
+    volume.update(None, Some(true));
+    render_device(&mut render, &mut data, &volume, passthrough_f32);
+    assert_eq!(data, [0.0; 1024]);
+    assert!(handle.mouth_snapshot().level() > 0.1);
+}
+
 /// `--audio-smoke` 执行体：生成短促 440 Hz 低音量正弦（或数字静音），
 /// 经完整链路（重采样/映射 → SPSC 环 → 回调 → RMS）播放并观测。
 ///
@@ -264,7 +292,7 @@ pub fn run_audio_smoke(
     // 环形缓冲按 min(时长, 250 ms) + 余量的目标缓冲打开；生成端按 ~20 ms
     // 步进节流喂入，模拟真实 TTS 流式到达。
     let buffering = duration.min(Duration::from_millis(250)) + Duration::from_millis(50);
-    let mut facade = AudioOutputFacade::open_default(source_spec, buffering, false)?;
+    let mut facade = AudioOutputFacade::open_default(source_spec, buffering, Arc::default())?;
     let summary = facade.summary().clone();
 
     // 生成 + 节流入队（相位连续的正弦，幅度 0.05 低音量）。

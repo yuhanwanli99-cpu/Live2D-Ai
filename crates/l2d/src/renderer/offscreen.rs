@@ -12,9 +12,8 @@ use std::sync::Arc;
 use ayagami_render::texture::Texture;
 use glam::u32::UVec2;
 
-use super::{
-    GpuContext, ModelRendererCore, RenderError, RenderTier, RgbaFrame, readback_rgba, validate_size,
-};
+use super::readback::RgbaReadback;
+use super::{GpuContext, ModelRendererCore, RenderError, RenderTier, RgbaFrame, validate_size};
 use crate::model::LoadedModel;
 
 /// headless 离屏渲染器（便利层）。
@@ -22,6 +21,7 @@ pub struct OffscreenRenderer {
     gpu: Arc<GpuContext>,
     core: ModelRendererCore,
     target: Texture,
+    readback: RgbaReadback,
     width: u32,
     height: u32,
 }
@@ -90,12 +90,14 @@ impl OffscreenRenderer {
     ) -> Result<Self, RenderError> {
         validate_size(width, height)?;
         let target = create_target(&gpu, width, height);
+        let readback = RgbaReadback::new(&gpu, &target);
         let mut core = ModelRendererCore::new(Arc::clone(&gpu))?;
         core.set_viewport(width, height)?;
         Ok(Self {
             gpu,
             core,
             target,
+            readback,
             width,
             height,
         })
@@ -128,6 +130,7 @@ impl OffscreenRenderer {
             return Ok(());
         }
         self.target = create_target(&self.gpu, width, height);
+        self.readback = RgbaReadback::new(&self.gpu, &self.target);
         self.core.set_viewport(width, height)?;
         self.width = width;
         self.height = height;
@@ -154,9 +157,21 @@ impl OffscreenRenderer {
     ///
     /// 读回语义见模块文档（诚实命名阻塞：无伪造超时预算）。
     pub fn render_frame(&mut self) -> Result<RgbaFrame, RenderError> {
+        let mut pixels = Vec::with_capacity(self.width as usize * self.height as usize * 4);
+        self.append_frame_rgba(&mut pixels)?;
+        Ok(RgbaFrame {
+            width: self.width,
+            height: self.height,
+            pixels,
+        })
+    }
+
+    /// Render and append a tightly packed straight-alpha RGBA8 frame.
+    /// The caller may prepend a transport header before calling this method.
+    pub fn append_frame_rgba(&mut self, out: &mut Vec<u8>) -> Result<(), RenderError> {
         self.core
-            .render_to_view(&self.target.view, self.target.texture.format())?;
-        readback_rgba(&self.gpu, &self.target)
+            .render_to_view_submit(&self.target.view, self.target.texture.format())?;
+        self.readback.append(&self.gpu, out)
     }
 }
 

@@ -7,6 +7,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -245,6 +246,43 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 50));
       expect(link.state.value.seq, 5);
       expect(link.state.value.frames, framesAfter5);
+    });
+
+    test('产品 FPS 只统计新呈现帧，不显示宿主帧率', () async {
+      final FakeFrameServer server = await FakeFrameServer.start();
+      addTearDown(server.dispose);
+      final List<int> observed = <int>[];
+      final DesktopFrameLink link = DesktopFrameLink(
+        uri: server.uri,
+        autoReconnect: false,
+        measurePresentedFps: true,
+        onTransport: (Live2DTransport transport) {
+          transport.events.listen((String raw) {
+            final Map<String, dynamic> message =
+                jsonDecode(raw) as Map<String, dynamic>;
+            if (message['type'] == 'fps') {
+              observed.add((message['fps'] as num).round());
+            }
+          });
+        },
+      );
+      addTearDown(link.dispose);
+      await link.connect();
+      final WebSocket socket = await server.firstSocket;
+      socket
+        ..add('{"type":"fps","fps":999}')
+        ..add(frameBytes(width: 2, height: 2, seq: 1));
+      await waitFor(() => link.state.value.seq == 1);
+      for (int i = 0; i < 8; i++) {
+        link.reportPresented(link.state.value);
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 1050));
+      expect(observed, isEmpty);
+      socket.add(frameBytes(width: 2, height: 2, seq: 2));
+      await waitFor(() => link.state.value.seq == 2);
+      link.reportPresented(link.state.value);
+      await waitFor(() => observed.isNotEmpty);
+      expect(observed.single, inInclusiveRange(1, 2));
     });
 
     test('停用清除旧画面，宿主重启后接收较小的帧号', () async {

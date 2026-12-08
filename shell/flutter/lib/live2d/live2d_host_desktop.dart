@@ -184,6 +184,7 @@ class DesktopFrameLink {
     this.reconnectDelay = desktopFrameReconnectDelay,
     this.connectTimeout = const Duration(seconds: 4),
     this.onTransport,
+    this.measurePresentedFps = false,
   });
 
   /// 帧通道地址，例如 `ws://127.0.0.1:18080/ws/render`。
@@ -192,6 +193,10 @@ class DesktopFrameLink {
   final bool autoReconnect;
   final Duration reconnectDelay;
   final Duration connectTimeout;
+
+  /// Native product windows report their own paint rate rather than the
+  /// renderer's frame generation rate.
+  final bool measurePresentedFps;
 
   /// 连接成功后回调一次（每次重连成功都会带**新的** transport 再回调一次）。
   final void Function(Live2DTransport transport)? onTransport;
@@ -205,6 +210,11 @@ class DesktopFrameLink {
   bool _disposed = false;
   bool _connecting = false;
   int _frameGeneration = 0;
+  bool _decoding = false;
+  DesktopFrame? _pendingFrame;
+  final Stopwatch _presentWindow = Stopwatch();
+  int _presentCount = 0;
+  int? _lastPresentedSeq;
   DesktopTextTransport? _transport;
 
   bool get disposed => _disposed;
@@ -291,14 +301,16 @@ class DesktopFrameLink {
       // 文本 = JSON 协议 v1（与 web iframe postMessage 载荷同构）。
       try {
         final Object? message = jsonDecode(data);
-        if (message is Map &&
-            const <String>{
-              'loading',
-              'no-model',
-              'model-missing',
-              'error',
-            }.contains(message['type'])) {
-          _clearFrame();
+        if (message is Map) {
+          if (measurePresentedFps && message['type'] == 'fps') return;
+          if (const <String>{
+            'loading',
+            'no-model',
+            'model-missing',
+            'error',
+          }.contains(message['type'])) {
+            _clearFrame();
+          }
         }
       } on FormatException {
         // The bridge handles malformed text messages.
@@ -322,13 +334,34 @@ class DesktopFrameLink {
       // 乱序/重复的旧帧：丢弃，不倒退序号也不重复呈现。
       return;
     }
+    if (_decoding) {
+      if (frame.seq > (_pendingFrame?.seq ?? -1)) {
+        _pendingFrame = frame;
+      }
+      return;
+    }
+    _decodeFrame(frame);
+  }
+
+  void _decodeFrame(DesktopFrame frame) {
+    _decoding = true;
     final int generation = _frameGeneration;
     ui.decodeImageFromPixels(
       frame.rgba,
       frame.width,
       frame.height,
       ui.PixelFormat.rgba8888,
-      (ui.Image image) => _onImage(frame.seq, generation, image),
+      (ui.Image image) {
+        _decoding = false;
+        _onImage(frame.seq, generation, image);
+        final DesktopFrame? pending = _pendingFrame;
+        _pendingFrame = null;
+        if (!_disposed &&
+            pending != null &&
+            pending.seq > (state.value.seq ?? -1)) {
+          _decodeFrame(pending);
+        }
+      },
       rowBytes: frame.width * 4,
     );
   }
@@ -370,8 +403,43 @@ class DesktopFrameLink {
     );
   }
 
-  void _clearFrame() {
+  /// Count a new frame once after Flutter has completed drawing that image.
+  void reportPresented(DesktopRenderState rendered) {
+    if (_disposed || !measurePresentedFps || !state.value.connected) return;
+    final int? seq = rendered.seq;
+    if (seq == null ||
+        seq == _lastPresentedSeq ||
+        !identical(rendered.image, state.value.image)) {
+      return;
+    }
+    if (!_presentWindow.isRunning) _presentWindow.start();
+    _lastPresentedSeq = seq;
+    _presentCount++;
+    final int elapsed = _presentWindow.elapsedMicroseconds;
+    if (elapsed >= Duration.microsecondsPerSecond) {
+      final int fps = (_presentCount * Duration.microsecondsPerSecond / elapsed)
+          .round();
+      _transport?.addFromHost(
+        jsonEncode(<String, Object>{'type': 'fps', 'fps': fps}),
+      );
+      _presentCount = 0;
+      _presentWindow.reset();
+    }
+  }
+
+  void _resetFrameGeneration() {
     _frameGeneration++;
+    _pendingFrame = null;
+    _presentCount = 0;
+    _lastPresentedSeq = null;
+    _presentWindow
+      ..stop()
+      ..reset();
+  }
+
+  void _clearFrame() {
+    _resetFrameGeneration();
+    if (measurePresentedFps) _transport?.addFromHost('{"type":"fps","fps":0}');
     final DesktopRenderState current = state.value;
     _emit(
       DesktopRenderState(
@@ -387,7 +455,7 @@ class DesktopFrameLink {
     // 断线：transport 实例保留，但 events 结束（与 iframe 断开同语义）。
     _transport?.endEvents();
     if (_disposed) return;
-    _frameGeneration++;
+    _resetFrameGeneration();
     final DesktopRenderState current = state.value;
     _emit(
       DesktopRenderState(
@@ -424,6 +492,7 @@ class DesktopFrameLink {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    _resetFrameGeneration();
     _retry?.cancel();
     _retry = null;
     final WebSocket? socket = _socket;
@@ -566,6 +635,7 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
     if (port == null) return null;
     return DesktopFrameLink(
       uri: Uri.parse('ws://127.0.0.1:$port$desktopFramePath'),
+      measurePresentedFps: !widget.showFrameDiagnostics,
       onTransport: widget.onTransport,
     );
   }
@@ -583,6 +653,7 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.link != widget.link ||
         oldWidget.port != widget.port ||
+        oldWidget.showFrameDiagnostics != widget.showFrameDiagnostics ||
         oldWidget.onTransport != widget.onTransport) {
       _link?.state.removeListener(_onStateChanged);
       unawaited(_owned?.dispose());
@@ -614,14 +685,15 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
       builder: (BuildContext context, DesktopRenderState state, Widget? child) {
         final ui.Image? image = state.image;
         if (!widget.showFrameDiagnostics) {
-          return image == null ||
-                  state.connection != DesktopRenderConnection.connected
-              ? const SizedBox.shrink()
-              : RawImage(
-                  image: image,
-                  fit: BoxFit.contain,
-                  filterQuality: FilterQuality.low,
-                );
+          if (image == null || !state.connected) return const SizedBox.shrink();
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && identical(link, _link)) link.reportPresented(state);
+          });
+          return RawImage(
+            image: image,
+            fit: BoxFit.contain,
+            filterQuality: FilterQuality.low,
+          );
         }
         return Stack(
           fit: StackFit.expand,

@@ -11,8 +11,10 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 
+import 'launcher/config_dir.dart';
 import 'launcher/launcher_io.dart';
 import 'launcher/launcher_view.dart';
+import 'launcher/session_appearance.dart';
 import 'launcher/session_client.dart';
 import 'launcher/session_view.dart';
 
@@ -37,9 +39,17 @@ void main(List<String> args) {
   if (sessionMode) {
     final SessionController session = _sessionFromArgs(entryArgs);
     bool diagnosticsPending = true;
+    final String? configDir = chooseConfigDir(
+      exePath: Platform.resolvedExecutable,
+      env: Platform.environment,
+      writable: directoryIsWritable,
+    );
     runApp(
       SessionApp(
         controller: session,
+        appearanceStore: configDir == null
+            ? null
+            : SessionAppearanceStore(configDir),
         connect: () async {
           if (diagnosticsPending) {
             diagnosticsPending = false;
@@ -91,6 +101,8 @@ Future<void> _runSession(SessionController session, List<String> args) async {
     hostPid = await ensureHostListening(session.port);
     if (diagnostic) {
       await session.saveSetting();
+    } else {
+      await session.enableLocalHistory();
     }
     await session.loadSettings();
     await session.connectEvents();

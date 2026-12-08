@@ -93,6 +93,7 @@ fn ensure_after_patch_reports_a_failed_reload() {
         // hub / gate 不会被触碰，给共享的空实例即可）。
         std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::new()),
         std::sync::Arc::new(crate::web_api::playback_gate::PlaybackGate::new()),
+        Arc::default(),
         // M1R：空 PlaybackSource（本用例不触动态装配成功分支）。
         crate::web_api::mod_capabilities::PlaybackSource::new(),
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
