@@ -95,6 +95,7 @@ try {
   if (-not $StartMenuDir) { $StartMenuDir = [Environment]::GetFolderPath('Programs') }
   try {
     Remove-ManagedShortcut (Join-Path $DesktopDir 'Live2D-Ai.lnk') (Join-Path $install 'live2d-ai-launcher.exe')
+    Remove-ManagedShortcut (Join-Path $StartMenuDir 'Live2D-Ai.lnk') (Join-Path $install 'live2d-ai-launcher.exe')
     Remove-ManagedShortcut (Get-MaintenanceShortcutPath $StartMenuDir) (Join-Path $install 'uninstall.cmd')
   } catch { Write-Warning "程序已经卸载；请手动移除旧快捷方式。$($_.Exception.Message)" }
   if ($dataBackup) { Write-Host "[uninstall] 用户数据备份：$dataBackup" }

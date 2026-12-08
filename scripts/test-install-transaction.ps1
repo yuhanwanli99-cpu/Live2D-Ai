@@ -29,6 +29,7 @@ $install = Join-Path $sandbox '中文 Live2D-Ai'
 $desktop = Join-Path $sandbox 'Desktop'
 $programs = Join-Path $sandbox 'Programs'
 $desktopLink = Join-Path $desktop 'Live2D-Ai.lnk'
+$programLink = Join-Path $programs 'Live2D-Ai.lnk'
 $uninstallLink = Join-Path $programs 'Uninstall Live2D-Ai.lnk'
 $installArgs = @('-SourceDir', $payload, '-InstallDir', $install, '-DesktopDir', $desktop, '-StartMenuDir', $programs, '-NoLaunch')
 $uninstallArgs = @('-DesktopDir', $desktop, '-StartMenuDir', $programs)
@@ -62,6 +63,10 @@ try {
   $info = Get-Content -LiteralPath (Join-Path $install '.install-info.json') -Raw -Encoding UTF8 | ConvertFrom-Json
   Check ($info.version -eq $manifest.version -and $info.install_root -eq $install) 'installation marker binds version and local path'
   Check (Test-Path -LiteralPath $desktopLink -PathType Leaf) 'desktop shortcut exists'
+  Check (Test-Path -LiteralPath $programLink -PathType Leaf) 'Start Menu launch shortcut exists'
+  $programShortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($programLink)
+  Check ($programShortcut.TargetPath -eq (Join-Path $install 'live2d-ai-launcher.exe') -and
+         $programShortcut.WorkingDirectory -eq $install) 'Start Menu opens installed launcher in the install directory'
   Check (Test-Path -LiteralPath $uninstallLink -PathType Leaf) 'Start Menu uninstall shortcut exists'
   $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($uninstallLink)
   Check ($shortcut.TargetPath -eq (Join-Path $install 'uninstall.cmd')) 'Start Menu opens installed uninstall.cmd'
@@ -164,7 +169,9 @@ try {
   Check ($LASTEXITCODE -eq 4 -and (Get-HostHash) -eq $hostEntry.sha256) 'shortcut failure reports committed installation'
   & $engine @winPs $uninstaller @uninstallArgs -KeepData
   Check ($LASTEXITCODE -eq 0 -and -not (Test-Path -LiteralPath $install)) 'installed uninstaller removed managed directory'
-  Check (-not (Test-Path -LiteralPath $desktopLink) -and -not (Test-Path -LiteralPath $uninstallLink)) 'both owned shortcuts removed'
+  Check (-not (Test-Path -LiteralPath $desktopLink) -and
+         -not (Test-Path -LiteralPath $programLink) -and
+         -not (Test-Path -LiteralPath $uninstallLink)) 'all owned shortcuts removed'
   $saved = Get-ChildItem -LiteralPath $sandbox -Directory -Filter '*-userdata-*' | Select-Object -First 1
   Check ($saved -and (Test-Path -LiteralPath (Join-Path $saved.FullName '.env'))) 'KeepData stored settings in sibling backup'
   if ($saved) {

@@ -161,6 +161,8 @@ try {
     if (-not $StartMenuDir) { $StartMenuDir = [Environment]::GetFolderPath('Programs') }
     try { Set-InstallShortcut (Join-Path $DesktopDir 'Live2D-Ai.lnk') $launcher $install }
     catch { $shortcutFailures += $_.Exception.Message }
+    try { Set-InstallShortcut (Join-Path $StartMenuDir 'Live2D-Ai.lnk') $launcher $install }
+    catch { $shortcutFailures += $_.Exception.Message }
     try { Set-InstallShortcut (Get-MaintenanceShortcutPath $StartMenuDir) (Join-Path $install 'uninstall.cmd') $env:TEMP }
     catch { $shortcutFailures += $_.Exception.Message }
   }
