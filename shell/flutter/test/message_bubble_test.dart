@@ -77,7 +77,8 @@ void main() {
       );
       final TextSpan code = spansOf(tester)
           .firstWhere((TextSpan s) => s.text == 'flutter test');
-      expect(code.style?.fontFamily, 'monospace');
+      expect(code.style?.fontFamily, 'Consolas');
+      expect(code.style?.fontFamilyFallback, contains('Microsoft YaHei UI'));
       expect(code.style?.backgroundColor, isNotNull);
     });
 

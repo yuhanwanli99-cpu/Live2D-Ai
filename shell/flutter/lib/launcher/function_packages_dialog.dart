@@ -6,6 +6,7 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 
 import '../design/tokens.dart';
+import '../ui/theme.dart';
 import 'function_packages.dart';
 
 Future<void> showFunctionPackagesDialog(
@@ -168,7 +169,7 @@ class _FunctionPackagesDialogState extends State<FunctionPackagesDialog> {
               const Text('请选择含 mod.toml 的已解压目录。安装并启用会运行其中的程序，请确认来源可信。'),
               const SizedBox(height: Space.s2),
               if (selected != null) ...<Widget>[
-                SelectableText(selected),
+                SelectableText(selected, style: kAppCodeFont),
                 const SizedBox(height: Space.s2),
               ],
               Wrap(

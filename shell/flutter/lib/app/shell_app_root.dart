@@ -116,8 +116,9 @@ class _Live2DShellAppState extends State<Live2DShellApp> {
   /// 存储被禁）由调用方决定怎么如实告诉用户——这里不再静默吞掉。
   bool _update(DisplayPrefs next) {
     if (next == _prefs) return true;
+    if (!saveDisplayPrefs(widget.configDirectory, next)) return false;
     setState(() => _prefs = next);
-    return saveDisplayPrefs(widget.configDirectory, next);
+    return true;
   }
 
   @override

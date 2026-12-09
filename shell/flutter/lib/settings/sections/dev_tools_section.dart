@@ -30,6 +30,7 @@ import '../../api/diagnostics_api.dart';
 import '../../api/models_api.dart';
 import '../../api/mods_api.dart';
 import '../../design/tokens.dart';
+import '../../live2d/stage_render_diagnostics.dart';
 import '../mods/mod_panel.dart';
 import '../mods/mod_panels.dart';
 import '../../ui/emphasized_text.dart';
@@ -268,9 +269,7 @@ class ModelsSection extends StatelessWidget {
                           ? null
                           : () => onActivate!(m.id),
                       child: Text(
-                        busyId == m.id
-                            ? '激活中…'
-                            : (m.builtin ? '切回出厂模型' : '激活'),
+                        busyId == m.id ? '激活中…' : (m.builtin ? '切回出厂模型' : '激活'),
                       ),
                     ),
             ),
@@ -299,15 +298,12 @@ class ModelsSection extends StatelessWidget {
         if (devMode)
           const Padding(
             padding: EdgeInsets.only(top: Space.s3),
-            child: Text(
-              '请选择模型的 .model3.json 文件，并保留同一目录下的贴图和动作文件。',
-            ),
+            child: Text('请选择模型的 .model3.json 文件，并保留同一目录下的贴图和动作文件。'),
           ),
       ],
     );
   }
 }
-
 
 // ──────────────────────────────────────────────── Mod 运行态（Wave 3）
 
@@ -435,4 +431,3 @@ Map<String, Object?> _stringKeyed(Map<Object?, Object?> raw) {
 }
 
 // ────────────────────────────────────────────────────────────── Mod
-

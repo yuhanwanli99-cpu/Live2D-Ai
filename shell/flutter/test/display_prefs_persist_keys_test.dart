@@ -1,4 +1,4 @@
-/// **E12：DisplayPrefs 落盘 15 键全集守卫**（2026-10-06 起，2026-10-07 收成 15 键）。
+/// 检查 DisplayPrefs 的所有字段都能保存和读回。
 ///
 /// # 为什么要有这条门禁
 ///
@@ -17,10 +17,10 @@
 ///
 /// # 四条判据（少一个键 / 多一个键 / 改名 / 字段与键脱节 ⇒ 红）
 ///
-/// 1. toJson() 的键集合 == 本文件手写的 15 键全集 [kPersistedKeys]；
+/// 1. toJson() 的键集合 == [kPersistedKeys]；
 /// 2. const DisplayPrefs({...}) 的 this.<字段> 集合 == 同一份键集合
 ///    （**读库 + 它的全部 part**：readLibrarySource，拆分后扫描面不缩水）；
-/// 3. 表驱动：15 个键逐个「非默认值 → toJson → fromJson」往返，
+/// 3. 所有字段逐个「非默认值 → toJson → fromJson」往返，
 ///    并断言该键确实出现在 JSON 里、且与默认值不同（防「键在但值没落盘」）；
 /// 4. 未知键被忽略；旧版本键（shellImage / stageImage / 已删的样式键）仍被
 ///    迁移或被**忽略**——迁移只发生一次，写回不再产生旧键。
@@ -29,7 +29,6 @@
 ///
 /// 判据 2 是**源码扫描**：它证明「构造函数声明的字段集合」与「落盘键集合」
 /// 一致，不证明 fromJson 真的读了每一个键——后者由判据 3 的逐键往返覆盖。
-/// 两者合起来才等于「15 键闭环」。
 library;
 
 import 'package:flutter_test/flutter_test.dart';
@@ -40,13 +39,14 @@ import 'package:live2d_ai_shell/settings/display_prefs.dart';
 
 import 'support/dart_library.dart';
 
-/// 落盘契约：**15 键全集**（toJson 的键 == 构造函数的 15 个字段）。
+/// 落盘契约：toJson 的键与构造函数的字段相同。
 ///
 /// 加字段时**必须**同时改这里、[kPersistedKeyCount] 与 [nonDefaultPrefs]，
 /// 并且把它写进 toJson / fromJson / copyWith——漏一个就红。
 const Set<String> kPersistedKeys = <String>{
   'theme',
   'backgrounds',
+  'startupBackgroundId',
   'backgroundOpacity',
   'backgroundEnabled',
   'slideInterval',
@@ -63,7 +63,7 @@ const Set<String> kPersistedKeys = <String>{
 };
 
 /// 键总数（与 [kPersistedKeys] 分开写，是为了让「改了一个忘了另一个」也红）。
-const int kPersistedKeyCount = 15;
+const int kPersistedKeyCount = 16;
 
 /// 2026-10-07 外观卡片简化时**从落盘面删除**的键。
 ///
@@ -87,12 +87,15 @@ const String kTinyImage = 'data:image/png;base64,iVBORw0KGgo=';
 
 /// 每个键的「非默认值」样本：一份只把那一个字段改成非默认值的偏好。
 ///
-/// 表驱动（而不是 15 条手写 test）的理由：**加第 16 个字段时，
-/// 忘记加样本会比忘记写测试更早暴露**——下面的「表覆盖全集」断言会红。
+/// 加字段时也要加一个样本，确保它能写入并读回。
 final Map<String, DisplayPrefs> nonDefaultPrefs = <String, DisplayPrefs>{
   'theme': const DisplayPrefs(theme: AppThemeId.white),
   'backgrounds': const DisplayPrefs(
     backgrounds: <BackgroundItem>[BackgroundImage(id: 'bg-1')],
+  ),
+  'startupBackgroundId': const DisplayPrefs(
+    backgrounds: <BackgroundItem>[BackgroundImage(id: 'bg-1')],
+    startupBackgroundId: 'bg-1',
   ),
   'backgroundOpacity': const DisplayPrefs(backgroundOpacity: 0.42),
   'backgroundEnabled': const DisplayPrefs(backgroundEnabled: false),
@@ -127,13 +130,14 @@ Set<String> constructorFields(String source) {
   final int end = source.indexOf('});', start);
   expect(end, greaterThan(start), reason: '构造函数没有正常收尾（找不到 });）');
   final String ctor = source.substring(start, end);
-  return RegExp(
-    r'this\.(\w+)',
-  ).allMatches(ctor).map((RegExpMatch m) => m.group(1)!).toSet();
+  return RegExp(r'this\.(\w+)')
+      .allMatches(ctor)
+      .map((RegExpMatch m) => m.group(1)!)
+      .toSet();
 }
 
 void main() {
-  group('落盘 15 键全集（E12）', () {
+  group('偏好写入和读回', () {
     test('toJson 的键集合 == 手写全集（少一个 / 多一个 / 改名都红）', () {
       final Set<String> actual = const DisplayPrefs().toJson().keys.toSet();
       expect(
@@ -166,13 +170,13 @@ void main() {
       );
     });
 
-    test('非默认值样本表覆盖全部 15 键（加字段忘了加样本也红）', () {
+    test('每个保存的字段都有非默认值样本', () {
       expect(nonDefaultPrefs.keys.toSet(), kPersistedKeys);
       expect(nonDefaultPrefs, hasLength(kPersistedKeyCount));
     });
 
     for (final String key in kPersistedKeys) {
-      test('键 $key 落到 JSON 且能原样读回（其余 14 键不变）', () {
+      test('键 $key 落到 JSON 且能原样读回', () {
         final DisplayPrefs base = const DisplayPrefs();
         final DisplayPrefs changed = nonDefaultPrefs[key]!;
         final Map<String, Object?> json = changed.toJson();
@@ -230,11 +234,7 @@ void main() {
       final DisplayPrefs p = DisplayPrefs.fromJson(<String, Object?>{
         'shellImage': kTinyImage,
       });
-      expect(
-        p.backgrounds,
-        hasLength(1),
-        reason: 'rc.5 的单张壳背景图必须迁进背景库',
-      );
+      expect(p.backgrounds, hasLength(1), reason: 'rc.5 的单张壳背景图必须迁进背景库');
       expect(
         p.backgrounds.single,
         BackgroundImage(id: backgroundIdOf(kTinyImage), dataUrl: kTinyImage),
@@ -300,9 +300,8 @@ void main() {
         reason: '测试夹具本身要落在边界上，否则下面两条不是边界断言',
       );
       expect(
-        DisplayPrefs.fromJson(<String, Object?>{
-          'stageImage': okAtLimit,
-        }).backgrounds,
+        DisplayPrefs.fromJson(<String, Object?>{'stageImage': okAtLimit})
+            .backgrounds,
         hasLength(1),
         reason: '刚好等于 kStageImageMaxChars 是合法的（长度判据是 >）',
       );
@@ -316,9 +315,8 @@ void main() {
         'data:image/png;base64',
       ]) {
         expect(
-          DisplayPrefs.fromJson(<String, Object?>{
-            'stageImage': bad,
-          }).backgrounds,
+          DisplayPrefs.fromJson(<String, Object?>{'stageImage': bad})
+              .backgrounds,
           isEmpty,
           reason: '不该把 $bad 收进背景库',
         );

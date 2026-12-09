@@ -8,10 +8,12 @@
 //! （[`RenderError::InvalidSize`]）；resize 重建目标纹理并同步渲染核心视口。
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ayagami_render::texture::Texture;
 use glam::u32::UVec2;
 
+use super::premultiplied_readback::PremultipliedReadback;
 use super::readback::RgbaReadback;
 use super::{GpuContext, ModelRendererCore, RenderError, RenderTier, RgbaFrame, validate_size};
 use crate::model::LoadedModel;
@@ -21,7 +23,8 @@ pub struct OffscreenRenderer {
     gpu: Arc<GpuContext>,
     core: ModelRendererCore,
     target: Texture,
-    readback: RgbaReadback,
+    readback: Option<RgbaReadback>,
+    premultiplied_readback: Option<PremultipliedReadback>,
     width: u32,
     height: u32,
 }
@@ -90,14 +93,14 @@ impl OffscreenRenderer {
     ) -> Result<Self, RenderError> {
         validate_size(width, height)?;
         let target = create_target(&gpu, width, height);
-        let readback = RgbaReadback::new(&gpu, &target);
         let mut core = ModelRendererCore::new(Arc::clone(&gpu))?;
         core.set_viewport(width, height)?;
         Ok(Self {
             gpu,
             core,
             target,
-            readback,
+            readback: None,
+            premultiplied_readback: None,
             width,
             height,
         })
@@ -130,7 +133,8 @@ impl OffscreenRenderer {
             return Ok(());
         }
         self.target = create_target(&self.gpu, width, height);
-        self.readback = RgbaReadback::new(&self.gpu, &self.target);
+        self.readback = None;
+        self.premultiplied_readback = None;
         self.core.set_viewport(width, height)?;
         self.width = width;
         self.height = height;
@@ -171,7 +175,42 @@ impl OffscreenRenderer {
     pub fn append_frame_rgba(&mut self, out: &mut Vec<u8>) -> Result<(), RenderError> {
         self.core
             .render_to_view_submit(&self.target.view, self.target.texture.format())?;
-        self.readback.append(&self.gpu, out)
+        self.readback
+            .get_or_insert_with(|| RgbaReadback::new(&self.gpu, &self.target))
+            .append(&self.gpu, out)
+    }
+
+    /// 提交预乘 alpha 的帧。两个读回缓冲都在用时直接返回 false。
+    pub fn submit_premultiplied_frame(&mut self, generation: u32) -> Result<bool, RenderError> {
+        let readback = self.premultiplied_readback.get_or_insert_with(|| {
+            PremultipliedReadback::new(&self.gpu, self.target.texture.size())
+        });
+        if !readback.has_space() {
+            return Ok(false);
+        }
+        self.core
+            .render_to_view_submit(&self.target.view, self.target.texture.format())?;
+        readback.submit(&self.gpu, &self.target.texture, Instant::now(), generation);
+        Ok(true)
+    }
+
+    /// 是否还要轮询本视口的读回缓冲。
+    pub fn has_pending_premultiplied_frames(&self) -> bool {
+        self.premultiplied_readback
+            .as_ref()
+            .is_some_and(PremultipliedReadback::has_pending)
+    }
+
+    /// 非阻塞读取最近完成的预乘帧。回调收到像素、有效行宽、GPU 行宽、用时及视口代数。
+    /// 返回本次跳过的旧帧数。调整视口会丢弃调整前的所有读回缓冲。
+    pub fn take_latest_premultiplied_frame(
+        &mut self,
+        consume: impl FnOnce(&[u8], usize, usize, Duration, u32),
+    ) -> Result<u32, RenderError> {
+        match &mut self.premultiplied_readback {
+            Some(readback) => readback.take_latest(&self.gpu, consume),
+            None => Ok(0),
+        }
     }
 }
 

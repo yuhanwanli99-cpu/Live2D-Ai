@@ -1,5 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:file_selector/file_selector.dart';
 
@@ -54,6 +56,35 @@ const _imageTypes = {
 
 Future<({String? dataUrl, String? error})> pickImageDataUrl() =>
     pickFileDataUrl(_imageTypes, '图片');
+
+Future<({String? dataUrl, String? error})> readDroppedImage(String path) async {
+  try {
+    final extension = path.split('.').last.toLowerCase();
+    final data = await File(path)
+        .openRead(0, kBackgroundImageMaxBytes + 1)
+        .fold(BytesBuilder(copy: false), (all, chunk) => all..add(chunk));
+    if (data.length > kBackgroundImageMaxBytes) {
+      return (dataUrl: null, error: '图片超过 24 MB，原背景已保留。');
+    }
+    final bytes = data.takeBytes();
+    final codec = await ui.instantiateImageCodec(
+      bytes,
+      targetWidth: 1,
+      targetHeight: 1,
+    );
+    try {
+      (await codec.getNextFrame()).image.dispose();
+    } finally {
+      codec.dispose();
+    }
+    return (
+      dataUrl: 'data:${_imageTypes[extension]};base64,${base64Encode(bytes)}',
+      error: null,
+    );
+  } catch (_) {
+    return (dataUrl: null, error: '读不到图片，文件可能已损坏。原背景已保留。');
+  }
+}
 
 Future<({String? dataUrl, String? error})> pickFileDataUrl(
   Map<String, String> types,

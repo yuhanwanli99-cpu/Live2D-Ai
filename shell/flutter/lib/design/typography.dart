@@ -92,15 +92,7 @@ abstract final class AppFontSizes {
 
 /// 按 [AppFontSizes] 生成 8 个槽位的 [TextTheme]，叠加在 [base] 之上。
 ///
-/// **实现要点（踩过的坑）**：必须用 `baseSlot.copyWith(...)` 派生，**不能**新建
-/// `TextStyle(...)`。因为 `TextTheme.copyWith` 是**整体替换**槽位而不是合并，
-/// 新建的样式 `fontFamily` 为 `null`，会把 `ThemeData.fontFamily` 设好的字体族
-/// **悄悄抹掉**——于是 CanvasKit 找不到中文字形、又回去 `fonts.gstatic.com` 下载，
-/// 断网就变豆腐块。`theme_test.dart` 的 CJK 用例正是为守这一条而存在。
-///
-/// **不设置 `fontFamily`**：字体族由 `ThemeData.fontFamily` 统一决定
-/// （自托管的 `NotoSansSC`），组件层不得覆盖字体族——这是 Nexus 的教训
-/// （它的两个核心 CSS 丢了中文字体）。
+/// 从现有样式派生字号、字重和行高，保留主题设置的字体与回退顺序。
 TextTheme buildAppTextTheme(TextTheme base) {
   TextStyle tune(String name, TextStyle? baseStyle) {
     final ({double size, FontWeight weight, double lineHeight}) spec =

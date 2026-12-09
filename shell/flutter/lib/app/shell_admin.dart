@@ -221,8 +221,7 @@ extension _ShellAdminWiring on _ShellRootState {
     _busyId = _modelName.isEmpty ? null : _modelName;
     _adminMessage = '正在重试换皮…';
     _refresh();
-    final bool swapped =
-        await _stageKey.currentState?.swapModel(url) ?? false;
+    final bool swapped = await _stageKey.currentState?.swapModel(url) ?? false;
     if (!mounted) return;
     _busyId = null;
     _modelSwapFailed = !swapped;
@@ -236,9 +235,11 @@ extension _ShellAdminWiring on _ShellRootState {
     _busyId = '导入模型';
     _refresh();
     try {
-      final file = await openFile(acceptedTypeGroups: [
-        const XTypeGroup(label: 'Live2D 模型', extensions: ['json']),
-      ]);
+      final file = await openFile(
+        acceptedTypeGroups: [
+          const XTypeGroup(label: 'Live2D 模型', extensions: ['json']),
+        ],
+      );
       if (file == null || !mounted) return;
       if (!file.name.toLowerCase().endsWith('.model3.json')) {
         _adminMessage = '请选择以 .model3.json 结尾的模型文件';
@@ -250,6 +251,72 @@ extension _ShellAdminWiring on _ShellRootState {
       await _loadAdmin();
     } catch (error) {
       if (mounted) _adminMessage = '导入失败：$error';
+    } finally {
+      if (mounted) {
+        _busyId = null;
+        _refresh();
+      }
+    }
+  }
+
+  void _dropNotice(String message) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _dropModel(String path, bool directory) async {
+    if (_busyId != null) {
+      _dropNotice('模型库正在处理另一项操作，请稍后再拖入。');
+      return;
+    }
+    _busyId = '导入模型';
+    _refresh();
+    try {
+      final files = await desktopModelFiles(path, directory);
+      if (!mounted) return;
+      if (files.isEmpty) {
+        _dropNotice('文件夹里没有 .model3.json，原模型已保留。');
+        return;
+      }
+      final selected = files.length == 1
+          ? files.single
+          : await showDialog<String>(
+              context: context,
+              builder: (context) => SimpleDialog(
+                title: const Text('选择要导入的模型'),
+                children: [
+                  for (final file in files)
+                    SimpleDialogOption(
+                      onPressed: () => Navigator.of(context).pop(file),
+                      child: Text(file.substring(path.length + 1)),
+                    ),
+                ],
+              ),
+            );
+      if (!mounted || selected == null) return;
+      final id = await _modelsApi.importLocal(selected);
+      if (!mounted) return;
+      final previous = _status['active_model_id'] as String?;
+      await _activateModel(id);
+      if (!mounted) return;
+      if (!_modelSwapFailed) {
+        _dropNotice('已导入并切换模型。');
+        return;
+      }
+      if (previous != null && previous.isNotEmpty) {
+        await _activateModel(previous);
+      } else {
+        await _modelsApi.deactivate();
+        if (!mounted) return;
+        _activeModelUrl = null;
+      }
+      if (mounted) {
+        _dropNotice(_modelSwapFailed ? '模型未能切换，请在模型库重试。' : '新模型未能加载，已恢复原模型。');
+      }
+    } on ApiException catch (error) {
+      if (mounted) _dropNotice('模型导入失败，${error.message}');
+    } on FileSystemException {
+      if (mounted) _dropNotice('读不到模型文件夹，原模型已保留。');
     } finally {
       if (mounted) {
         _busyId = null;

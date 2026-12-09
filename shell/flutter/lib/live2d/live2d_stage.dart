@@ -703,6 +703,7 @@ class Live2DStageState extends State<Live2DStage>
     final bridge = _bridge;
     final surface = host.buildLive2DHost(
       desktopPort: widget.desktopPort,
+      scale: viewScale,
       key: ValueKey<int>(_generation),
       onTransport: _attach,
       onError: _handleHostError,
@@ -769,10 +770,7 @@ class Live2DStageState extends State<Live2DStage>
                           },
                     child: Transform.translate(
                       offset: _viewOffset,
-                      child: Transform.scale(
-                        scale: viewScale,
-                        child: RepaintBoundary(child: surface),
-                      ),
+                      child: RepaintBoundary(child: surface),
                     ),
                   ),
                 );

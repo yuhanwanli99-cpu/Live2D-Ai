@@ -1,6 +1,6 @@
 /// DisplayPrefs 的序列化 / 反序列化（display_prefs.dart 的 part）。
 ///
-/// 落盘 15 键。旧键 `stageImage` / `backgroundSource` / `edgeStrength` /
+/// 旧键 `stageImage` / `backgroundSource` / `edgeStrength` /
 /// 铺法 / 遮罩 / 模糊 / `stagePlaylist` 读入时忽略，不再写回。
 /// 背景库为空且 `stageImage` 是合法 data URL 时，把它收成库里的第一项。
 /// 落盘全集守卫：test/display_prefs_persist_keys_test.dart。
@@ -13,6 +13,7 @@ extension DisplayPrefsCodec on DisplayPrefs {
     'backgrounds': <Object?>[
       for (final BackgroundItem b in backgrounds) b.toJson(),
     ],
+    'startupBackgroundId': startupBackgroundId,
     'backgroundOpacity': backgroundOpacity,
     'backgroundEnabled': backgroundEnabled,
     'slideInterval': slideInterval,
@@ -33,9 +34,18 @@ extension DisplayPrefsCodec on DisplayPrefs {
   /// 缺字段 / 类型不符 / 非有限数 / 越界值一律回落到默认值或夹到区间内。
   static DisplayPrefs decode(Map<String, Object?>? json) {
     if (json == null) return const DisplayPrefs();
+    final backgrounds = readBackgrounds(json);
+    final selected = json['startupBackgroundId'];
     return DisplayPrefs(
       theme: AppThemeId.fromWire(json['theme']),
-      backgrounds: readBackgrounds(json),
+      backgrounds: backgrounds,
+      startupBackgroundId:
+          selected is String &&
+              backgrounds.any(
+                (item) => item is BackgroundImage && item.id == selected,
+              )
+          ? selected
+          : null,
       backgroundOpacity: DisplayPrefs.clampBackgroundOpacity(
         _readDouble(
           json['backgroundOpacity'],

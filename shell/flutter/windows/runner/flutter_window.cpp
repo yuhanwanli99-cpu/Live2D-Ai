@@ -25,7 +25,11 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  stage_texture_ = std::make_unique<StageTexture>(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
+  file_drop_target_ = std::make_unique<FileDropTarget>(
+      flutter_controller_->view()->GetNativeWindow(),
+      flutter_controller_->engine()->messenger());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
@@ -40,6 +44,8 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  file_drop_target_.reset();
+  stage_texture_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }

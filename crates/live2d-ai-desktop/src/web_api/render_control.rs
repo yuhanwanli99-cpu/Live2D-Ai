@@ -39,6 +39,12 @@ struct SettingsPatch {
     idle_enabled: Option<bool>,
     paused: Option<bool>,
     action_scales: Option<ScalePatch>,
+    #[serde(rename = "viewport_width")]
+    viewport_width: Option<u32>,
+    #[serde(rename = "viewport_height")]
+    viewport_height: Option<u32>,
+    #[serde(rename = "viewport_scale")]
+    viewport_scale: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +91,19 @@ pub(super) fn patch(body: &str) -> Response<Cursor<Vec<u8>>> {
     let Ok(patch) = serde_json::from_str::<SettingsPatch>(body) else {
         return reply(400, "舞台设置格式不正确");
     };
+    let size = match (patch.viewport_width, patch.viewport_height) {
+        (Some(width), Some(height)) if super::render_stream::valid_viewport(width, height) => {
+            Some((width, height))
+        }
+        (None, None) => None,
+        _ => return reply(400, "舞台像素尺寸不正确"),
+    };
+    let scale = patch.viewport_scale;
+    if scale.is_some_and(|scale| !(0.5..=2.0).contains(&scale)) {
+        return reply(400, "舞台缩放倍率须在 0.5 到 2.0 之间");
+    }
+    let viewport_generation = (size.is_some() || scale.is_some())
+        .then(|| super::render_stream::set_viewport(size, scale));
     let mut state = settings().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(value) = patch.lip_sync {
         state.lip_sync = value;
@@ -103,9 +122,10 @@ pub(super) fn patch(body: &str) -> Response<Cursor<Vec<u8>>> {
             head: scale.head,
             body: scale.body,
             expression: scale.expression,
-        }.clamped();
+        }
+        .clamped();
     }
-    json_response(StatusCode(200), &json!({
+    let mut response = json!({
         "lip_sync": state.lip_sync,
         "mouth_sensitivity": state.mouth_sensitivity,
         "idle_enabled": state.idle_enabled,
@@ -115,7 +135,11 @@ pub(super) fn patch(body: &str) -> Response<Cursor<Vec<u8>>> {
             "body": state.scales.body,
             "expression": state.scales.expression,
         },
-    }))
+    });
+    if let Some(generation) = viewport_generation {
+        response["viewport_generation"] = json!(generation);
+    }
+    json_response(StatusCode(200), &response)
 }
 
 pub(super) fn preview(body: &str) -> Response<Cursor<Vec<u8>>> {
@@ -129,7 +153,11 @@ pub(super) fn preview(body: &str) -> Response<Cursor<Vec<u8>>> {
     let generation = super::render_stream::current_generation();
     {
         let mut pending = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
-        *pending = Some(PreviewRequest { preview, generation, answer: send });
+        *pending = Some(PreviewRequest {
+            preview,
+            generation,
+            answer: send,
+        });
     }
     match receive.recv_timeout(Duration::from_millis(700)) {
         Ok(true) => reply(200, "舞台已应用"),

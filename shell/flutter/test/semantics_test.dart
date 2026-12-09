@@ -223,9 +223,7 @@ void main() {
       final List<ShortcutHelpEntry> mac = shortcutHelp(isMacOS: true);
       final List<ShortcutHelpEntry> pc = shortcutHelp(isMacOS: false);
       expect(mac, hasLength(4));
-      // macOS 用 ASCII `Cmd` 而不是 `⌘`：后者不在自托管子集里，上屏会让
-      // CanvasKit 去 fonts.gstatic.com 拉字体（断网即豆腐块）。见
-      // `app_shortcuts.shortcutModifierLabel` 的注释与 `font_subset_test.dart`。
+      // 快捷键帮助用 ASCII 显示 macOS 修饰键。
       expect(mac.first.keys, contains('Cmd'));
       expect(mac.first.keys, isNot(contains('⌘')));
       expect(pc.first.keys, contains('Ctrl'));

@@ -179,7 +179,8 @@ extension _ShellPrefsWiring on _ShellRootState {
     final int bytes = dataUrlBytes(dataUrl);
     if (bytes > kBackgroundImageMaxBytes) {
       _setImageMessage(
-        text: '单张 ${_mb(bytes)} 超过上限 ${_mb(kBackgroundImageMaxBytes)}'
+        text:
+            '单张 ${_mb(bytes)} 超过上限 ${_mb(kBackgroundImageMaxBytes)}'
             '——已有的一张都没动。',
         failed: true,
       );
@@ -198,7 +199,8 @@ extension _ShellPrefsWiring on _ShellRootState {
     final BackgroundItem item = BackgroundImage(id: id, dataUrl: dataUrl);
     if (!DisplayPrefs.canAddBackground(prefs.backgrounds, item)) {
       _setImageMessage(
-        text: '加不进背景库（${_rejectReason(prefs.backgrounds, item)}）——'
+        text:
+            '加不进背景库（${_rejectReason(prefs.backgrounds, item)}）——'
             '已有的一张都没动。',
         failed: true,
       );
@@ -209,7 +211,8 @@ extension _ShellPrefsWiring on _ShellRootState {
     if (!mounted) return;
     if (!stored) {
       _setImageMessage(
-        text: '浏览器存不下这张图（磁盘配额满 / 无痕模式 / 站点数据被禁）——'
+        text:
+            '浏览器存不下这张图（磁盘配额满 / 无痕模式 / 站点数据被禁）——'
             '已有的一张都没动。换张小一点的图，或先删掉几张。',
         failed: true,
       );
@@ -220,12 +223,11 @@ extension _ShellPrefsWiring on _ShellRootState {
     _draftAddedBgIds.add(id);
     final DisplayPrefs after = _shownPrefs;
     _updatePrefs(
-      after.copyWith(
-        backgrounds: <BackgroundItem>[...after.backgrounds, item],
-      ),
+      after.copyWith(backgrounds: <BackgroundItem>[...after.backgrounds, item]),
     );
     _setImageMessage(
-      text: '已加进背景库（${_mb(bytes)}，共 ${after.backgrounds.length + 1} 项，'
+      text:
+          '已加进背景库（${_mb(bytes)}，共 ${after.backgrounds.length + 1} 项，'
           '会记住）',
       failed: false,
     );
@@ -244,6 +246,73 @@ extension _ShellPrefsWiring on _ShellRootState {
   }
 
   Future<void> _pickShellImage() => _pickImage();
+
+  Future<void> _dropBackground(String path) async {
+    if (widget.backgroundHydrating || _savingAll) {
+      _dropNotice('设置还在读取或保存，请稍后再拖入背景。');
+      return;
+    }
+    final picked = await readDroppedImage(path);
+    if (!mounted) return;
+    final dataUrl = picked.dataUrl;
+    if (dataUrl == null) {
+      _dropNotice(picked.error!);
+      return;
+    }
+    final id = backgroundIdOf(dataUrl);
+    final item = BackgroundImage(id: id, dataUrl: dataUrl);
+    final stored = widget.prefs;
+    final exists = stored.backgrounds.any(
+      (entry) => entry is BackgroundImage && entry.id == id,
+    );
+    if (!exists && !DisplayPrefs.canAddBackground(stored.backgrounds, item)) {
+      _dropNotice('无法添加背景，${_rejectReason(stored.backgrounds, item)}。');
+      return;
+    }
+    if (!exists && !await storeBackground(widget.store, id, dataUrl)) {
+      if (mounted) _dropNotice('图片保存失败，原背景已保留。');
+      return;
+    }
+    if (!mounted) return;
+    final current = widget.prefs;
+    final library = exists
+        ? current.backgrounds
+        : [...current.backgrounds, item];
+    final saved = current.copyWith(
+      backgrounds: library,
+      startupBackgroundId: id,
+      backgroundEnabled: true,
+    );
+    if (!widget.onPrefsChanged(saved)) {
+      if (!exists && !_draftAddedBgIds.contains(id))
+        unawaited(forgetBackground(widget.store, id));
+      _dropNotice('背景设置保存失败，原背景已保留。');
+      return;
+    }
+    // Rebase the open draft on the saved background while retaining its other fields.
+    final draft = _prefsDraft;
+    if (draft != null) {
+      final draftLibrary =
+          draft.backgrounds.any(
+            (entry) => entry is BackgroundImage && entry.id == id,
+          )
+          ? draft.backgrounds
+          : [...draft.backgrounds, item];
+      final merged = draft.copyWith(
+        backgrounds: draftLibrary,
+        startupBackgroundId: id,
+        backgroundEnabled: draft.backgroundEnabled == current.backgroundEnabled
+            ? true
+            : draft.backgroundEnabled,
+      );
+      _prefsDraft = merged == saved ? null : merged;
+      _draftAddedBgIds.remove(id);
+      _draftRemovedBgIds.remove(id);
+    }
+    syncSlideshow(saved, restoreSelection: true);
+    _bumpPrefsRevision();
+    _dropNotice(exists ? '已应用背景库里的图片。' : '背景已添加、应用并保存。');
+  }
 
   /// 清空背景库，并（在保存成功后）忘掉 IndexedDB 里的字节。
   void _clearShellImage() {

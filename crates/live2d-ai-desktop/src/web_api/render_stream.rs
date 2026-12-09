@@ -1,41 +1,7 @@
-//! /ws/render 桌面渲染帧流（M2 Step2）：宿主 headless wgpu 出帧 → Flutter 桌面端 RawImage。
-//!
-//! # 协议 v1（与 Flutter 侧 shell/flutter/lib/live2d/live2d_host_desktop.dart 的
-//! 已落地实现对齐；该文件是字段清单的第一定义）
-//!
-//! 连接：ws://127.0.0.1:<port>/ws/render（沿用 /ws/runtime、/ws/state 的 Origin
-//! 校验 + 101 + tungstenite 升级路径）。
-//!
-//! 服务端 → 客户端**文本**帧（UTF-8 JSON，一行一条）：
-//! - {type:ready}：已接入、渲染线程起了；
-//! - {type:loaded, model:{id,url}, url}：模型装好、下面马上来帧；
-//! - {type:fps, fps:30}：每秒一条实测帧率；
-//! - {type:error, message}：模型/GPU/编码失败（连接保持，客户端可重连）。
-//!
-//! 服务端 → 客户端**二进制**帧（20 字节头 + RGBA8888，像素逐行紧排、无行填充）：
-//! 0..3 magic L2DR / 4..7 u32 LE width / 8..11 u32 LE height /
-//! 12..15 u32 LE seq（从 1 开始递增）/ 16..19 保留，必须为 0。
-//!
-//! 客户端 → 服务端 JSON：{type:mouth, value:0..1} → 写 ParamMouthOpenY；
-//! 不认识的消息只记 debug、**不断开**（解析见 parse_client_message）。
-//!
-//! # 线程模型
-//! HTTP accept 主循环（tiny_http）
-//!   └─ /ws/render 升级后 spawn ws-render-conn（写线程；每连接一个）
-//! 全局 RenderHub（OnceLock 单例）
-//!   ├─ subscribers: each with an ordered control queue and latest-frame slot
-//!   ├─ started: 首个订阅者起 ws-render-frames（唯一渲染线程）
-//!   ├─ seq: 帧序号（跨连接单调）
-//!   └─ mouth: AtomicU32（f32 bits：客户端口型；0..1 钳位）
-//! ws-render-frames: offscreen render → append pixels → broadcast the latest binary frame
-//!
-//! # 边界
-//! - **无新依赖**：l2d / wgpu 本来就在 live2d-ai-desktop 的依赖图里；
-//! - 渲染线程 panic 被 catch_unwind 拦住并只记 error：**不拖垮 HTTP 主循环**；
-//! - 订阅者全退（Flutter 关窗/断线）→ 渲染线程自行退出，started 归零，
-//!   下一个订阅者会重新拉起（不把 GPU 上下文永久占着）。
+//! WebSocket 发送舞台状态，Windows 共享内存发送预乘 RGBA 像素。
 
 mod mailbox;
+mod surface;
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -52,7 +18,7 @@ use crate::web_api::models_routes::{
 };
 use l2d::asset::ModelPackage;
 use l2d::model::LoadedModel;
-use l2d::renderer::OffscreenRenderer;
+use l2d::renderer::{OffscreenRenderer, RenderError};
 
 /// WS 路径（is_ws_path 与请求循环共用同一常量）。
 pub const WS_PATH: &str = "/ws/render";
@@ -78,10 +44,6 @@ pub fn published_mouth() -> f32 {
     f32::from_bits(PUBLISHED_MOUTH_BITS.load(Ordering::Relaxed))
 }
 
-/// 帧头 magic：ASCII L2DR。
-pub const FRAME_MAGIC: [u8; 4] = *b"L2DR";
-/// 帧头长度（含 4 字节保留字段）。
-pub const FRAME_HEADER_LEN: usize = 20;
 /// 默认渲染色板宽（M2 桌面舞台默认档；LIVE2D_RENDER_W/H 可覆盖）。
 pub const DEFAULT_WIDTH: u32 = 960;
 /// 默认渲染色板高。
@@ -90,17 +52,6 @@ pub const DEFAULT_HEIGHT: u32 = 540;
 pub const TARGET_FPS: u32 = 60;
 /// 外置动作预设表：打包树相对 cwd（与 wasm 渲染面同一份文件）。
 pub const PRESETS_REL: &str = "assets/actions/presets.json";
-
-/// 编码 20 字节帧头（纯函数；单测钉住小端与 magic）。
-pub fn encode_header(width: u32, height: u32, seq: u32) -> [u8; FRAME_HEADER_LEN] {
-    let mut out = [0u8; FRAME_HEADER_LEN];
-    out[0..4].copy_from_slice(&FRAME_MAGIC);
-    out[4..8].copy_from_slice(&width.to_le_bytes());
-    out[8..12].copy_from_slice(&height.to_le_bytes());
-    out[12..16].copy_from_slice(&seq.to_le_bytes());
-    // 16..20 保留 0（[0u8; 20] 初始化已保证）。
-    out
-}
 
 /// 客户端 → 服务端的一行 JSON 解析结果（不认识的消息 = None，只记 debug）。
 /// 说明：读侧（客户端→服务端 JSON）尚未接线，见 [spawn_connection] 文档；
@@ -131,32 +82,33 @@ pub fn parse_client_message(text: &str) -> Option<ClientCommand> {
     }
 }
 
-/// Downstream message. Control messages precede any pending image.
-#[derive(Clone, Debug)]
-pub enum RenderOut {
-    /// 文本 JSON 帧（ready / loaded / fps / error）。
-    Text(String),
-    /// 一整个二进制帧（20 字节头 + RGBA）。
-    Frame(Arc<Vec<u8>>),
-}
-
 /// 一个订阅者（= 一条 /ws/render 连接）。
 struct Subscriber {
     id: u64,
     tx: Arc<mailbox::Mailbox>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy)]
+struct Viewport {
+    width: u32,
+    height: u32,
+    scale: f32,
+    generation: u32,
+}
+
 struct Subscribers {
     connections: Vec<Subscriber>,
     model_status: Option<String>,
+    viewport: Viewport,
+    surface: Option<surface::Surface>,
 }
 
 impl Subscribers {
-    fn send(&mut self, out: RenderOut) {
-        self.connections.retain(|sub| sub.tx.send(out.clone()));
+    fn send(&mut self, text: String) {
+        self.connections.retain(|sub| sub.tx.send(text.clone()));
         if self.connections.is_empty() {
             self.model_status = None;
+            self.surface = None;
         }
     }
 }
@@ -169,42 +121,77 @@ pub struct RenderHub {
     started: AtomicBool,
     /// 模型选择代数：activate / 文件变化时 +1，帧循环据此即时重载（不等重连）。
     model_generation: AtomicU64,
-    /// 口型电平（f32 bits：AtomicU32 存 f32::to_bits）。
-    mouth_bits: AtomicU32,
-    width: u32,
-    height: u32,
     target_fps: u32,
 }
 
 impl RenderHub {
     /// 从环境变量取色板尺寸（非法/缺失回默认 960x540）。
     pub fn from_env() -> Self {
-        let width = env_dimension("LIVE2D_RENDER_W", DEFAULT_WIDTH);
-        let height = env_dimension("LIVE2D_RENDER_H", DEFAULT_HEIGHT);
+        let mut width = env_dimension("LIVE2D_RENDER_W", DEFAULT_WIDTH);
+        let mut height = env_dimension("LIVE2D_RENDER_H", DEFAULT_HEIGHT);
+        if !valid_viewport(width, height) {
+            (width, height) = (DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        }
         let target_fps = std::env::var("LIVE2D_RENDER_FPS")
             .ok()
             .and_then(|value| value.trim().parse::<u32>().ok())
             .filter(|fps| (15..=120).contains(fps))
             .unwrap_or(TARGET_FPS);
         Self {
-            subscribers: Mutex::new(Subscribers::default()),
+            subscribers: Mutex::new(Subscribers {
+                connections: Vec::new(),
+                model_status: None,
+                viewport: Viewport {
+                    width,
+                    height,
+                    scale: 1.0,
+                    generation: 0,
+                },
+                surface: None,
+            }),
             next_id: AtomicU64::new(1),
             seq: AtomicU32::new(0),
             started: AtomicBool::new(false),
             model_generation: AtomicU64::new(0),
-            mouth_bits: AtomicU32::new(0),
-            width,
-            height,
             target_fps,
         }
     }
 
     /// 色板尺寸 (width, height)。
     pub fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
+        let viewport = self.viewport();
+        (viewport.width, viewport.height)
     }
 
-    /// 已广播帧数（= 最后一次分配的 seq；诊断端点用）。
+    fn viewport(&self) -> Viewport {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .viewport
+    }
+
+    fn set_viewport(&self, size: Option<(u32, u32)>, scale: Option<f32>) -> u32 {
+        let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        let viewport = &mut subscribers.viewport;
+        let (width, height) = size.unwrap_or((viewport.width, viewport.height));
+        let scale = scale.unwrap_or(viewport.scale);
+        if (viewport.width, viewport.height, viewport.scale) == (width, height, scale) {
+            return viewport.generation;
+        }
+        let generation = viewport.generation.wrapping_add(1);
+        *viewport = Viewport {
+            width,
+            height,
+            scale,
+            generation,
+        };
+        if let Some(surface) = &subscribers.surface {
+            surface.invalidate();
+        }
+        generation
+    }
+
+    /// 已发布帧数（= 最后一次分配的 seq；诊断端点用）。
     pub fn frame_count(&self) -> u32 {
         self.seq.load(Ordering::Relaxed)
     }
@@ -230,37 +217,39 @@ impl RenderHub {
             .unwrap_or_else(|err| err.into_inner());
         self.model_generation.fetch_add(1, Ordering::SeqCst);
         subscribers.model_status = None;
-        for sub in &subscribers.connections {
-            sub.tx.clear_frame();
+        if let Some(surface) = &subscribers.surface {
+            surface.invalidate();
         }
     }
 
-    /// 口型电平（0..1）。诊断/单测读取用；渲染循环读的是
-    /// [publish_mouth] 发布的音频真值（本方法只是镜像，供测试断言）。
-    #[allow(dead_code)]
-    pub fn mouth(&self) -> f32 {
-        f32::from_bits(self.mouth_bits.load(Ordering::Relaxed))
-    }
-
-    /// 设置口型电平（钳位 0..1；非有限值当 0）。
-    #[allow(dead_code)]
-    pub fn set_mouth(&self, value: f32) {
-        let clamped = if value.is_finite() {
-            value.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        self.mouth_bits.store(clamped.to_bits(), Ordering::Relaxed);
-    }
-
     /// 订阅：返回 (订阅 id, 下行接收端)；首个订阅者会拉起渲染线程。
-    fn subscribe(self: &Arc<Self>) -> (u64, mailbox::Receiver) {
+    fn subscribe(self: &Arc<Self>, port: u16) -> (u64, mailbox::Receiver) {
         let (tx, rx) = mailbox::channel();
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut subs) = self.subscribers.lock() {
-            let _ = tx.send(RenderOut::Text(r#"{"type":"ready"}"#.to_owned()));
+            let _ = tx.send(r#"{"type":"ready"}"#.to_owned());
+            if subs.surface.is_none() {
+                match surface::Surface::new(port) {
+                    Ok(surface) => subs.surface = Some(surface),
+                    Err(error) => {
+                        let _ = tx.send(
+                            serde_json::json!({
+                                "type": "error",
+                                "kind": "surface",
+                                "message": format!("无法创建共享画面：{error}"),
+                            })
+                            .to_string(),
+                        );
+                        return (id, rx);
+                    }
+                }
+            }
+            if let Some(surface) = &subs.surface {
+                let _ = tx
+                    .send(serde_json::json!({"type": "surface", "name": surface.name}).to_string());
+            }
             if let Some(status) = &subs.model_status {
-                let _ = tx.send(RenderOut::Text(status.clone()));
+                let _ = tx.send(status.clone());
             }
             subs.connections.push(Subscriber { id, tx });
         }
@@ -274,45 +263,73 @@ impl RenderHub {
             subs.connections.retain(|s| s.id != id);
             if subs.connections.is_empty() {
                 subs.model_status = None;
+                subs.surface = None;
             }
         }
     }
 
-    /// Publish control messages without blocking the render worker.
-    fn broadcast(&self, out: RenderOut) {
+    /// 下行状态消息按顺序发送。
+    fn broadcast_text(&self, text: String) {
         let Ok(mut subs) = self.subscribers.lock() else {
             return;
         };
-        subs.send(out);
+        subs.send(text);
     }
 
-    fn broadcast_text(&self, text: String) {
-        self.broadcast(RenderOut::Text(text));
-    }
-
-    fn publish_model_status(&self, generation: u64, status: serde_json::Value) -> bool {
+    fn publish_model_status(&self, generation: u64, mut status: serde_json::Value) -> bool {
         let Ok(mut subscribers) = self.subscribers.lock() else {
             return false;
         };
         if self.model_generation() != generation {
             return false;
         }
-        for sub in &subscribers.connections {
-            sub.tx.clear_frame();
+        if let Some(surface) = &subscribers.surface {
+            surface.invalidate();
         }
+        status["modelGeneration"] = serde_json::json!(generation as u32);
         let text = status.to_string();
         subscribers.model_status = Some(text.clone());
-        subscribers.send(RenderOut::Text(text));
+        subscribers.send(text);
         true
     }
 
-    fn publish_frame(&self, generation: u64, seq: u32, bytes: Vec<u8>) {
-        let Ok(mut subscribers) = self.subscribers.lock() else {
-            return;
+    fn publish_frame(&self, frame: surface::Frame<'_>) -> bool {
+        let Ok(subscribers) = self.subscribers.lock() else {
+            return false;
         };
-        if self.model_generation() == generation {
-            self.seq.store(seq, Ordering::Relaxed);
-            subscribers.send(RenderOut::Frame(Arc::new(bytes)));
+        let Some(surface) = &subscribers.surface else {
+            return false;
+        };
+        if self.model_generation() as u32 != frame.model_generation
+            || subscribers.viewport.generation != frame.viewport_generation
+        {
+            return false;
+        }
+        if surface.publish(&frame) {
+            self.seq.store(frame.seq, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_dropped(&self, count: u32) {
+        if count > 0
+            && let Ok(subscribers) = self.subscribers.lock()
+            && let Some(surface) = &subscribers.surface
+        {
+            surface.record_dropped(count);
+        }
+    }
+
+    fn record_fps(&self, generation: u64, viewport: Viewport, fps: f64) {
+        if let Ok(mut subscribers) = self.subscribers.lock()
+            && self.model_generation() == generation
+            && subscribers.viewport.generation == viewport.generation
+            && let Some(surface) = &subscribers.surface
+        {
+            surface.set_fps((fps * 100.0).round() as u32);
+            subscribers.send(serde_json::json!({"type": "fps", "fps": fps.round()}).to_string());
         }
     }
 
@@ -532,6 +549,15 @@ enum FrameLoopOutcome {
     Fatal,
 }
 
+/// 全视口出图，保留原 16:9 画布按比例放进窗口时的模型大小。
+/// 渲染核心已按视口短边等比缩放，因此这里只补旧画布的取景比例。
+fn framing_scale(viewport: Viewport) -> f32 {
+    let width = viewport.width as f32;
+    let height = viewport.height as f32;
+    let frame_height = height.min(width * DEFAULT_HEIGHT as f32 / DEFAULT_WIDTH as f32);
+    viewport.scale * frame_height / width.min(height)
+}
+
 /// 持续出帧主循环；每秒复查一次模型选择（另加代数即时判定）。
 fn frame_loop(
     hub: &Arc<RenderHub>,
@@ -558,8 +584,8 @@ fn frame_loop(
     let expected = format!("ready:{}", selection.url);
     let mut recheck_at = Instant::now() + Duration::from_secs(1);
     let period = Duration::from_secs_f64(1.0 / f64::from(hub.target_fps));
-    let (width, height) = renderer.size();
-    let frame_len = FRAME_HEADER_LEN + width as usize * height as usize * 4;
+    let mut last_viewport = None;
+    let model_transform = renderer.core().transform();
     let mut next_frame = Instant::now();
     let mut fps_window = Instant::now();
     let mut fps_count: u32 = 0;
@@ -577,9 +603,28 @@ fn frame_loop(
             recheck_at = now + Duration::from_secs(1);
             match current_choice() {
                 Ok(choice) if choice.signature() == expected => {}
-                _ => return FrameLoopOutcome::ModelChanged,
+                _ => {
+                    hub.notify_model_changed();
+                    return FrameLoopOutcome::ModelChanged;
+                }
             }
         }
+        let viewport = hub.viewport();
+        if last_viewport != Some(viewport.generation) {
+            if let Err(err) = renderer.resize(viewport.width, viewport.height) {
+                hub.publish_model_error(generation, "render", format!("视口调整失败：{err}"));
+                return FrameLoopOutcome::Fatal;
+            }
+            let scale = framing_scale(viewport);
+            let mut transform = model_transform;
+            transform.matrix2 = model_transform.matrix2 * scale;
+            transform.translation = model_transform.translation * scale;
+            renderer.core().set_transform(transform);
+            last_viewport = Some(viewport.generation);
+            fps_count = 0;
+            fps_window = Instant::now();
+        }
+
         // 口型：宿主播放时钟（cpal 回调发布的 RMS 电平）→ ParamMouthOpenY。
         let settings = super::render_control::current();
         let mouth = if settings.lip_sync {
@@ -587,7 +632,6 @@ fn frame_loop(
         } else {
             0.0
         };
-        hub.set_mouth(mouth);
         renderer.core().set_mouth_open(mouth);
         renderer.core().set_idle_enabled(settings.idle_enabled);
         presets.set_scales(settings.scales);
@@ -612,8 +656,8 @@ fn frame_loop(
                 presets.on_action_cue(payload, &mut sink);
             }
             if let Some(request) = super::render_control::take_preview() {
-                let applied = request.generation == generation
-                    && presets.preview(request.preview, &mut sink);
+                let applied =
+                    request.generation == generation && presets.preview(request.preview, &mut sink);
                 let _ = request.answer.send(applied);
             }
             presets.frame(dt_ms, &mut sink);
@@ -655,36 +699,93 @@ fn frame_loop(
         }
         // The physics engine subdivides large steps internally. Keep idle
         // motion on the same clock when the target or achieved rate changes.
-        let model_dt = if settings.paused { 0.0 } else { (dt_ms / 1000.0).max(0.000_001) as f32 };
+        let model_dt = if settings.paused {
+            0.0
+        } else {
+            (dt_ms / 1000.0).max(0.000_001) as f32
+        };
         if let Err(err) = renderer.update(model_dt) {
             hub.publish_model_error(generation, "render", format!("模型步进失败：{err}"));
             return FrameLoopOutcome::Fatal;
         }
-        let seq = hub.frame_count().wrapping_add(1);
-        let mut bytes = Vec::with_capacity(frame_len);
-        bytes.extend_from_slice(&encode_header(width, height, seq));
-        if let Err(err) = renderer.append_frame_rgba(&mut bytes) {
-            hub.publish_model_error(generation, "render", format!("出帧失败：{err}"));
+        if let Err(err) =
+            publish_completed_frames(hub, renderer, generation, viewport, &mut fps_count)
+        {
+            hub.publish_model_error(generation, "render", format!("画面读回失败：{err}"));
             return FrameLoopOutcome::Fatal;
         }
-        hub.publish_frame(generation, seq, bytes);
-        fps_count += 1;
+        let submitted = renderer.submit_premultiplied_frame(viewport.generation);
+        match submitted {
+            Ok(true) => {}
+            Ok(false) => hub.record_dropped(1),
+            Err(err) => {
+                hub.publish_model_error(generation, "render", format!("画面提交失败：{err}"));
+                return FrameLoopOutcome::Fatal;
+            }
+        }
         let elapsed = fps_window.elapsed();
         if elapsed >= Duration::from_secs(1) {
-            let fps = (f64::from(fps_count) / elapsed.as_secs_f64()).round();
-            hub.broadcast_text(serde_json::json!({"type": "fps", "fps": fps}).to_string());
+            hub.record_fps(
+                generation,
+                viewport,
+                f64::from(fps_count) / elapsed.as_secs_f64(),
+            );
             fps_count = 0;
             fps_window = Instant::now();
         }
         next_frame += period;
+        while renderer.has_pending_premultiplied_frames() {
+            if let Err(err) =
+                publish_completed_frames(hub, renderer, generation, viewport, &mut fps_count)
+            {
+                hub.publish_model_error(generation, "render", format!("画面读回失败：{err}"));
+                return FrameLoopOutcome::Fatal;
+            }
+            let remaining = next_frame.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || !renderer.has_pending_premultiplied_frames() {
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(1)));
+        }
         let now = Instant::now();
         if next_frame > now {
             thread::sleep(next_frame - now);
         } else {
-            // 落后超过一整帧：不追（追帧只会让延迟累积）。
+            // 错过目标时间后从当前时刻计下一帧。
             next_frame = now;
         }
     }
+}
+
+fn publish_completed_frames(
+    hub: &RenderHub,
+    renderer: &mut OffscreenRenderer,
+    generation: u64,
+    viewport: Viewport,
+    fps_count: &mut u32,
+) -> Result<(), RenderError> {
+    let skipped = renderer.take_latest_premultiplied_frame(
+        |pixels, stride, padded_stride, readback, frame_viewport| {
+            let frame = surface::Frame {
+                seq: hub.frame_count().wrapping_add(1),
+                width: viewport.width,
+                height: viewport.height,
+                model_generation: generation as u32,
+                viewport_generation: frame_viewport,
+                readback,
+                pixels,
+                stride,
+                padded_stride,
+            };
+            if hub.publish_frame(frame) {
+                *fps_count += 1;
+            } else {
+                hub.record_dropped(1);
+            }
+        },
+    )?;
+    hub.record_dropped(skipped);
+    Ok(())
 }
 
 /// 只读诊断 JSON：{frames, subscribers, width, height, mouth}。
@@ -713,7 +814,7 @@ pub fn render_state_json() -> String {
         "width": width,
         "height": height,
         "target_fps": hub.target_fps,
-        "mouth": hub.mouth(),
+        "mouth": published_mouth(),
         "model_generation": hub.model_generation(),
         "model": model,
         "playback": crate::audio::sentence_clock::diag_json(),
@@ -786,15 +887,16 @@ fn choice_from_store(store: &ModelStore) -> Result<ModelChoice, String> {
 /// 写循环饿死。客户端→服务端的 mouth JSON 解析已在本模块 parse_client_message
 /// 就绪，等宿主 HTTP 层能给出可分半的 socket（或换 hyper/axum 一类）再接上读
 /// 循环；当前 Flutter 侧（5a9725b7）也只收帧、不发 mouth，功能上没有缺口。
-pub(crate) fn spawn_connection<S>(ws: tungstenite::WebSocket<S>)
+pub(crate) fn spawn_connection<S>(ws: tungstenite::WebSocket<S>, port: u16)
 where
     S: Read + Write + Send + 'static,
 {
     let spawned = thread::Builder::new()
         .name("ws-render-conn".to_string())
         .spawn(move || {
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| connection_loop(ws)));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                connection_loop(ws, port)
+            }));
             if let Err(payload) = result {
                 tracing::error!(target: "mod", "ws-render-conn panic：{}", panic_message(payload));
             }
@@ -804,29 +906,22 @@ where
     }
 }
 
-fn connection_loop<S>(mut ws: tungstenite::WebSocket<S>)
+fn connection_loop<S>(mut ws: tungstenite::WebSocket<S>, port: u16)
 where
     S: Read + Write + Send + 'static,
 {
     let hub = hub();
-    let (id, rx) = hub.subscribe();
+    let (id, rx) = hub.subscribe(port);
     loop {
         match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(RenderOut::Text(text)) => {
+            Ok(text) => {
                 if ws.send(tungstenite::Message::Text(text)).is_err() {
                     break;
                 }
             }
-            Ok(RenderOut::Frame(bytes)) => {
-                if ws
-                    .send(tungstenite::Message::Binary(Arc::unwrap_or_clone(bytes)))
-                    .is_err()
-                {
-                    break;
-                }
-            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if ws.flush().is_err() {
+                // 空闲时也写一次，检测客户端已离开。
+                if ws.send(tungstenite::Message::Ping(Vec::new())).is_err() {
                     break;
                 }
             }
@@ -835,6 +930,16 @@ where
     }
     hub.unsubscribe(id);
     let _ = ws.close(None);
+}
+
+pub(super) fn valid_viewport(width: u32, height: u32) -> bool {
+    (1..=1920).contains(&width)
+        && (1..=1920).contains(&height)
+        && (width * height * 4) as usize <= surface::CAPACITY
+}
+
+pub(super) fn set_viewport(size: Option<(u32, u32)>, scale: Option<f32>) -> u32 {
+    hub().set_viewport(size, scale)
 }
 
 /// 环境变量取尺寸（只接受 > 0 的 u32；否则回默认）。
@@ -862,14 +967,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frame_header_is_l2dr_little_endian() {
-        let header = encode_header(960, 540, 7);
-        assert_eq!(&header[0..4], b"L2DR");
-        assert_eq!(u32::from_le_bytes(header[4..8].try_into().unwrap()), 960);
-        assert_eq!(u32::from_le_bytes(header[8..12].try_into().unwrap()), 540);
-        assert_eq!(u32::from_le_bytes(header[12..16].try_into().unwrap()), 7);
-        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 0);
-        assert_eq!(header.len(), FRAME_HEADER_LEN);
+    fn viewport_limits_fit_the_shared_slot_and_track_changes() {
+        assert!(valid_viewport(1920, 1080));
+        assert!(valid_viewport(1080, 1920));
+        assert!(!valid_viewport(1920, 1081));
+        assert!(!valid_viewport(u32::MAX, 1));
+        assert!(!valid_viewport(0, 1));
+        let hub = RenderHub::from_env();
+        assert_eq!(hub.set_viewport(Some((400, 700)), None), 1);
+        assert_eq!(hub.size(), (400, 700));
+        assert_eq!(hub.set_viewport(Some((400, 700)), None), 1);
+        assert_eq!(hub.set_viewport(Some((700, 400)), None), 2);
+        assert_eq!(hub.set_viewport(None, Some(1.5)), 3);
+        assert_eq!(hub.size(), (700, 400));
+        assert_eq!(hub.viewport().scale, 1.5);
+        assert_eq!(hub.set_viewport(Some((700, 400)), Some(1.5)), 3);
+    }
+
+    #[test]
+    fn native_viewport_preserves_reference_framing_and_applies_zoom_once() {
+        for (width, height, scale, expected) in [
+            (1280, 720, 1.0, 720.0),
+            (1600, 600, 1.0, 600.0),
+            (800, 800, 1.0, 450.0),
+            (800, 900, 1.0, 450.0),
+            (800, 900, 1.5, 675.0),
+        ] {
+            let viewport = Viewport {
+                width,
+                height,
+                scale,
+                generation: 0,
+            };
+            let actual = framing_scale(viewport) * width.min(height) as f32;
+            assert!(
+                (actual - expected).abs() < 0.001,
+                "{width}×{height}: {actual}"
+            );
+        }
     }
 
     #[test]
@@ -912,81 +1047,45 @@ mod tests {
         assert!((mouth - 0.42).abs() < 1e-6, "mouth={mouth}");
     }
 
-    #[test]
-    fn mouth_clamps_and_round_trips() {
-        let hub = RenderHub::from_env();
-        hub.set_mouth(0.25);
-        assert!((hub.mouth() - 0.25).abs() < f32::EPSILON);
-        hub.set_mouth(7.0);
-        assert!((hub.mouth() - 1.0).abs() < f32::EPSILON);
-        hub.set_mouth(f32::NAN);
-        assert_eq!(hub.mouth(), 0.0);
-    }
-
-    /// 集成用例：全局 hub 真出帧（无 GPU / 无模型时**明确 skip 并打印原因**）。
+    /// 有内置皮套与可用显卡时，检查模型状态和共享画面实际发布。
+    #[cfg(windows)]
     #[test]
     fn hub_streams_ready_loaded_and_a_frame_when_gpu_available() {
         let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../assets/models/bai/runtime/bai.model3.json");
         if !model.is_file() {
-            println!("SKIP: 未找到模型 {}（门控跳过）", model.display());
+            println!("SKIP: 未找到模型 {}", model.display());
             return;
         }
-        let hub = hub();
-        let (id, rx) = hub.subscribe();
+        let hub = Arc::new(RenderHub::from_env());
+        let (id, rx) = hub.subscribe(0);
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut saw_ready = false;
+        let mut saw_surface = false;
         let mut saw_loaded = false;
-        let mut first_frame: Option<(u32, u32, u32, usize)> = None;
-        let mut skip_reason: Option<String> = None;
-        while Instant::now() < deadline {
+        while Instant::now() < deadline && !(saw_loaded && hub.frame_count() > 0) {
             match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(RenderOut::Text(text)) => {
-                    let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-                    match value.get("type").and_then(|t| t.as_str()) {
+                Ok(text) => {
+                    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    match value["type"].as_str() {
                         Some("ready") => saw_ready = true,
+                        Some("surface") => saw_surface = true,
                         Some("loaded") => saw_loaded = true,
-                        Some("error") => {
-                            skip_reason = Some(
-                                value
-                                    .get("message")
-                                    .and_then(|m| m.as_str())
-                                    .unwrap_or("<无 message>")
-                                    .to_string(),
-                            );
-                            break;
+                        Some("error" | "no-model" | "model-missing") => {
+                            hub.unsubscribe(id);
+                            println!("SKIP: 无可用 GPU 或模型：{text}");
+                            return;
                         }
                         _ => {}
                     }
-                }
-                Ok(RenderOut::Frame(bytes)) => {
-                    assert!(bytes.len() > FRAME_HEADER_LEN);
-                    assert_eq!(&bytes[0..4], b"L2DR");
-                    let width = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-                    let height = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-                    let seq = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
-                    let reserved = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
-                    assert!(width > 0 && height > 0);
-                    assert_eq!(reserved, 0);
-                    let pixel_bytes = bytes.len() - FRAME_HEADER_LEN;
-                    assert_eq!(pixel_bytes, (width as usize) * (height as usize) * 4);
-                    assert!(seq >= 1);
-                    first_frame = Some((width, height, seq, bytes.len()));
-                    break;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
         hub.unsubscribe(id);
-        if let Some(reason) = skip_reason {
-            println!("SKIP: 无可用 GPU / 模型（{reason}）——集成用例门控跳过");
-            return;
-        }
-        assert!(saw_ready, "应先收到 ready 文本帧");
-        assert!(saw_loaded, "应收到 loaded 文本帧");
-        let (width, height, seq, len) = first_frame.expect("应收到至少一帧二进制帧");
-        println!("GPU 出帧：{width}x{height} seq={seq} 帧长={len}B");
+        assert!(saw_ready && saw_surface && saw_loaded);
+        assert!(hub.frame_count() > 0, "共享画面至少发布一帧");
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1097,24 +1196,25 @@ mod tests {
     }
 
     /// 代数：激活后 +1，帧循环据此即时重载。
+    #[cfg(windows)]
     #[test]
     fn reconnect_replays_the_current_model_status_in_order() {
         let hub = Arc::new(RenderHub::from_env());
         hub.started.store(true, Ordering::SeqCst);
-        let (_first_id, _first) = hub.subscribe();
+        let (_first_id, _first) = hub.subscribe(18080);
         let generation = hub.model_generation();
         assert!(hub.publish_model_status(generation, serde_json::json!({"type":"no-model"})));
 
-        let (_second_id, second) = hub.subscribe();
-        assert!(matches!(second.try_recv(), Ok(RenderOut::Text(text)) if text.contains("ready")));
-        assert!(
-            matches!(second.try_recv(), Ok(RenderOut::Text(text)) if text.contains("no-model"))
-        );
+        let (_second_id, second) = hub.subscribe(18080);
+        assert!(matches!(second.try_recv(), Ok(text) if text.contains("ready")));
+        assert!(matches!(second.try_recv(), Ok(text) if text.contains("surface")));
+        assert!(matches!(second.try_recv(), Ok(text) if text.contains("no-model")));
 
         hub.notify_model_changed();
         assert!(!hub.publish_model_status(generation, serde_json::json!({"type":"error"})));
-        let (_third_id, third) = hub.subscribe();
-        assert!(matches!(third.try_recv(), Ok(RenderOut::Text(text)) if text.contains("ready")));
+        let (_third_id, third) = hub.subscribe(18080);
+        assert!(matches!(third.try_recv(), Ok(text) if text.contains("ready")));
+        assert!(matches!(third.try_recv(), Ok(text) if text.contains("surface")));
         assert!(
             third.try_recv().is_err(),
             "old status cannot replay after a switch"
@@ -1123,7 +1223,7 @@ mod tests {
             hub.model_generation(),
             serde_json::json!({"type":"loaded","model":{"id":"new"}}),
         ));
-        assert!(matches!(third.try_recv(), Ok(RenderOut::Text(text)) if text.contains("loaded")));
+        assert!(matches!(third.try_recv(), Ok(text) if text.contains("loaded")));
     }
 
     #[test]

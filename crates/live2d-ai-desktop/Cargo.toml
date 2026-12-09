@@ -106,6 +106,9 @@ tungstenite = { version = "0.24" }
 # 用于检测 `live2d-ai.toml` 外部修改并触发 supervisor reload。
 notify = "8"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_Threading"] }
+
 [features]
 # 0.4.6（带 Mod 的 Windows 部署）：**打包临时树专用**的宿主接线开关。
 #

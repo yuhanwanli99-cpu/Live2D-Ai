@@ -403,6 +403,39 @@ void main() {
       expect(payload, {'lipSync': false});
     });
 
+    test('共享纹理读到新模型的序号后才通知舞台加载完成', () async {
+      final server = await FakeFrameServer.start();
+      addTearDown(server.dispose);
+      final names = <String>[];
+      final nativeEvents = <String>[];
+      final messages = <String>[];
+      final link = DesktopFrameLink(
+        uri: server.uri,
+        autoReconnect: false,
+        measurePresentedFps: true,
+        onSurface: names.add,
+        onNativeTransportEvent: nativeEvents.add,
+        onTransport: (transport) => transport.events.listen(messages.add),
+      );
+      addTearDown(link.dispose);
+      await link.connect();
+      final socket = await server.firstSocket;
+      const mapping = r'Local\Live2DAi-stage-55000-1';
+      socket.add(jsonEncode({'type': 'surface', 'name': mapping}));
+      socket.add(frameBytes(width: 2, height: 2, seq: 1));
+      socket.add('{"type":"loaded","modelGeneration":3}');
+      await waitFor(() => nativeEvents.contains('loaded'));
+      expect(names, [mapping]);
+      expect(link.state.value.image, isNull);
+      link.reportNativeFrame(2, 60);
+      await waitFor(() => messages.any((message) => message.contains('"fps"')));
+      expect(messages.any((message) => message.contains('"loaded"')), isFalse);
+      link.reportNativeFrame(3, 60);
+      await waitFor(
+        () => messages.any((message) => message.contains('"loaded"')),
+      );
+    });
+
     test('接桥：收到 ready 后 Live2DBridge.isReady 为真', () async {
       final FakeFrameServer server = await FakeFrameServer.start();
       final List<Live2DTransport> transports = <Live2DTransport>[];

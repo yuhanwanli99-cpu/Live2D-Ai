@@ -44,6 +44,7 @@ class DisplayPrefs {
   const DisplayPrefs({
     this.theme = AppThemeId.fallback,
     this.backgrounds = const <BackgroundItem>[],
+    this.startupBackgroundId,
     this.backgroundOpacity = defaultBackgroundOpacity,
     this.backgroundEnabled = defaultBackgroundEnabled,
     this.slideInterval = defaultSlideInterval,
@@ -77,6 +78,7 @@ class DisplayPrefs {
   ///
   /// 空列表 = 没有背景，壳就是纯色面（与本轮之前「没选图」的观感一致）。
   final List<BackgroundItem> backgrounds;
+  final String? startupBackgroundId;
 
   /// 背景不透明度。
   ///
@@ -376,7 +378,8 @@ class DisplayPrefs {
       DisplayPrefsLimits.clampUiTransparency(value);
   static int clampSlideInterval(int value) =>
       DisplayPrefsLimits.clampSlideInterval(value);
-  static double clampScale(double value) => DisplayPrefsLimits.clampScale(value);
+  static double clampScale(double value) =>
+      DisplayPrefsLimits.clampScale(value);
   static double clampMouthSensitivity(double value) =>
       DisplayPrefsLimits.clampMouthSensitivity(value);
   static double clampVolume(double value) =>
@@ -386,6 +389,7 @@ class DisplayPrefs {
   bool operator ==(Object other) {
     if (other is! DisplayPrefs) return false;
     if (other.theme != theme ||
+        other.startupBackgroundId != startupBackgroundId ||
         other.backgroundEnabled != backgroundEnabled ||
         other.backgroundOpacity != backgroundOpacity ||
         other.slideInterval != slideInterval ||
@@ -414,6 +418,7 @@ class DisplayPrefs {
   int get hashCode => Object.hash(
     theme,
     Object.hashAll(backgrounds),
+    startupBackgroundId,
     backgroundOpacity,
     backgroundEnabled,
     slideInterval,
@@ -440,5 +445,4 @@ class DisplayPrefs {
       'uiTransparency: $uiTransparency, scale: $scale, mouth: $mouthSensitivity, '
       'lipSync: $lipSync, idle: $idleEnabled, muted: $muted, '
       'volume: $volume, allowDragZoom: $allowDragZoom, tier: $tier)';
-
 }

@@ -2,8 +2,6 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
-use super::RenderOut;
-
 const CONTROL_LIMIT: usize = 24;
 
 #[derive(Default)]
@@ -15,7 +13,6 @@ pub(super) struct Mailbox {
 #[derive(Default)]
 struct Pending {
     control: VecDeque<String>,
-    latest_frame: Option<Arc<Vec<u8>>>,
     closed: bool,
 }
 
@@ -27,64 +24,43 @@ pub(super) fn channel() -> (Arc<Mailbox>, Receiver) {
 }
 
 impl Mailbox {
-    /// Slow readers skip outdated frames, while lifecycle events stay ordered.
-    pub(super) fn send(&self, message: RenderOut) -> bool {
+    pub(super) fn send(&self, text: String) -> bool {
         let mut pending = self.pending.lock().unwrap();
-        if pending.closed {
-            return false;
-        }
-        match message {
-            RenderOut::Text(text) => {
-                if pending.control.len() == CONTROL_LIMIT {
-                    // Reconnect and replay the current lifecycle state rather
-                    // than silently dropping control messages.
-                    pending.closed = true;
-                    pending.control.clear();
-                    pending.latest_frame = None;
-                } else {
-                    pending.control.push_back(text);
-                }
+        if !pending.closed {
+            if pending.control.len() == CONTROL_LIMIT {
+                // 让积压的连接重连并接收最新舞台状态。
+                pending.closed = true;
+                pending.control.clear();
+            } else {
+                pending.control.push_back(text);
             }
-            RenderOut::Frame(frame) => pending.latest_frame = Some(frame),
         }
         self.ready.notify_one();
         !pending.closed
     }
-
-    pub(super) fn clear_frame(&self) {
-        self.pending.lock().unwrap().latest_frame = None;
-    }
-
-    fn take(pending: &mut Pending) -> Option<RenderOut> {
-        pending
-            .control
-            .pop_front()
-            .map(RenderOut::Text)
-            .or_else(|| pending.latest_frame.take().map(RenderOut::Frame))
-    }
 }
 
 impl Receiver {
-    pub(super) fn recv_timeout(
-        &self,
-        timeout: Duration,
-    ) -> Result<RenderOut, mpsc::RecvTimeoutError> {
+    pub(super) fn recv_timeout(&self, timeout: Duration) -> Result<String, mpsc::RecvTimeoutError> {
         let mailbox = &self.0;
         let pending = mailbox.pending.lock().unwrap();
         let (mut pending, _) = mailbox
             .ready
             .wait_timeout_while(pending, timeout, |pending| {
-                !pending.closed && pending.control.is_empty() && pending.latest_frame.is_none()
+                !pending.closed && pending.control.is_empty()
             })
             .unwrap();
         if pending.closed {
             return Err(mpsc::RecvTimeoutError::Disconnected);
         }
-        Mailbox::take(&mut pending).ok_or(mpsc::RecvTimeoutError::Timeout)
+        pending
+            .control
+            .pop_front()
+            .ok_or(mpsc::RecvTimeoutError::Timeout)
     }
 
     #[cfg(test)]
-    pub(super) fn try_recv(&self) -> Result<RenderOut, mpsc::RecvTimeoutError> {
+    pub(super) fn try_recv(&self) -> Result<String, mpsc::RecvTimeoutError> {
         self.recv_timeout(Duration::ZERO)
     }
 }
@@ -101,20 +77,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slow_reader_gets_control_then_only_newest_frame() {
+    fn control_messages_keep_order_and_overflow_closes_slow_reader() {
         let (tx, rx) = channel();
-        assert!(tx.send(RenderOut::Text("ready".into())));
-        assert!(tx.send(RenderOut::Frame(Arc::new(vec![1]))));
-        tx.clear_frame();
-        assert!(tx.send(RenderOut::Text("loaded".into())));
-        assert!(tx.send(RenderOut::Frame(Arc::new(vec![2]))));
-        assert!(tx.send(RenderOut::Frame(Arc::new(vec![3]))));
-        assert!(matches!(rx.try_recv(), Ok(RenderOut::Text(msg)) if msg == "ready"));
-        assert!(matches!(rx.try_recv(), Ok(RenderOut::Text(msg)) if msg == "loaded"));
-        assert!(matches!(rx.try_recv(), Ok(RenderOut::Frame(frame)) if *frame == [3]));
-        assert!(matches!(
-            rx.try_recv(),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
+        assert!(tx.send("ready".into()));
+        assert!(tx.send("surface".into()));
+        assert!(tx.send("loaded".into()));
+        assert_eq!(rx.try_recv().as_deref(), Ok("ready"));
+        assert_eq!(rx.try_recv().as_deref(), Ok("surface"));
+        assert_eq!(rx.try_recv().as_deref(), Ok("loaded"));
+        assert_eq!(rx.try_recv(), Err(mpsc::RecvTimeoutError::Timeout));
+        for index in 0..CONTROL_LIMIT {
+            assert!(tx.send(index.to_string()));
+        }
+        assert!(!tx.send("error".into()));
+        assert_eq!(rx.try_recv(), Err(mpsc::RecvTimeoutError::Disconnected));
     }
 }

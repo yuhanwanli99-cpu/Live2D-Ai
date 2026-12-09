@@ -1,4 +1,5 @@
-/// 桌面渲染面宿主：从宿主的二进制帧通道收 RGBA 帧，交给 [RawImage] 呈现。
+/// Windows 舞台从共享内存读取像素，通过原生纹理呈现。
+/// WebSocket 提供共享内存名称，并继续传递模型状态和动作消息。
 ///
 /// # 为什么单独一个文件
 ///
@@ -50,15 +51,18 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../api/local_host_client.dart';
 import '../design/tokens.dart';
 import '../ui/theme.dart';
 import 'live2d_transport.dart';
+import 'stage_render_diagnostics.dart';
 
 /// 桌面端现在**支持**渲染面（只不过协议从 iframe postMessage 换成二进制帧）。
 const bool live2dHostSupported = true;
@@ -186,6 +190,8 @@ class DesktopFrameLink {
     this.connectTimeout = const Duration(seconds: 4),
     this.onTransport,
     this.measurePresentedFps = false,
+    this.onSurface,
+    this.onNativeTransportEvent,
   });
 
   /// 帧通道地址，例如 `ws://127.0.0.1:18080/ws/render`。
@@ -198,6 +204,8 @@ class DesktopFrameLink {
   /// Native product windows report their own paint rate rather than the
   /// renderer's frame generation rate.
   final bool measurePresentedFps;
+  final void Function(String name)? onSurface;
+  final void Function(String type)? onNativeTransportEvent;
 
   /// 连接成功后回调一次（每次重连成功都会带**新的** transport 再回调一次）。
   final void Function(Live2DTransport transport)? onTransport;
@@ -266,9 +274,12 @@ class DesktopFrameLink {
         cancelOnError: false,
       );
       // 文本 JSON 通道就绪：创建 transport 并回调一次（舞台据此挂桥）。
-      final DesktopTextTransport transport = DesktopTextTransport(Uri.http('127.0.0.1:$hostPort'));
+      final DesktopTextTransport transport = DesktopTextTransport(
+        Uri.http('127.0.0.1:$hostPort'),
+      );
       _transport = transport;
       onTransport?.call(transport);
+      onNativeTransportEvent?.call('connected');
       final DesktopRenderState current = state.value;
       _emit(
         DesktopRenderState(
@@ -285,6 +296,7 @@ class DesktopFrameLink {
   }
 
   String? _loadedBeforePaint;
+  int? _lastNativeFps;
 
   void _onMessage(Object? data) {
     if (_disposed) return;
@@ -293,9 +305,15 @@ class DesktopFrameLink {
       try {
         final Object? message = jsonDecode(data);
         if (message is Map) {
+          if (onSurface != null && message['type'] == 'surface') {
+            final name = message['name'];
+            if (name is String) onSurface!(name);
+            return;
+          }
           if (measurePresentedFps && message['type'] == 'fps') return;
           if (measurePresentedFps && message['type'] == 'loaded') {
             _loadedBeforePaint = data;
+            onNativeTransportEvent?.call('loaded');
             return;
           }
           if (const <String>{
@@ -304,6 +322,7 @@ class DesktopFrameLink {
             'model-missing',
             'error',
           }.contains(message['type'])) {
+            onNativeTransportEvent?.call(message['type'] as String);
             _clearFrame();
           }
         }
@@ -313,6 +332,7 @@ class DesktopFrameLink {
       _transport?.addFromHost(data);
       return;
     }
+    if (onSurface != null) return;
     final Uint8List? bytes = _asBytes(data);
     if (bytes == null) {
       _emitError('帧通道收到既非文本也非二进制的消息');
@@ -425,9 +445,26 @@ class DesktopFrameLink {
     }
   }
 
+  void reportNativeFrame(int modelGeneration, int fps) {
+    if (_disposed || !state.value.connected) return;
+    final loaded = _loadedBeforePaint;
+    if (loaded != null) {
+      final event = jsonDecode(loaded) as Map<String, dynamic>;
+      if (event['modelGeneration'] == modelGeneration) {
+        _loadedBeforePaint = null;
+        _transport?.addFromHost(loaded);
+      }
+    }
+    if (_lastNativeFps != fps) {
+      _lastNativeFps = fps;
+      _transport?.addFromHost(jsonEncode({'type': 'fps', 'fps': fps}));
+    }
+  }
+
   void _resetFrameGeneration() {
     _frameGeneration++;
     _loadedBeforePaint = null;
+    _lastNativeFps = null;
     _pendingFrame = null;
     _presentCount = 0;
     _lastPresentedSeq = null;
@@ -455,6 +492,7 @@ class DesktopFrameLink {
     _transport?.endEvents();
     if (_disposed) return;
     _resetFrameGeneration();
+    onNativeTransportEvent?.call('offline');
     final DesktopRenderState current = state.value;
     _emit(
       DesktopRenderState(
@@ -544,26 +582,52 @@ class DesktopTextTransport implements Live2DTransport {
     final command = message['type'];
     if (command == 'sync') {
       final patch = <String, dynamic>{
-        for (final name in ['lipSync', 'mouthSensitivity', 'idleEnabled', 'paused', 'actionScales'])
+        for (final name in [
+          'lipSync',
+          'mouthSensitivity',
+          'idleEnabled',
+          'paused',
+          'actionScales',
+          'viewport_width',
+          'viewport_height',
+          'viewport_scale',
+        ])
           if (payload.containsKey(name)) name: payload[name],
       };
       if (patch.isEmpty) return;
-      final response = await _client.patch(base.resolve('/api/v1/render/control'),
-        headers: headers, body: jsonEncode(patch))
+      final response = await _client
+          .patch(
+            base.resolve('/api/v1/render/control'),
+            headers: headers,
+            body: jsonEncode(patch),
+          )
           .timeout(const Duration(seconds: 2));
       if (response.statusCode != 200) throw StateError('宿主未应用舞台设置');
     } else if (command == 'preset') {
       final source = payload['source'];
-      if (source == 'director' || (source is String && source.startsWith('baseline'))) return;
-      if (payload['id'] == 'none' && source != 'debug' && source != 'ui') return;
-      final response = await _client.post(base.resolve('/api/v1/render/preview'),
-        headers: headers, body: jsonEncode(payload)).timeout(const Duration(seconds: 2));
+      if (source == 'director' ||
+          (source is String && source.startsWith('baseline')))
+        return;
+      if (payload['id'] == 'none' && source != 'debug' && source != 'ui')
+        return;
+      final response = await _client
+          .post(
+            base.resolve('/api/v1/render/preview'),
+            headers: headers,
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 2));
       if (response.statusCode != 200) {
         final message = jsonDecode(response.body) as Map<String, dynamic>;
-        addFromHost(jsonEncode({
-          'type': 'preset-dropped',
-          'payload': {'id': payload['id'], 'reason': message['message'] ?? '动作未应用'},
-        }));
+        addFromHost(
+          jsonEncode({
+            'type': 'preset-dropped',
+            'payload': {
+              'id': payload['id'],
+              'reason': message['message'] ?? '动作未应用',
+            },
+          }),
+        );
       }
     }
   }
@@ -606,12 +670,14 @@ Uint8List? _asBytes(Object? data) {
 Widget buildLive2DHost({
   Key? key,
   int? desktopPort,
+  double scale = 1,
   required void Function(Live2DTransport transport) onTransport,
   required void Function(String message) onError,
 }) {
   return DesktopFrameSurface(
     key: key,
     port: desktopPort ?? resolveDesktopRenderPort(Platform.environment),
+    scale: scale,
     showFrameDiagnostics: desktopPort == null,
     onTransport: onTransport,
     onError: onError,
@@ -626,6 +692,7 @@ class DesktopFrameSurface extends StatefulWidget {
   const DesktopFrameSurface({
     super.key,
     this.port,
+    this.scale = 1,
     this.link,
     this.showFrameDiagnostics = true,
     this.onError,
@@ -633,6 +700,7 @@ class DesktopFrameSurface extends StatefulWidget {
   });
 
   final int? port;
+  final double scale;
   final DesktopFrameLink? link;
   final bool showFrameDiagnostics;
   final void Function(String message)? onError;
@@ -648,6 +716,20 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
   DesktopFrameLink? _owned;
   DesktopFrameLink? _link;
   String? _lastError;
+  static const _texture = MethodChannel('live2d_ai/stage_texture');
+  Timer? _resizeTimer;
+  Timer? _statsTimer;
+  int? _textureId;
+  String? _openingName;
+  bool _hideTexture = true;
+  bool _readingStats = false;
+  Size _logicalSize = Size.zero;
+  double _dpr = 1;
+  (int, int, double)? _lastSizeSent;
+  (int, int)? _textureSize;
+
+  bool get _native =>
+      Platform.isWindows && widget.link == null && widget.port != null;
 
   @override
   void initState() {
@@ -667,9 +749,133 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
     if (port == null) return null;
     return DesktopFrameLink(
       uri: Uri.parse('ws://127.0.0.1:$port$desktopFramePath'),
-      measurePresentedFps: !widget.showFrameDiagnostics,
+      measurePresentedFps: _native || !widget.showFrameDiagnostics,
       onTransport: widget.onTransport,
+      onSurface: _native ? (name) => unawaited(_openTexture(name)) : null,
+      onNativeTransportEvent: _native ? _onNativeTransport : null,
     );
+  }
+
+  void _onNativeTransport(String type) {
+    if (type == 'connected') {
+      _lastSizeSent = null;
+      _scheduleResize();
+    }
+    if (type == 'offline') {
+      _openingName = null;
+      _lastSizeSent = null;
+    }
+    final hidden =
+        type == 'no-model' || type == 'model-missing' || type == 'error';
+    if (type != 'offline' &&
+        type != 'connected' &&
+        mounted &&
+        hidden != _hideTexture) {
+      setState(() => _hideTexture = hidden);
+    }
+  }
+
+  Future<void> _openTexture(String name) async {
+    if (_openingName == name) return;
+    _openingName = name;
+    try {
+      final id = await _texture.invokeMethod<int>('open', name);
+      if (!mounted || _openingName != name) {
+        if (id != null) await _texture.invokeMethod<void>('close', id);
+        return;
+      }
+      setState(() {
+        _textureId = id;
+        _textureSize = null;
+      });
+      _statsTimer ??= Timer.periodic(const Duration(milliseconds: 250), (_) {
+        unawaited(_readStats());
+      });
+      await _readStats();
+    } on PlatformException {
+      if (mounted && _openingName == name) {
+        _openingName = null;
+        widget.onError?.call('无法连接宿主的共享画面。');
+      }
+    }
+  }
+
+  Future<void> _readStats() async {
+    final id = _textureId;
+    if (id == null || _readingStats || _link?.state.value.connected != true)
+      return;
+    _readingStats = true;
+    try {
+      final stats = await _texture.invokeMapMethod<String, Object?>('stats');
+      if (!mounted || _textureId != id || stats == null || stats.isEmpty)
+        return;
+      final frameWidth = stats['width'] as int;
+      final frameHeight = stats['height'] as int;
+      if (frameWidth > 0 && frameHeight > 0) {
+        final size = (frameWidth, frameHeight);
+        if (size != _textureSize) setState(() => _textureSize = size);
+        final fps = (stats['textureFps'] as num).round();
+        _link?.reportNativeFrame(stats['modelGeneration'] as int, fps);
+      }
+      stageRenderDiagnostics.value = StageRenderDiagnostics(
+        _logicalSize,
+        _dpr,
+        stats,
+      );
+    } on PlatformException {
+      // The texture can be unregistered while a window is closing.
+    } finally {
+      _readingStats = false;
+    }
+  }
+
+  void _updateViewport(Size logicalSize, double dpr) {
+    if (_logicalSize == logicalSize && _dpr == dpr) return;
+    _logicalSize = logicalSize;
+    _dpr = dpr;
+    _scheduleResize();
+  }
+
+  void _scheduleResize() {
+    _resizeTimer?.cancel();
+    if (_logicalSize.isEmpty) return;
+    _resizeTimer = Timer(const Duration(milliseconds: 100), () async {
+      final transport = _link?.transport;
+      if (!mounted || transport == null || transport.isClosed) return;
+      final wide = _logicalSize.width >= _logicalSize.height;
+      final physical = _logicalSize * _dpr;
+      final ratio = math.min(
+        1.0,
+        math.min(
+          (wide ? 1920 : 1080) / physical.width,
+          (wide ? 1080 : 1920) / physical.height,
+        ),
+      );
+      final size = (
+        math.max(1, (physical.width * ratio).round()),
+        math.max(1, (physical.height * ratio).round()),
+        widget.scale,
+      );
+      if (size == _lastSizeSent) return;
+      _lastSizeSent = size;
+      try {
+        await transport.send(
+          jsonEncode({
+            'type': 'sync',
+            'payload': {
+              'viewport_width': size.$1,
+              'viewport_height': size.$2,
+              'viewport_scale': size.$3,
+            },
+          }),
+        );
+      } on Exception {
+        if (mounted && _lastSizeSent == size) {
+          _lastSizeSent = null;
+          widget.onError?.call('宿主未应用舞台尺寸。');
+        }
+      }
+    });
   }
 
   void _onStateChanged() {
@@ -689,7 +895,10 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
         oldWidget.onTransport != widget.onTransport) {
       _link?.state.removeListener(_onStateChanged);
       unawaited(_owned?.dispose());
+      _disposeTexture();
       _attach();
+    } else if (_native && oldWidget.scale != widget.scale) {
+      _scheduleResize();
     }
   }
 
@@ -699,11 +908,44 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
     unawaited(_owned?.dispose());
     _owned = null;
     _link = null;
+    _disposeTexture();
     super.dispose();
+  }
+
+  void _disposeTexture() {
+    _resizeTimer?.cancel();
+    _statsTimer?.cancel();
+    _statsTimer = null;
+    _openingName = null;
+    final id = _textureId;
+    _textureId = null;
+    if (id != null) {
+      unawaited(_texture.invokeMethod<void>('close', id));
+      stageRenderDiagnostics.value = null;
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    if (_native) {
+      final dpr = MediaQuery.devicePixelRatioOf(context);
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          _updateViewport(constraints.biggest, dpr);
+          final id = _textureId;
+          if (id == null || _hideTexture) return const SizedBox.expand();
+          final size = _textureSize;
+          final texture = Texture(
+            textureId: id,
+            filterQuality: FilterQuality.low,
+          );
+          if (size == null) return texture;
+          return Center(
+            child: AspectRatio(aspectRatio: size.$1 / size.$2, child: texture),
+          );
+        },
+      );
+    }
     final DesktopFrameLink? link = _link;
     if (link == null) {
       return _placeholder(

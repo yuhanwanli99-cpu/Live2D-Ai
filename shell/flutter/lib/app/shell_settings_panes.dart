@@ -22,6 +22,15 @@ extension _ShellSettingsPanes on _ShellRootState {
   /// | mods（扩展） | ModsSection（各 Mod 的产品卡片；**不再有导演卡**） |
   /// | developer（开发模式） | DeveloperSection（+ 诊断，仅 devMode 渲染） |
   Widget _buildSection(BuildContext context, SettingsSection section) {
+    final content = _sectionContent(context, section);
+    return switch (section) {
+      SettingsSection.models => fileDropArea(FileDropArea.models, content),
+      SettingsSection.theme => fileDropArea(FileDropArea.theme, content),
+      _ => content,
+    };
+  }
+
+  Widget _sectionContent(BuildContext context, SettingsSection section) {
     // 未加载出来时先显示骨架，而不是一个空面板让人以为坏了。
     if (!_settings.loaded && _settings.loading) {
       return const Padding(

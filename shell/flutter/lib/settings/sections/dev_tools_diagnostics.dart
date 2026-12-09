@@ -44,6 +44,16 @@ class DiagnosticsSection extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
         const SectionHeader(title: '诊断'),
+        ValueListenableBuilder<StageRenderDiagnostics?>(
+          valueListenable: stageRenderDiagnostics,
+          builder: (context, render, _) => render == null
+              ? const SizedBox.shrink()
+              : ReadonlyField(
+                  label: '舞台渲染',
+                  icon: Icons.speed,
+                  text: render.lines.join('\n'),
+                ),
+        ),
         ReadonlyField(label: '实时通道', icon: Icons.cable, text: wsStatusLabel),
         ReadonlyField(
           label: '激活模型',
@@ -121,7 +131,7 @@ class DiagnosticsSection extends StatelessWidget {
                 logs[logs.length - 1 - i].asText,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall,
+                style: theme.textTheme.bodySmall?.merge(kAppCodeFont),
               ),
             ),
           ),
@@ -152,4 +162,3 @@ Future<void> copySnapshot(DiagnosticsSnapshot snapshot) =>
     Clipboard.setData(ClipboardData(text: snapshot.text));
 
 // ────────────────────────────────────────────────────────── 开发模式
-

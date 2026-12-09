@@ -1,7 +1,7 @@
 part of 'package:live2d_ai_shell/main.dart';
 
 extension _ShellBackgroundScaleWiring on _ShellRootState {
-  void syncSlideshow(DisplayPrefs prefs) {
+  void syncSlideshow(DisplayPrefs prefs, {bool restoreSelection = false}) {
     _slideshow
       ..setLibrary(
         length: prefs.backgrounds.length,
@@ -16,6 +16,13 @@ extension _ShellBackgroundScaleWiring on _ShellRootState {
     // 没被改回来 —— 下一轮 advance 又从 4 起算，与「从头开始」的直觉不符。
     // 现在索引的合法范围由 `_slideshow` 说了算（setLibrary 里已经夹过），
     // 宿主这一份**只跟随**。
+    if (restoreSelection && prefs.startupBackgroundId != null) {
+      final selected = prefs.backgrounds.indexWhere(
+        (item) =>
+            item is BackgroundImage && item.id == prefs.startupBackgroundId,
+      );
+      if (selected >= 0) _slideshow.jumpTo(selected);
+    }
     final int clamped = _slideshow.index;
     if (_backgroundIndex != clamped) {
       _rebuild(() => _backgroundIndex = clamped);

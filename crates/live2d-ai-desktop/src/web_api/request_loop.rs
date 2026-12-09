@@ -299,7 +299,7 @@ fn handle_request(mut request: tiny_http::Request, ctx: &ServerContext) {
                 return;
             }
             if path == crate::web_api::render_stream::WS_PATH {
-                if let Err(_resp) = crate::web_api::ws::handle_render_request(request) {
+                if let Err(_resp) = crate::web_api::ws::handle_render_request(request, ctx.security.port) {
                     tracing::debug!(path = %path, "render WS 升级失败：101 已发，stream 已 drop");
                 }
                 return;

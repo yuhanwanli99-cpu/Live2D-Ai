@@ -440,16 +440,15 @@ class AppShellState extends State<AppShell> {
                   onManageSessions: () => unawaited(openSessions()),
                 ),
               if (!compact)
-                VerticalDivider(
-                  width: 1,
-                  color: appColorsOf(context).hairline,
-                ),
+                VerticalDivider(width: 1, color: appColorsOf(context).hairline),
               Flexible(
                 flex: compact ? 3 : 1,
 
                 child: Stack(
                   children: <Widget>[
-                    Positioned.fill(child: stage),
+                    Positioned.fill(
+                      child: fileDropArea(FileDropArea.stage, stage),
+                    ),
                     // 断线横幅常驻在树里，靠**纵向折叠**滑入/滑出
                     // （2026-09-11，P1-2）。条件插入会让它「啪」地出现，
                     // 而断线本身已经是一次惊吓，不该再补一个跳变。
@@ -671,46 +670,46 @@ class AppShellState extends State<AppShell> {
 
   Widget _chat({required bool compact}) => _withModRestartNotice(
     ChatPanel(
-    messages: widget.messages,
-    phase: widget.phase,
-    input: widget.input,
-    onSend: widget.onSend,
-    canStopPlayback: widget.canStopPlayback,
-    onStopPlayback: widget.onStopPlayback,
-    onDismissError: widget.onDismissError ?? () {},
-    error: widget.error,
-    errorActions: widget.errorActions,
-    volume: widget.volume,
-    muted: widget.muted,
-    onVolumeChanged: widget.onVolumeChanged,
-    onMutedChanged: widget.onMutedChanged,
-    serverMuted: widget.serverMuted,
-    audioUnlocked: widget.audioUnlocked,
-    onEnableSound: widget.onEnableSound,
-    // 当前会话标题 / 条数 = 头部的第一行（2026-11-18）。不打开底部浮层也能
-    // 看出「这栏字属于哪一次对话」。
-    sessionTitle: _activeSession?.displayTitle,
-    sessionSubtitle: _activeSessionSubtitle,
-    onOpenSettings: compact ? () => openSettings() : null,
-    // 会话入口**所有断点都传**（顶栏那个按钮已删）。
-    onOpenSessions: () => unawaited(openSessions()),
-    // 会话存档的警告（裁剪 / 写盘失败）：不打开设置也要看得见。
-    sessionsNotice: _sessionsNotice,
-    sessionsNoticeIsError: _sessionsNoticeIsError,
-    onDismissSessionsNotice: _dismissSessionsNotice,
-    onRetryLast: widget.onRetryLast,
-    announcement: widget.announcement,
-    // 朗读高亮（纯转发；判据与状态都在 chat/ 那一层）。
-    playingSentenceSeq: widget.playingSentenceSeq,
-    // 「有背景时才让面板留一点透」——判据与壳根是同一个派生，避免两处不一致。
-    backdropVisible: _hasBackground,
-    listenSupported: widget.listenSupported,
-    listening: widget.listening,
-    listenStatus: widget.listenStatus,
-    listenError: widget.listenError,
-    onToggleListen: widget.onToggleListen,
-    listenNote: widget.listenNote,
-  ),
+      messages: widget.messages,
+      phase: widget.phase,
+      input: widget.input,
+      onSend: widget.onSend,
+      canStopPlayback: widget.canStopPlayback,
+      onStopPlayback: widget.onStopPlayback,
+      onDismissError: widget.onDismissError ?? () {},
+      error: widget.error,
+      errorActions: widget.errorActions,
+      volume: widget.volume,
+      muted: widget.muted,
+      onVolumeChanged: widget.onVolumeChanged,
+      onMutedChanged: widget.onMutedChanged,
+      serverMuted: widget.serverMuted,
+      audioUnlocked: widget.audioUnlocked,
+      onEnableSound: widget.onEnableSound,
+      // 当前会话标题 / 条数 = 头部的第一行（2026-11-18）。不打开底部浮层也能
+      // 看出「这栏字属于哪一次对话」。
+      sessionTitle: _activeSession?.displayTitle,
+      sessionSubtitle: _activeSessionSubtitle,
+      onOpenSettings: compact ? () => openSettings() : null,
+      // 会话入口**所有断点都传**（顶栏那个按钮已删）。
+      onOpenSessions: () => unawaited(openSessions()),
+      // 会话存档的警告（裁剪 / 写盘失败）：不打开设置也要看得见。
+      sessionsNotice: _sessionsNotice,
+      sessionsNoticeIsError: _sessionsNoticeIsError,
+      onDismissSessionsNotice: _dismissSessionsNotice,
+      onRetryLast: widget.onRetryLast,
+      announcement: widget.announcement,
+      // 朗读高亮（纯转发；判据与状态都在 chat/ 那一层）。
+      playingSentenceSeq: widget.playingSentenceSeq,
+      // 「有背景时才让面板留一点透」——判据与壳根是同一个派生，避免两处不一致。
+      backdropVisible: _hasBackground,
+      listenSupported: widget.listenSupported,
+      listening: widget.listening,
+      listenStatus: widget.listenStatus,
+      listenError: widget.listenError,
+      onToggleListen: widget.onToggleListen,
+      listenNote: widget.listenNote,
+    ),
   );
 
   /// 把 [AppShell.modRestartNotice] 叠在聊天区**顶部**（没有提示时原样返回，

@@ -188,9 +188,10 @@ pub fn handle_ws_request(
 /// 与 [`handle_ws_request`] 共用同一套 101 握手（Origin 校验在 caller 已做）；
 /// 区别：本端点不接 broadcaster，而是把已升级的 WS 交给
 /// [`crate::web_api::render_stream::spawn_connection`]，由后者按帧流协议
-/// 推文本 JSON + 二进制帧。**主 accept 循环立即返回**，不阻塞。
+/// 发送舞台状态 JSON。主 accept 循环立即返回。
 pub(crate) fn handle_render_request(
     req: Request,
+    port: u16,
 ) -> Result<(), Response<std::io::Cursor<Vec<u8>>>> {
     let key = req
         .headers()
@@ -225,7 +226,7 @@ pub(crate) fn handle_render_request(
         tungstenite::protocol::Role::Server,
         None,
     );
-    crate::web_api::render_stream::spawn_connection(ws);
+    crate::web_api::render_stream::spawn_connection(ws, port);
     Ok(())
 }
 

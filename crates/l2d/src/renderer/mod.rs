@@ -26,6 +26,7 @@
 mod gpu;
 mod model_core;
 mod offscreen;
+mod premultiplied_readback;
 mod readback;
 pub mod tier;
 

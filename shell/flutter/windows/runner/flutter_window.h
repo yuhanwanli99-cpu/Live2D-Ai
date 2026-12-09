@@ -6,6 +6,8 @@
 
 #include <memory>
 
+#include "file_drop_target.h"
+#include "stage_texture.h"
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.
@@ -28,6 +30,8 @@ class FlutterWindow : public Win32Window {
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+  std::unique_ptr<StageTexture> stage_texture_;
+  std::unique_ptr<FileDropTarget> file_drop_target_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

@@ -73,6 +73,7 @@ import 'api/voice_api.dart';
 import 'api/ws_client.dart';
 import 'app/app_shell.dart';
 import 'app/app_shortcuts.dart';
+import 'app/desktop_file_drop.dart';
 import 'app/desktop_io.dart';
 import 'app/shortcut_help_dialog.dart';
 import 'audio/audio_player.dart';
@@ -554,7 +555,7 @@ class _ShellRootState extends State<ShellRoot> {
           audioPending: _audio.hasPending,
           cuesPending: _directorCues.length > 0,
         );
-        return AppShell(
+        final shell = AppShell(
           key: _shellKey,
           stage: Live2DStage(
             desktopPort: widget.host.port,
@@ -812,6 +813,11 @@ class _ShellRootState extends State<ShellRoot> {
             },
             onHelp: () => unawaited(showShortcutHelpDialog(context)),
           ),
+        );
+        return DesktopFileDrop(
+          onModel: _dropModel,
+          onImage: _dropBackground,
+          child: shell,
         );
       },
     );

@@ -535,7 +535,7 @@ class _MessageBody extends StatelessWidget {
     // 朗读高亮的底色：现有令牌 `accent` 的淡底 + 加粗，**不新造颜色**。
     // 加粗是第二条通道：底色在四套主题上的感知强度不同，字重不会。
     final AppPalette palette = appPaletteOf(context);
-    final TextStyle markStyle = (base ?? const TextStyle()).copyWith(
+    final TextStyle markStyle = TextStyle(
       backgroundColor: palette.accent.withValues(
         alpha: palette.dark ? 0.22 : 0.16,
       ),
@@ -545,10 +545,9 @@ class _MessageBody extends StatelessWidget {
     TextSpan spanOf(MdSpan span, {required bool marked}) {
       TextStyle? style;
       if (span.code) {
-        style = (base ?? const TextStyle()).copyWith(
-          fontFamily: 'monospace',
-          backgroundColor: codeBackground,
-        );
+        style = (base ?? const TextStyle())
+            .merge(kAppCodeFont)
+            .copyWith(backgroundColor: codeBackground);
       } else if (span.bold) {
         style = (base ?? const TextStyle()).merge(
           const TextStyle(fontWeight: FontWeight.w600),

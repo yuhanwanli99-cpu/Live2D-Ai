@@ -55,7 +55,7 @@ extension _ShellLifecycleWiring on _ShellRootState {
       returnToBaseline: _requestSessionBaseline,
     );
     // 背景轮播：首次对表（`_applyPrefs` 也会在桥就绪后再对一次）。
-    syncSlideshow(widget.prefs);
+    syncSlideshow(widget.prefs, restoreSelection: true);
     // 会话存档：启动时读一次，之后每次变动写回。
     //
     // **落盘时机由 `ChatController` 决定**（一轮结束 / 会话操作），
@@ -210,7 +210,11 @@ extension _ShellLifecycleWiring on _ShellRootState {
     // 只动背景域，用户在水合窗口里攒下的偏好草稿必须保留（与 F-0013-1 同一条
     // 教训：窗口期的改动不能被整份旧值回滚）。
     _applyPrefs();
-    syncSlideshow(widget.prefs);
+    syncSlideshow(
+      widget.prefs,
+      restoreSelection:
+          oldWidget.prefs.startupBackgroundId != widget.prefs.startupBackgroundId,
+    );
   }
 
   void _disposeShell() {

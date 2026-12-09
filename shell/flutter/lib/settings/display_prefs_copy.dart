@@ -5,6 +5,7 @@ extension DisplayPrefsCopy on DisplayPrefs {
   DisplayPrefs copyWith({
     AppThemeId? theme,
     List<BackgroundItem>? backgrounds,
+    String? startupBackgroundId,
     double? backgroundOpacity,
     bool? backgroundEnabled,
     int? slideInterval,
@@ -19,9 +20,15 @@ extension DisplayPrefsCopy on DisplayPrefs {
     bool? allowDragZoom,
     int? tier,
   }) {
+    final images = backgrounds ?? this.backgrounds;
+    final selected = startupBackgroundId ?? this.startupBackgroundId;
     return DisplayPrefs(
       theme: theme ?? this.theme,
-      backgrounds: backgrounds ?? this.backgrounds,
+      backgrounds: images,
+      startupBackgroundId:
+          images.any((item) => item is BackgroundImage && item.id == selected)
+          ? selected
+          : null,
       backgroundOpacity: backgroundOpacity ?? this.backgroundOpacity,
       backgroundEnabled: backgroundEnabled ?? this.backgroundEnabled,
       slideInterval: slideInterval ?? this.slideInterval,

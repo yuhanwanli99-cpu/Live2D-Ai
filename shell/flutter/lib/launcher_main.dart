@@ -18,9 +18,15 @@ import 'data/chat_archive_file.dart';
 import 'launcher/phase.dart';
 import 'main.dart' show Live2DShellApp;
 import 'launcher/session_client.dart';
+import 'ui/theme.dart';
 
 /// 句柄活着，语义树才不会被收回。让读屏和 Windows 自动化能看到界面控件。
 SemanticsHandle? _semanticsKeepAlive;
+
+final ThemeData _startupTheme = ThemeData(
+  fontFamily: kAppFontFamily,
+  fontFamilyFallback: kAppFontFamilyFallback,
+);
 
 void main(List<String> args) {
   final WidgetsBinding binding = WidgetsFlutterBinding.ensureInitialized();
@@ -39,8 +45,9 @@ void main(List<String> args) {
   final port = int.tryParse(portText ?? '');
   if (portText != null && (port == null || port < 1 || port > 65535)) {
     runApp(
-      const MaterialApp(
-        home: Scaffold(body: Center(child: Text('宿主端口须在 1 到 65535 之间'))),
+      MaterialApp(
+        theme: _startupTheme,
+        home: const Scaffold(body: Center(child: Text('宿主端口须在 1 到 65535 之间'))),
       ),
     );
     return;
@@ -137,6 +144,7 @@ class _DesktopStartupState extends State<DesktopStartup> {
       _app ??
       MaterialApp(
         title: 'Live2D Ai',
+        theme: _startupTheme,
         home: Scaffold(
           body: Center(
             child: Column(

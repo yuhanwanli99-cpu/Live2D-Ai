@@ -66,6 +66,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../api/ws_status.dart';
+import 'desktop_file_drop.dart';
 import '../chat/chat_message.dart';
 import '../design/background_item.dart';
 import '../design/breakpoints.dart';
