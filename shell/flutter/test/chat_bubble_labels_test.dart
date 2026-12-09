@@ -94,11 +94,11 @@ void main() {
       );
     });
 
-    test('失败仍然给一句话（「什么都没发生」才是最糟的反馈）', () {
-      final String src = stripCommentsKeepStrings(
-        readLibrarySource('lib/chat/chat_controller.dart'),
-      );
-      expect(src.contains('（生成失败）'), isTrue);
+    testWidgets('失败气泡直接显示原因', (WidgetTester tester) async {
+      final message = ChatMessage(role: ChatRole.assistant, text: '', failed: true)
+        ..turnError = '模型长时间没有响应，请检查网络后重试。';
+      await tester.pumpWidget(wrap(MessageBubble(message: message)));
+      expect(find.text(message.turnError!), findsOneWidget);
     });
 
     testWidgets('内容为空且非流式的气泡**整个不画**（不是「高度大于 0 就算过」）', (
@@ -188,7 +188,7 @@ void main() {
         findsOneWidget,
         reason: '流式空文本要有「…」占位，删掉它就变成「界面什么都没有」',
       );
-      expect(find.text('…'), findsOneWidget);
+      expect(find.text('正在生成回复'), findsOneWidget);
     });
 
     testWidgets('边界③：只有思考、没有正文**不是空消息**（思考就是本轮内容）', (

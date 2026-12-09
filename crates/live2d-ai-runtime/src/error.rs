@@ -28,6 +28,9 @@ pub enum Error {
     #[error("HTTP 传输错误: {0}")]
     Http(#[from] reqwest::Error),
 
+    #[error("模型服务没有在规定时间内返回正文")]
+    ReplyTimeout,
+
     /// 上游返回非 2xx 状态码；附状态码与响应体片段（超长截断）便于观测。
     #[error("上游非成功状态 {status}: {body}")]
     Status {
@@ -85,7 +88,9 @@ impl Error {
     pub fn code_suffix(&self) -> String {
         match self {
             Error::Status { status, .. } => format!("upstream_{}", status.as_u16()),
+            Error::Http(err) if err.is_timeout() => "timeout".to_string(),
             Error::Http(_) => "transport".to_string(),
+            Error::ReplyTimeout => "timeout".to_string(),
             Error::InvalidBaseUrl { .. } => "base_url_invalid".to_string(),
             Error::Sse { .. } => "sse_parse".to_string(),
             Error::Json(_) => "json".to_string(),

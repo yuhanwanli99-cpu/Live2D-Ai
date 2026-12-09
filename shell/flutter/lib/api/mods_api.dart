@@ -304,6 +304,27 @@ class ModsApi {
   Uri _uri(String path) => Uri.parse('$_base$path');
 
   /// `GET /api/v1/mods`。
+  Future<bool> isInstalledAndEnabled(String id) async {
+    final response = await _guard(() => _client.get(_uri('/api/v1/mods/discovered')).timeout(const Duration(seconds: 3)));
+    if (response.statusCode != 200) throw _error(response);
+    final rows = _decode(response.body)['discovered'];
+    if (rows is! List) return false;
+    return rows.whereType<Map>().any((mod) => mod['id'] == id && mod['enabled'] == true);
+  }
+
+  Future<int?> runningWindowProcess(String id) async {
+    final response = await _guard(() => _client.get(_uri('/api/v1/mods/runtime')));
+    if (response.statusCode != 200) throw _error(response);
+    final mods = _decode(response.body)['mods'];
+    if (mods is! List) return null;
+    for (final mod in mods.whereType<Map>()) {
+      if (mod['id'] == id && mod['function_ready'] == true && mod['closed'] != true) {
+        return mod['pid'] as int?;
+      }
+    }
+    return null;
+  }
+
   Future<List<ModInfo>> list() async {
     final http.Response response = await _guard(
       () => _client.get(_uri('/api/v1/mods')),

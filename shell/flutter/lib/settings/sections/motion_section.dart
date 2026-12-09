@@ -48,7 +48,7 @@ class MotionSection extends StatelessWidget {
                 min: DisplayPrefs.minScale,
                 max: DisplayPrefs.maxScale,
                 onCommit: (double v) => onPrefsChanged(prefs.copyWith(scale: v)),
-                description: '0.5-2.0',
+                description: '0.5–3.0',
                 minLabel: '更远',
                 maxLabel: '更近',
               ),
@@ -76,6 +76,16 @@ class MotionSection extends StatelessWidget {
                 value: prefs.idleEnabled,
                 onChanged: (bool v) =>
                     onPrefsChanged(prefs.copyWith(idleEnabled: v)),
+              ),
+              SegmentedField<int>(
+                label: '帧率上限',
+                icon: Icons.speed,
+                value: prefs.targetFps,
+                options: [
+                  for (final fps in DisplayPrefs.frameRates)
+                    FieldOption<int>(value: fps, label: '$fps FPS'),
+                ],
+                onChanged: (fps) => onPrefsChanged(prefs.copyWith(targetFps: fps)),
               ),
               // 渲染档位 = 画布**最长边**（4096 / 8192 / 16384）。不再包在
               // 开发者模式里：它是用户可选的画质/性能权衡（2026-10-10）。

@@ -387,6 +387,10 @@ pub enum EngineEvent {
 /// 删除——不再存在「工具调用」这条可恢复错误路径。
 #[derive(Debug, thiserror::Error)]
 pub enum ErrorKind {
+    #[error("导演服务暂时不可用，继续文字和语音回复。")]
+    Director,
+    #[error("本句语音合成失败，文字已保留。")]
+    SpeechWarning { code: String },
     /// LLM 阶段的传输/协议/状态码错误。**不取消 TTS worker**：
     /// 已入队句子照常合成播放，未封口残余不再送 TTS（D8 裁决）。
     #[error("LLM 阶段错误: {0}")]

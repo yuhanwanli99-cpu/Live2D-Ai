@@ -153,6 +153,7 @@ impl OpenAiClient {
                 "/",
                 env!("CARGO_PKG_VERSION")
             ))
+            .connect_timeout(std::time::Duration::from_secs(5))
             .pool_max_idle_per_host(0)
             .build()?;
         Ok(Self { http, llm, tts })

@@ -176,7 +176,8 @@ void main() {
         readLibrarySource('lib/main.dart'),
       );
       expect(
-        mainSrc.contains('onSwitchToDeskPet: _switchToDeskPet'),
+        mainSrc.contains("isInstalledAndEnabled('desk-pet')") &&
+            mainSrc.contains('onSwitchToDeskPet: _deskPetEnabled ? _switchToDeskPet : null'),
         isTrue,
         reason: '角标那颗按钮的回调必须真的接到 _switchToDeskPet（否则是装饰）',
       );

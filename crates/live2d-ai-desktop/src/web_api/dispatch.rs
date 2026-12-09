@@ -108,7 +108,7 @@ pub fn dispatch_with_security(
                         &s,
                         method,
                         body_str,
-                        &|key, value| live2d_ai_runtime::secrets::write_key(key, value),
+                        &live2d_ai_runtime::secrets::persist_key,
                         Some(&|| ctx.ensure_supervisor_after_patch()),
                     );
                     match resp {
@@ -226,14 +226,31 @@ pub fn dispatch_with_security(
         // 阶段4e（V10）：这两条路径要**回该会话 baseline**，所以把 broadcaster
         // 传进 handler——它在同一个请求里既写 HTTP 响应、也广播一条既有
         // action_cue 帧（前端不另发请求）。host 侧不排队、不补帧。
-        RouteId::ChatPost => crate::web_api::chat_routes::handle_chat_with_supervisor(
-            ctx.try_get_supervisor().as_ref(),
-            Some(&ctx.broadcaster),
-            method,
-            path,
-            body_str,
-            0,
-        ),
+        RouteId::ChatPost => {
+            let settings = ctx.status_ctx.settings_snapshot();
+            if settings.llm.mode.is_cloud()
+                && let Some(key) = settings.llm.api_key_env.as_deref()
+                && !live2d_ai_runtime::secrets::is_set(key)
+            {
+                let detail = super::dto::ErrorDetail::new(
+                    "llm_key_missing",
+                    "还没有配置对话密钥，请在对话设置里填写密钥。",
+                );
+                super::responses::json_error(
+                    tiny_http::StatusCode(422),
+                    serde_json::to_vec(&super::dto::ErrorResponse::new(detail)).unwrap_or_default(),
+                )
+            } else {
+                crate::web_api::chat_routes::handle_chat_with_supervisor(
+                    ctx.try_get_supervisor().as_ref(),
+                    Some(&ctx.broadcaster),
+                    method,
+                    path,
+                    body_str,
+                    0,
+                )
+            }
+        },
         RouteId::ChatStop => crate::web_api::chat_routes::handle_stop_with_supervisor(
             ctx.try_get_supervisor().as_ref(),
             Some(&ctx.broadcaster),

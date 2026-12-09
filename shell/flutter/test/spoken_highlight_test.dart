@@ -37,6 +37,19 @@ List<TextSpan> spansOf(WidgetTester tester) {
 }
 
 void main() {
+  test('先上屏的正文含换行时，仍能找到正在播放的句子', () {
+    final highlight = spokenHighlightInText(
+      '第一句。\n第二句。第三句。',
+      [
+        SpokenSpan(seq: 1, text: '第一句。'),
+        SpokenSpan(seq: 2, text: '第二句。'),
+      ],
+      2,
+    );
+    expect(highlight?.start, 5);
+    expect(highlight?.end, 9);
+  });
+
   group('纯判据：给定已上屏句子 + 当前播放句号', () {
     test('两句时高亮第二句（起止落在拼接正文里）', () {
       final SpokenHighlight? h = spokenHighlight(twoSentences(), 2);

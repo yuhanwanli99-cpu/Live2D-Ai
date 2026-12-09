@@ -19,6 +19,7 @@ extension DisplayPrefsCopy on DisplayPrefs {
     double? volume,
     bool? allowDragZoom,
     int? tier,
+    int? targetFps,
   }) {
     final images = backgrounds ?? this.backgrounds;
     final selected = startupBackgroundId ?? this.startupBackgroundId;
@@ -42,6 +43,7 @@ extension DisplayPrefsCopy on DisplayPrefs {
       volume: volume ?? this.volume,
       allowDragZoom: allowDragZoom ?? this.allowDragZoom,
       tier: tier ?? this.tier,
+      targetFps: targetFps ?? this.targetFps,
     );
   }
 }

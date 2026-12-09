@@ -43,6 +43,8 @@ impl ErrorKind {
     /// 稳定的机器可读错误码（契约，见模块头注）。
     pub fn code(&self) -> String {
         match self {
+            ErrorKind::Director => "director_failed".to_string(),
+            ErrorKind::SpeechWarning { code } => code.clone(),
             ErrorKind::Llm(e) => format!("llm_{}", e.code_suffix()),
             ErrorKind::Tts(e) => format!("tts_{}", e.code_suffix()),
             ErrorKind::Decode(e) => format!("decode_{}", e.code_suffix()),
@@ -57,6 +59,8 @@ impl ErrorKind {
     /// 它就是 TTS 队列的背压，不是独立阶段。
     pub fn stage(&self) -> &'static str {
         match self {
+            ErrorKind::Director => "director",
+            ErrorKind::SpeechWarning { .. } => "tts",
             ErrorKind::Llm(_) => "llm",
             ErrorKind::Tts(_) | ErrorKind::Backpressure { .. } => "tts",
             ErrorKind::Decode(_) => "decode",
@@ -84,6 +88,7 @@ impl ErrorKind {
     /// 是「改提示词改坏了」。提示必须由后端给出，前端只负责显示。
     pub fn hint(&self) -> Option<String> {
         match self {
+            ErrorKind::Director | ErrorKind::SpeechWarning { .. } => None,
             ErrorKind::Llm(e) => hint_for(e, "llm", "提示词内容与鉴权无关"),
             ErrorKind::Tts(e) => {
                 hint_for(e, "tts", "检查 [tts] base_url / voice 是否与已部署服务一致")
@@ -131,6 +136,7 @@ fn hint_for(e: &Error, stage: &str, non_auth_note: &str) -> Option<String> {
                 )),
             }
         }
+        Error::ReplyTimeout => Some("请检查网络后重试".to_string()),
         Error::Http(_) => Some(format!(
             "连不上 [{stage}] 端点：确认服务在跑、端口/地址可达（base_url 与网络）"
         )),

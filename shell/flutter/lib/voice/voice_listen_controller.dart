@@ -24,6 +24,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import 'asr_audio.dart';
+import '../api/api_client.dart' show ApiException;
 import 'wav_recorder.dart';
 
 /// 扬声器在说话时不允许开录的一句（回声会让识别把自己念的字也收进去）。
@@ -148,7 +149,17 @@ class VoiceListenController extends ChangeNotifier {
     _autoStop?.cancel();
     _autoStop = null;
     final WavRecorder? recorder = _recorder;
-    final RecordedAudio? audio = await recorder?.stop();
+    _sending = true;
+    _safeNotify();
+    final RecordedAudio? audio;
+    try {
+      audio = await recorder?.stop();
+    } catch (_) {
+      _sending = false;
+      if (!_disposed) _finish('', '录音读取失败，请检查麦克风后重试。');
+      return;
+    }
+    _sending = false;
     if (_disposed) return;
     if (audio == null) {
       _finish('', '没听清，再点一次说');
@@ -168,8 +179,14 @@ class VoiceListenController extends ChangeNotifier {
     String? failure;
     try {
       text = (await _transcribe(audio.wav)).trim();
-    } catch (e) {
-      failure = '$e';
+    } on ApiException catch (e) {
+      failure = switch (e.code) {
+        'asr_unconfigured' => '还没有配置语音识别密钥，请前往设置填写。',
+        'asr_upstream_error' => '语音识别失败，请检查密钥和网络后重试。',
+        _ => e.message,
+      };
+    } catch (_) {
+      failure = '语音识别失败，请稍后重试。';
     } finally {
       _sending = false;
     }

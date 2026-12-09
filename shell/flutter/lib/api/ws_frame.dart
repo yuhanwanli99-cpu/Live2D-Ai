@@ -73,6 +73,7 @@ class TextDeltaEvent extends WsEvent {
     this.text,
     this.completed,
     this.sentenceSeq,
+    this.spokenOnly = false,
     super.seq,
     super.ts,
   });
@@ -83,6 +84,7 @@ class TextDeltaEvent extends WsEvent {
 
   /// 与音频帧 `sentence_seq` 同源（从 1 起）。完成锚点与旧服务端没有这个字段。
   final int? sentenceSeq;
+  final bool spokenOnly;
 }
 
 /// `reasoning_delta`：推理模型的**思考**增量（2026-09-13）。
@@ -486,6 +488,7 @@ WsEvent? parseWsFrame(String raw) {
 
     case 'text_delta':
       return TextDeltaEvent(
+        spokenOnly: data['spoken_only'] == true,
         epoch: _intOrNull(data['epoch']),
         text: _str(data['text']),
         completed: data['completed'] is bool ? data['completed'] as bool : null,

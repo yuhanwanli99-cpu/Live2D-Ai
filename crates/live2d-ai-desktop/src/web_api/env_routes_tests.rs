@@ -275,7 +275,7 @@ mod tests {
     /// M1R4R：写 key 后 reload 失败/延后 → 密钥快照回滚到旧一代
     ///（引擎仍旧配置，不能让 lookup/Status/HOST 看到新 key）；成功则保留。
     #[test]
-    fn failed_apply_rolls_back_secret_snapshot() {
+    fn env_write_exposes_new_snapshot_only_after_successful_apply() {
         let _guard = crate::test_globals::lock();
         let mut old = std::collections::BTreeMap::new();
         old.insert("L2D_ROLLBACK".to_string(), "old".to_string());
@@ -283,12 +283,7 @@ mod tests {
         let s = settings_with((Some("L2D_ROLLBACK"), None));
 
         // 写盘动作模拟 `write_key`：写成功后立刻提交新快照。
-        let write = |_k: &str, _v: &str| {
-            let mut m = old.clone();
-            m.insert("L2D_ROLLBACK".to_string(), "new".to_string());
-            live2d_ai_runtime::secrets::restore_snapshot(m);
-            Ok(())
-        };
+        let write = |_k: &str, _v: &str| Ok(());
         let resp = handle_put(
             &s,
             &Method::Put,
@@ -304,18 +299,18 @@ mod tests {
         );
 
         // 成功路径：保留新快照。
-        let write_ok = |_k: &str, _v: &str| {
+        let apply = || {
             let mut m = old.clone();
             m.insert("L2D_ROLLBACK".to_string(), "new".to_string());
             live2d_ai_runtime::secrets::restore_snapshot(m);
-            Ok(())
+            ApplyStatus::Applied
         };
         let resp = handle_put(
             &s,
             &Method::Put,
             r#"{"key":"L2D_ROLLBACK","value":"new"}"#,
-            &write_ok,
-            Some(&|| ApplyStatus::Applied),
+            &write,
+            Some(&apply),
         );
         assert!(resp.is_ok());
         assert_eq!(

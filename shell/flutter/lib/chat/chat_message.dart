@@ -141,6 +141,8 @@ class ChatMessage {
   /// turn_state」的快失败不会因为气泡还不存在而丢掉收口（见 ChatController.send）。
   int? epoch;
   bool streaming;
+  String? turnError;
+  String? turnProgress;
   bool failed;
 
   /// 推理模型的**思考**正文（`reasoning_delta` 累积；2026-09-13）。

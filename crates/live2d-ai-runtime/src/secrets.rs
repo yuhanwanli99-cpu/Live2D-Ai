@@ -255,7 +255,18 @@ pub fn write_key(key: &str, value: &str) -> Result<(), String> {
     write_key_to(env_file_path(), key, value)
 }
 
+/// 写盘后由宿主在换好新客户端时发布密钥快照。
+pub fn persist_key(key: &str, value: &str) -> Result<(), String> {
+    persist_key_to(env_file_path(), key, value)
+}
+
 fn write_key_to(path: impl AsRef<Path>, key: &str, value: &str) -> Result<(), String> {
+    persist_key_to(path.as_ref(), key, value)?;
+    refresh_from(path)?;
+    Ok(())
+}
+
+fn persist_key_to(path: impl AsRef<Path>, key: &str, value: &str) -> Result<(), String> {
     let path = path.as_ref();
     if !is_valid_key(key) {
         return Err(format!(
@@ -267,9 +278,11 @@ fn write_key_to(path: impl AsRef<Path>, key: &str, value: &str) -> Result<(), St
     }
     let existing = std::fs::read_to_string(path).unwrap_or_default();
     let next = merge_env_line(&existing, key, value);
-    if next.trim().is_empty() {
-        return Err("拒绝写空的 .env".to_string());
-    }
+    let next = if next.trim().is_empty() {
+        "# Live2D-Ai\n".to_string()
+    } else {
+        next
+    };
     // **回读校验**：写进去的东西必须能被 `parse` 读回同一个值。
     // 与其在手写解析器里穷举引号规则，不如让「写坏了」在落盘前就失败——
     // 密钥文件写坏是不可接受的。
@@ -291,7 +304,6 @@ fn write_key_to(path: impl AsRef<Path>, key: &str, value: &str) -> Result<(), St
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("rename {} 失败: {e}", tmp.display()));
     }
-    refresh_from(path)?;
     Ok(())
 }
 
@@ -479,6 +491,16 @@ not a var line
         assert!(text.contains("A=1") && text.contains("# keep me"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_last_key_keeps_a_valid_env_file() {
+        let path = std::env::temp_dir().join(format!("l2d-last-key-{}.env", std::process::id()));
+        persist_key_to(&path, "DEEPSEEK_API_KEY", "test-only").unwrap();
+        persist_key_to(&path, "DEEPSEEK_API_KEY", "").unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(parse(&contents).is_empty());
     }
 
     #[test]

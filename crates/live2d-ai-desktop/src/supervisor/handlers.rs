@@ -47,16 +47,12 @@ pub(crate) fn handle_engine_event(
     emit: &Emit,
 ) {
     match ev {
-        EngineEvent::TextDelta { .. } => {
-            // **不再在此上屏**（2026-09-10 用户裁决：一句一单元，先完整合成再显示）。
-            //
-            // 2026-10-15 执行单 §3：**终端也不再回显**——同一句此前会在点火终端
-            // 出现三遍（原始流 + Melo 切句 + tracing）。这里仍是「LLM 正文增量」
-            // 的原始流；
-            // 真正推给 UI/WS 的文字由下面的 `SentenceVoiced` 承载 —— 那一刻该句
-            // 语音**已经合成完毕**，于是文字与声音同拍，而不是领先好几秒。
-            //
-            // 若哪天要恢复「边生成边上屏」，把 emit 挪回这里即可（其余不动）。
+        EngineEvent::TextDelta { epoch, ts_ms, text } => {
+            emit(AppEvent::Conversation(ConversationUiEvent::ReplyDelta {
+                epoch: *epoch,
+                ts_ms: *ts_ms,
+                text: text.clone(),
+            }));
         }
         EngineEvent::ReasoningDelta {
             epoch, ts_ms, text, ..
@@ -70,12 +66,8 @@ pub(crate) fn handle_engine_event(
                 },
             ));
         }
-        EngineEvent::SentenceReady { .. } => {
-            // P1-2（2026-09-16）曾把「该句即将送 TTS」的锚点经线程局部桥投给
-            // director Mod（规则导演按句投 cue）。2026-10-17（rc4）起导演 Mod
-            // 退役、按句清洗与 cue 收归核心第二路（**单一 cue 写者**），这条
-            // 转发已删除：host 不再向 Mod 投 `SentenceReady`，避免第二份 cue。
-            // 本变体仍留在引擎事件流里（ev_epoch / ev_ts_ms 与阶段埋点用）。
+        EngineEvent::SentenceReady { epoch, .. } => {
+            emit(AppEvent::Conversation(ConversationUiEvent::Synthesizing { epoch: *epoch }));
         }
         EngineEvent::SentenceVoiced {
             epoch,
@@ -131,6 +123,7 @@ pub(crate) fn handle_engine_event(
             emit(AppEvent::Error(app_err));
             // 失败归因观察（步骤 7/D8）：二者分别驱动排空策略的分支判定。
             match kind {
+                ErrorKind::Director | ErrorKind::SpeechWarning { .. } => {},
                 ErrorKind::Llm(_) => *saw_llm_error = true,
                 ErrorKind::Tts(_) | ErrorKind::Decode(_) | ErrorKind::Backpressure { .. } => {
                     *saw_fatal_kind = true;

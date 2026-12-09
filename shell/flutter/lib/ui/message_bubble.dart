@@ -77,12 +77,8 @@ class MessageBubble extends StatelessWidget {
     final bool isUser = message.role == ChatRole.user;
     final bool failed = message.isPlaceholder;
 
-    // 朗读高亮：只在助手气泡上、且拼接正文与气泡正文逐字对齐时才成立
-    //（中间夹过没有 sentence_seq 的 delta 时宁可不高亮，也不高亮错字）。
-    final SpokenHighlight? highlight =
-        message.role == ChatRole.assistant &&
-            highlightFitsText(message.text, message.spoken)
-        ? spokenHighlight(message.spoken, highlightSeq)
+    final SpokenHighlight? highlight = message.role == ChatRole.assistant
+        ? spokenHighlightInText(message.text, message.spoken, highlightSeq)
         : null;
 
     // ── 完全空的一条：**整个不画**（2026-09-28，F-0005-3）──
@@ -216,6 +212,10 @@ class MessageBubble extends StatelessWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
+                        if (message.turnError case final error?)
+                          Text(error, style: TextStyle(color: palette.danger)),
+                        if (message.streaming && message.turnProgress != null)
+                          Text(message.turnProgress!),
                         // ── 思考（推理模型；2026-09-13）──
                         //
                         // 位置在正文**之上**：思考先于答案发生，顺序与模型一致。
@@ -250,7 +250,7 @@ class MessageBubble extends StatelessWidget {
                                 // 机制要避免的事。
                                 child: ExcludeSemantics(
                                   child: _MessageBody(
-                                    text: placeholderOnly ? '…' : message.text,
+                                    text: placeholderOnly ? '正在生成回复' : message.text,
                                     color: foreground,
                                     highlight: highlight,
                                   ),

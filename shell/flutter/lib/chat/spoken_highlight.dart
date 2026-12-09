@@ -64,6 +64,24 @@ bool highlightFitsText(String text, List<SpokenSpan> spoken) {
   return joined.isNotEmpty && text.startsWith(joined);
 }
 
+/// 把按句播放的文本依次对回已经上屏的正文，保留正文中的换行和空格。
+SpokenHighlight? spokenHighlightInText(
+  String text,
+  List<SpokenSpan> spoken,
+  int? playingSeq,
+) {
+  if (playingSeq == null) return null;
+  int offset = 0;
+  for (final span in spoken) {
+    if (span.text.isEmpty) continue;
+    final start = text.indexOf(span.text, offset);
+    if (start < 0 || text.substring(offset, start).trim().isNotEmpty) return null;
+    offset = start + span.text.length;
+    if (span.seq == playingSeq) return SpokenHighlight(start: start, end: offset);
+  }
+  return null;
+}
+
 /// 朗读高亮的**状态**：当前播放的句号（`null` = 不高亮）。
 ///
 /// 状态放这里（而不是 `chat_controller.dart`，那个文件已接近 800 行上限）：

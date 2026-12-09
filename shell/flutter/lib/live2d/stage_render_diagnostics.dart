@@ -16,6 +16,7 @@ class StageRenderDiagnostics {
     '舞台 ${logicalSize.width.toStringAsFixed(0)} × '
         '${logicalSize.height.toStringAsFixed(0)}  ·  DPR ${dpr.toStringAsFixed(2)}',
     '出帧 ${read('width')} × ${read('height')} 像素',
+    if (stats['targetFps'] != null) '目标 ${read('targetFps')} FPS',
     '宿主 ${read('hostFps').toStringAsFixed(1)} FPS  ·  '
         '纹理 ${read('textureFps').toStringAsFixed(1)} FPS',
     '跳帧 ${read('dropped')}  ·  宿主丢弃 ${read('hostDropped')}  ·  '

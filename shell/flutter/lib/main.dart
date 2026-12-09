@@ -121,7 +121,6 @@ import 'ui/error_actions.dart';
 import 'ui/field_row.dart';
 import 'ui/restart_notice.dart';
 import 'ui/shell_slideshow.dart';
-import 'ui/desk_pet_mode_page.dart';
 import 'ui/stage_corner_controls.dart';
 import 'ui/theme.dart';
 
@@ -473,7 +472,9 @@ class _ShellRootState extends State<ShellRoot> {
   bool _devMode = false;
 
   /// 已切到桌宠：整棵外壳（含 `/render` iframe）离树，避免两只皮套同时跑。
-  bool _enteredDeskPet = false;
+  bool _deskPetEnabled = false;
+  Timer? _modStatusTimer;
+  bool _readingModStatus = false;
 
   /// 标记外壳需要重建（等价于 `setState(() {})`）。
   ///
@@ -544,10 +545,6 @@ class _ShellRootState extends State<ShellRoot> {
         _directorMotion,
       ]),
       builder: (BuildContext context, Widget? _) {
-        if (_enteredDeskPet) {
-          // 桌宠模式页：会话仍可切换、可一键回工作台（2026-11-18）。
-          return _deskPetModeView();
-        }
         // 统一「停止」的判据只算一次：圆键停止态与 Esc 共用它。
         // **不看界面相位**——服务端推完 PCM 后相位先归零，尾巴只剩这三条。
         final bool canStop = canStopPlayback(
@@ -558,6 +555,8 @@ class _ShellRootState extends State<ShellRoot> {
         final shell = AppShell(
           key: _shellKey,
           stage: Live2DStage(
+            scale: widget.prefs.scale,
+            targetFps: widget.prefs.targetFps,
             desktopPort: widget.host.port,
             transparentBackdrop: true,
             allowDragZoom: _shownPrefs.allowDragZoom,
@@ -675,11 +674,11 @@ class _ShellRootState extends State<ShellRoot> {
           // L1 基座：Mod 变更后的统一提示（聊天区顶部常驻，可关）。
           modRestartNotice: _modRestartNotice,
           onDismissModRestart: _dismissModRestart,
-          error: _ui.errorMessage ?? _chat.error,
+          error: _chat.error ?? _ui.errorMessage,
           errorActions: errorActionsFor(
-            _ui.errorMessage ?? _chat.error,
+            _chat.error ?? _ui.errorMessage,
             // 顶部横幅（`_ui`）优先，所以它也优先提供码——两处都存了同一份。
-            code: _ui.errorCode ?? _chat.errorCode,
+            code: _chat.errorCode ?? _ui.errorCode,
             // F-0001-1（P1，2026-10-01 热补丁）：「去对话设置 / 去语音合成设置」
             // 过去只接 `_gotoSection`，而它**只换分区**——设置面板默认是**关着**
             // 的，于是用户点下去什么都看不见 =「按钮失灵」。所以换完分区还要
@@ -783,7 +782,7 @@ class _ShellRootState extends State<ShellRoot> {
           stageCorner: StageCornerControls(
             onZoom: (String dir) => unawaited(_zoom(dir)),
             scaleFromAck: _stageScaleFromAck,
-            onSwitchToDeskPet: _switchToDeskPet,
+            onSwitchToDeskPet: _deskPetEnabled ? _switchToDeskPet : null,
           ),
           // ── P6：无障碍 ──
           modelName: _modelName,

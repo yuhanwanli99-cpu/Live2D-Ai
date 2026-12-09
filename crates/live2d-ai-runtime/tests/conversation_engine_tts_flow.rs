@@ -109,10 +109,8 @@ async fn tts_500_goes_silent_and_later_sentences_continue() {
         })
         .collect();
     assert_eq!(voiced, ["第一句。", "第二"], "{events:?}");
-    assert!(
-        find_error_kind(&events).is_none(),
-        "可续走的单句失败不得上报 Error：{events:?}"
-    );
+    assert!(matches!(find_error_kind(&events),
+        Some(ErrorKind::SpeechWarning { code }) if code == "tts_upstream_500"), "{events:?}");
 }
 
 /// **奇数字节 PCM 只影响这一句**（2026-10-15 执行单 §2）：`TruncatedPcm` 走静音句
@@ -148,10 +146,8 @@ async fn odd_total_pcm_bytes_go_silent_and_turn_completes() {
     let events = drain_events(event_rx).await;
     assert_epoch(&events, 13);
     assert_single_terminal_last(&events, TurnStatus::Completed);
-    assert!(
-        find_error_kind(&events).is_none(),
-        "可续走的解码失败不得上报 Error：{events:?}"
-    );
+    assert!(matches!(find_error_kind(&events),
+        Some(ErrorKind::SpeechWarning { code }) if code == "tts_pcm_unaligned"), "{events:?}");
     // 静音句：一个**空**块，既是首块也是末块（边界帧仍在）。
     let chunks: Vec<(usize, bool, bool)> = events
         .iter()
@@ -500,8 +496,8 @@ async fn tts_transport_failure_goes_silent_and_turn_completes() {
         })
         .collect();
     assert_eq!(voiced, ["探针句一。", "探针句二"], "{events:?}");
-    // 可续走的单句失败：既不上报 Error，也不再有「整轮兜底」语义。
-    assert!(find_error_kind(&events).is_none(), "{events:?}");
+    assert!(matches!(find_error_kind(&events),
+        Some(ErrorKind::SpeechWarning { code }) if code == "tts_transport"), "{events:?}");
     assert!(
         !events
             .iter()

@@ -15,6 +15,7 @@ library;
 
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:live2d_ai_shell/api/api_client.dart' show ApiException;
 import 'package:live2d_ai_shell/voice/asr_audio.dart';
 import 'package:live2d_ai_shell/voice/voice_listen_controller.dart';
 import 'package:live2d_ai_shell/voice/wav_recorder.dart';
@@ -166,7 +167,7 @@ void main() {
 
   test('③c 识别抛异常：错误可读，宿主拿到空串（输入框不动）', () async {
     final FakeTranscriber transcriber = FakeTranscriber(
-      error: StateError('network_error: 无法连接后端'),
+      error: const ApiException('network_error', '无法连接后端'),
     );
     final List<String> delivered = <String>[];
     final VoiceListenController c = make(

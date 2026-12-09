@@ -27,6 +27,7 @@ extension DisplayPrefsCodec on DisplayPrefs {
     'volume': volume,
     'allowDragZoom': allowDragZoom,
     'tier': tier,
+    'targetFps': targetFps,
   };
 
   /// 反序列化：**永不抛异常**。
@@ -76,6 +77,7 @@ extension DisplayPrefsCodec on DisplayPrefs {
         _readDouble(json['volume'], DisplayPrefs.defaultVolume),
       ),
       allowDragZoom: _readBool(json['allowDragZoom'], true),
+      targetFps: DisplayPrefs.frameRates.contains(json['targetFps']) ? json['targetFps'] as int : 60,
       tier: clampTier(_readInt(json['tier'], DisplayPrefs.defaultTier)),
     );
   }

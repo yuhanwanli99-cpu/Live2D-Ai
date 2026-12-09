@@ -168,7 +168,7 @@ pub(crate) async fn synthesize(
         url: endpoint.to_string(),
     })?;
     let body = TtsRequestBody::from_config(input, tts);
-    let mut request = http.post(url).json(&body);
+    let mut request = http.post(url).timeout(std::time::Duration::from_secs(30)).json(&body);
     if let Some(key) = &tts.api_key {
         request = request.bearer_auth(key.expose_secret());
     }

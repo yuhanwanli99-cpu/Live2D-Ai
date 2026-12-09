@@ -319,6 +319,12 @@ impl ConversationEngine {
                 r = perf.resolve(user_text, &assistant_text) => Some(r),
             };
             if let Some(resolution) = resolution {
+                use crate::performance::FallbackReason;
+                if matches!(resolution.reason, FallbackReason::RequestFailed | FallbackReason::InvalidPlan) {
+                    let _ = send_event(&event_tx, &cancel, EngineEvent::Error {
+                        epoch, ts_ms: now_ms(), kind: ErrorKind::Director,
+                    }).await;
+                }
                 // **D22（段 ↔ 句 1:1）**：表演层给的 segments **一对一**成为 TTS 单元
                 // 与音频元素（`seg:N` ≡ `sentence_seq == N`）——**不再过分句器二次切分**。
                 // 回退 / v0 旧路径（`segments == None`）仍走既有 SentenceAssembler，

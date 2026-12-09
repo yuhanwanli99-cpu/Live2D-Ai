@@ -171,30 +171,16 @@ pub fn handle_put(
             ),
         ));
     }
-    // M1R4R：`write_key` 会立刻提交全局快照；若随后 reload 失败/延后，引擎
-    // 仍是旧代而 lookup 已是新 key（跨代）。这里保存旧快照，失败时回滚——
-    // 磁盘保留新值，等下一次成功 reload 由候选提交。
-    let snapshot_before = live2d_ai_runtime::secrets::current_snapshot();
+    // 保存只写盘。热重载成功后，宿主再一起换密钥快照与客户端。
     if let Err(e) = write(&req.key, &req.value) {
         // `e` 来自写盘/校验路径，**不含 value**（写盘失败信息只有路径与 io 错误）。
         return Err(json_error(StatusCode(500), "persist_failed", &e));
     }
-    let set = live2d_ai_runtime::secrets::is_set(&req.key);
     // 写盘成功之后才谈「生效」：这一步是 `ServerContext::ensure_supervisor_after_patch`。
     let apply_status = after_hook
         .map(|hook| hook())
         .unwrap_or(ApplyStatus::NoSupervisor);
-    if matches!(
-        apply_status,
-        ApplyStatus::ReloadFailed | ApplyStatus::Queued | ApplyStatus::RestartRequired
-    ) {
-        live2d_ai_runtime::secrets::restore_snapshot(snapshot_before);
-        tracing::warn!(
-            key = %req.key,
-            apply_status = ?apply_status,
-            "密钥已写盘但引擎未换新代：密钥快照回滚到旧一代（等成功 reload 再提交）"
-        );
-    }
+    let set = live2d_ai_runtime::secrets::is_set(&req.key);
     tracing::info!(key = %req.key, set, apply_status = ?apply_status, "env 写入成功（值不记录）");
     Ok(json_response(
         StatusCode(200),

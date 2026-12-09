@@ -93,6 +93,8 @@ struct Viewport {
     width: u32,
     height: u32,
     scale: f32,
+    offset_x: f32,
+    offset_y: f32,
     generation: u32,
 }
 
@@ -121,7 +123,7 @@ pub struct RenderHub {
     started: AtomicBool,
     /// 模型选择代数：activate / 文件变化时 +1，帧循环据此即时重载（不等重连）。
     model_generation: AtomicU64,
-    target_fps: u32,
+    target_fps: AtomicU32,
 }
 
 impl RenderHub {
@@ -135,7 +137,7 @@ impl RenderHub {
         let target_fps = std::env::var("LIVE2D_RENDER_FPS")
             .ok()
             .and_then(|value| value.trim().parse::<u32>().ok())
-            .filter(|fps| (15..=120).contains(fps))
+            .filter(|fps| (15..=240).contains(fps))
             .unwrap_or(TARGET_FPS);
         Self {
             subscribers: Mutex::new(Subscribers {
@@ -145,6 +147,8 @@ impl RenderHub {
                     width,
                     height,
                     scale: 1.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
                     generation: 0,
                 },
                 surface: None,
@@ -153,7 +157,7 @@ impl RenderHub {
             seq: AtomicU32::new(0),
             started: AtomicBool::new(false),
             model_generation: AtomicU64::new(0),
-            target_fps,
+            target_fps: AtomicU32::new(target_fps),
         }
     }
 
@@ -170,21 +174,24 @@ impl RenderHub {
             .viewport
     }
 
+    #[cfg(test)]
     fn set_viewport(&self, size: Option<(u32, u32)>, scale: Option<f32>) -> u32 {
+        self.update_viewport(size, scale, None, None)
+    }
+
+    fn update_viewport(&self, size: Option<(u32, u32)>, scale: Option<f32>, x: Option<f32>, y: Option<f32>) -> u32 {
         let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
         let viewport = &mut subscribers.viewport;
-        let (width, height) = size.unwrap_or((viewport.width, viewport.height));
-        let scale = scale.unwrap_or(viewport.scale);
-        if (viewport.width, viewport.height, viewport.scale) == (width, height, scale) {
+        viewport.scale = scale.unwrap_or(viewport.scale);
+        viewport.offset_x = x.unwrap_or(viewport.offset_x);
+        viewport.offset_y = y.unwrap_or(viewport.offset_y);
+        let Some((width, height)) = size.filter(|size| *size != (viewport.width, viewport.height)) else {
             return viewport.generation;
-        }
-        let generation = viewport.generation.wrapping_add(1);
-        *viewport = Viewport {
-            width,
-            height,
-            scale,
-            generation,
         };
+        viewport.width = width;
+        viewport.height = height;
+        viewport.generation = viewport.generation.wrapping_add(1);
+        let generation = viewport.generation;
         if let Some(surface) = &subscribers.surface {
             surface.invalidate();
         }
@@ -583,7 +590,7 @@ fn frame_loop(
 
     let expected = format!("ready:{}", selection.url);
     let mut recheck_at = Instant::now() + Duration::from_secs(1);
-    let period = Duration::from_secs_f64(1.0 / f64::from(hub.target_fps));
+    let mut last_transform = None;
     let mut last_viewport = None;
     let model_transform = renderer.core().transform();
     let mut next_frame = Instant::now();
@@ -615,14 +622,22 @@ fn frame_loop(
                 hub.publish_model_error(generation, "render", format!("视口调整失败：{err}"));
                 return FrameLoopOutcome::Fatal;
             }
+            last_viewport = Some(viewport.generation);
+            fps_count = 0;
+            fps_window = Instant::now();
+        }
+
+        let view = (viewport.generation, viewport.scale, viewport.offset_x, viewport.offset_y);
+        if last_transform != Some(view) {
             let scale = framing_scale(viewport);
             let mut transform = model_transform;
             transform.matrix2 = model_transform.matrix2 * scale;
             transform.translation = model_transform.translation * scale;
+            let shorter = viewport.width.min(viewport.height) as f32;
+            transform.translation.x += 2.0 * viewport.offset_x * viewport.width as f32 / shorter;
+            transform.translation.y -= 2.0 * viewport.offset_y * viewport.height as f32 / shorter;
             renderer.core().set_transform(transform);
-            last_viewport = Some(viewport.generation);
-            fps_count = 0;
-            fps_window = Instant::now();
+            last_transform = Some(view);
         }
 
         // 口型：宿主播放时钟（cpal 回调发布的 RMS 电平）→ ParamMouthOpenY。
@@ -733,7 +748,7 @@ fn frame_loop(
             fps_count = 0;
             fps_window = Instant::now();
         }
-        next_frame += period;
+        next_frame += Duration::from_secs_f64(1.0 / f64::from(hub.target_fps.load(Ordering::Relaxed)));
         while renderer.has_pending_premultiplied_frames() {
             if let Err(err) =
                 publish_completed_frames(hub, renderer, generation, viewport, &mut fps_count)
@@ -813,7 +828,7 @@ pub fn render_state_json() -> String {
         "subscribers": hub.subscriber_count(),
         "width": width,
         "height": height,
-        "target_fps": hub.target_fps,
+        "target_fps": hub.target_fps.load(Ordering::Relaxed),
         "mouth": published_mouth(),
         "model_generation": hub.model_generation(),
         "model": model,
@@ -938,8 +953,12 @@ pub(super) fn valid_viewport(width: u32, height: u32) -> bool {
         && (width * height * 4) as usize <= surface::CAPACITY
 }
 
-pub(super) fn set_viewport(size: Option<(u32, u32)>, scale: Option<f32>) -> u32 {
-    hub().set_viewport(size, scale)
+pub(super) fn set_viewport(size: Option<(u32, u32)>, scale: Option<f32>, x: Option<f32>, y: Option<f32>) -> u32 {
+    hub().update_viewport(size, scale, x, y)
+}
+
+pub(super) fn set_target_fps(fps: u32) {
+    hub().target_fps.store(fps, Ordering::Relaxed);
 }
 
 /// 环境变量取尺寸（只接受 > 0 的 u32；否则回默认）。
@@ -978,10 +997,10 @@ mod tests {
         assert_eq!(hub.size(), (400, 700));
         assert_eq!(hub.set_viewport(Some((400, 700)), None), 1);
         assert_eq!(hub.set_viewport(Some((700, 400)), None), 2);
-        assert_eq!(hub.set_viewport(None, Some(1.5)), 3);
+        assert_eq!(hub.set_viewport(None, Some(1.5)), 2);
         assert_eq!(hub.size(), (700, 400));
         assert_eq!(hub.viewport().scale, 1.5);
-        assert_eq!(hub.set_viewport(Some((700, 400)), Some(1.5)), 3);
+        assert_eq!(hub.set_viewport(Some((700, 400)), Some(1.5)), 2);
     }
 
     #[test]
@@ -997,6 +1016,8 @@ mod tests {
                 width,
                 height,
                 scale,
+                offset_x: 0.0,
+                offset_y: 0.0,
                 generation: 0,
             };
             let actual = framing_scale(viewport) * width.min(height) as f32;

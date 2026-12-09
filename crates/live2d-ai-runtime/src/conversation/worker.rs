@@ -277,6 +277,17 @@ async fn recover_sentence(
         code = %kind.code(),
         "本句合成失败：本句改走静音句，worker 不退出、后续句子继续"
     );
+    let code = match kind {
+        ErrorKind::Decode(err) => format!("tts_{}", err.code_suffix()),
+        _ => kind.code(),
+    };
+    if !send_event(&ctx.event_tx, &ctx.cancel, EngineEvent::Error {
+        epoch: ctx.epoch,
+        ts_ms: ctx.turn_started.elapsed().as_millis() as u64,
+        kind: ErrorKind::SpeechWarning { code },
+    }).await {
+        return SynthOutcome::Cancelled;
+    }
     if !sent_any {
         return silent_sentence(ctx, spec, job).await;
     }

@@ -25,15 +25,9 @@ use super::support::{Collector, wait_for};
 use super::*;
 use crate::app_event::{AppEvent, ConversationUiEvent};
 
-/// **回归（2026-09-10）**：原始 LLM 增量**不**上屏，只有「该句已合成」才上屏。
-///
-/// 这条锁的是「一句一单元：先完整合成、再显示」契约——若有人把 emit 挪回
-/// `EngineEvent::TextDelta` 分支，本测试立刻变红（文字会重新跑在声音前面）。
-///
-/// 前端经 `ws::app_event_to_ws_frame` 把 `Conversation(TextDelta)` 投影为
-/// `{type:"text_delta",data:{epoch, ts_ms, text}}`。
+/// 正文先上屏，合成后的整句只给跟读定位。
 #[test]
-fn sentence_voiced_emits_text_delta_but_raw_deltas_do_not() {
+fn raw_deltas_are_visible_before_speech_and_spoken_text_is_metadata() {
     let collector: Collector = Arc::new(Mutex::new(Vec::new()));
     let ec = collector.clone();
     let emit: Emit = Arc::new(move |ev: AppEvent| {
@@ -88,11 +82,15 @@ fn sentence_voiced_emits_text_delta_but_raw_deltas_do_not() {
         feed(d);
     }
 
-    // 关键断言 1：原始增量**不得**上屏。
-    assert!(
-        collector.lock().expect("poison").is_empty(),
-        "LLM 原始增量不得上屏（文字必须等该句合成完毕）"
-    );
+    {
+        let events = collector.lock().expect("poison");
+        let projected: Vec<_> = events.iter().map(|event| {
+            crate::web_api::ws::app_event_to_ws_frame(event).unwrap()
+        }).collect();
+        assert_eq!(projected.len(), 3);
+        assert_eq!(projected[0]["data"]["text"], "你");
+        assert!(projected[0]["data"].get("spoken_only").is_none());
+    }
 
     // 再喂「本句已合成」事件（整句文本）。
     feed(&EngineEvent::SentenceVoiced {
@@ -103,6 +101,8 @@ fn sentence_voiced_emits_text_delta_but_raw_deltas_do_not() {
     });
 
     let events = collector.lock().expect("poison");
+    let spoken = crate::web_api::ws::app_event_to_ws_frame(events.last().unwrap()).unwrap();
+    assert_eq!(spoken["data"]["spoken_only"], true);
     let text_deltas: Vec<&ConversationUiEvent> = events
         .iter()
         .filter_map(|e| match e {

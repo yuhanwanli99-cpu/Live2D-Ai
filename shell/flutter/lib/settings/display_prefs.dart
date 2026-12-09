@@ -58,6 +58,7 @@ class DisplayPrefs {
     this.volume = defaultVolume,
     this.allowDragZoom = true,
     this.tier = defaultTier,
+    this.targetFps = 60,
   });
 
   /// 配色主题（黑/白/蓝/灰，默认黑）。
@@ -174,6 +175,8 @@ class DisplayPrefs {
   /// 2026-10-10：不再只藏在开发者模式里；它是「画质 / 性能」的用户旋钮。
   /// 选自这里的三档，另一边按舞台宽高比跟着走（不撑成正方形）。
   final int tier;
+  final int targetFps;
+  static const frameRates = [60, 120, 144, 240];
 
   /// 默认档位（2026-10-10 改为 **4096**——4K 是最稳的缺省）。
   static const int defaultTier = 4096;
@@ -313,7 +316,7 @@ class DisplayPrefs {
   /// 缩放默认值与区间（与渲染面 clamp 一致）。
   static const double defaultScale = 1.0;
   static const double minScale = 0.5;
-  static const double maxScale = 2.0;
+  static const double maxScale = 3.0;
 
   /// 口型灵敏度默认值与区间。
   ///
@@ -402,7 +405,7 @@ class DisplayPrefs {
         other.muted != muted ||
         other.volume != volume ||
         other.allowDragZoom != allowDragZoom ||
-        other.tier != tier) {
+        other.targetFps != targetFps || other.tier != tier) {
       return false;
     }
     if (backgrounds.length != other.backgrounds.length) return false;
@@ -433,6 +436,7 @@ class DisplayPrefs {
       volume,
       allowDragZoom,
       tier,
+      targetFps,
     ),
   );
 

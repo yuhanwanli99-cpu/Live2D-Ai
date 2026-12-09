@@ -29,6 +29,7 @@ export 'director_cue_plan.dart'
 /// Live2D 舞台：持有 [Live2DBridge]，对外暴露口型与外观同步入口。
 class Live2DStage extends StatefulWidget {
   const Live2DStage({
+    this.targetFps = 60,
     super.key,
     this.model,
     this.desktopPort,
@@ -68,6 +69,7 @@ class Live2DStage extends StatefulWidget {
   final bool allowDragZoom;
   final ValueChanged<int?>? onFpsChanged;
   final double scale;
+  final int targetFps;
   final bool dark;
 
   /// 舞台纯色底（`#RRGGBB`）。**这是四套主题的舞台底真正生效的地方**。
@@ -557,8 +559,8 @@ class Live2DStageState extends State<Live2DStage>
     if (!widget.allowDragZoom || !mounted) return;
     setState(() {
       _viewScale = switch (dir) {
-        'in' => (viewScale * 1.1).clamp(0.5, 2.0),
-        'out' => (viewScale / 1.1).clamp(0.5, 2.0),
+        'in' => (viewScale * 1.1).clamp(0.5, 3.0),
+        'out' => (viewScale / 1.1).clamp(0.5, 3.0),
         _ => 1.0,
       };
       if (dir == 'reset') _viewOffset = Offset.zero;
@@ -704,6 +706,8 @@ class Live2DStageState extends State<Live2DStage>
     final surface = host.buildLive2DHost(
       desktopPort: widget.desktopPort,
       scale: viewScale,
+      offset: _viewOffset,
+      targetFps: widget.targetFps,
       key: ValueKey<int>(_generation),
       onTransport: _attach,
       onError: _handleHostError,
@@ -754,24 +758,14 @@ class Live2DStageState extends State<Live2DStage>
                     onPanUpdate: !draggable
                         ? null
                         : (event) {
-                            final moved = _viewOffset + event.delta;
-                            setState(
-                              () => _viewOffset = Offset(
-                                moved.dx.clamp(
-                                  -size.maxWidth / 2,
-                                  size.maxWidth / 2,
-                                ),
-                                moved.dy.clamp(
-                                  -size.maxHeight / 2,
-                                  size.maxHeight / 2,
-                                ),
-                              ),
-                            );
+                            if (size.biggest.isEmpty) return;
+                            final dx = _viewOffset.dx + event.delta.dx / size.maxWidth;
+                            final dy = _viewOffset.dy + event.delta.dy / size.maxHeight;
+                            setState(() => _viewOffset = Offset(
+                              dx.clamp(-2.0, 2.0), dy.clamp(-2.0, 2.0),
+                            ));
                           },
-                    child: Transform.translate(
-                      offset: _viewOffset,
-                      child: RepaintBoundary(child: surface),
-                    ),
+                    child: RepaintBoundary(child: surface),
                   ),
                 );
               },

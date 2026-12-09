@@ -176,6 +176,9 @@ pub struct TurnStageTimings {
 /// 对话侧状态通知（携带业务 epoch；不含任何音频载荷）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConversationUiEvent {
+    /// 模型刚生成的正文，独立于语音播放。
+    ReplyDelta { epoch: u64, ts_ms: u64, text: String },
+    Synthesizing { epoch: u64 },
     /// 业务代次推进提示（stop 后必然发生；新 turn 开启时若值变化也发）。
     /// ShellApp 收到后无条件刷新 `render_epoch` 镜像。
     NewEpoch {

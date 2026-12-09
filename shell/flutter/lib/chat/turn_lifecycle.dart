@@ -178,6 +178,7 @@ extension _ChatTurnLifecycle on ChatController {
     final ChatMessage? bubble = _assistant;
     if (bubble != null) {
       bubble.streaming = false;
+      bubble.turnError = message;
       // 一个字都没收到 → 换一条**说清原因**的系统行。用同一句 message：
       // 这里**不能**用「模型没有返回文字」那条——这一轮是被中断/断连掉的，
       // 写成「模型没说话」就是另一种伪造。
@@ -246,7 +247,7 @@ extension _ChatTurnLifecycle on ChatController {
   ///
   /// 调用方已经用 TurnGuard.verdictFor 确认：这一帧属于当前轮，或由它**开启**
   /// 新的一轮（服务端主动开口 / 外部注入）。这里不再重复 epoch 判据。
-  void _appendDelta(String text, int? epoch, int? sentenceSeq) {
+  void _appendDelta(String text, int? epoch, int? sentenceSeq, {required bool spokenOnly}) {
     var bubble = _assistant;
     if (bubble == null) {
       // #21：气泡落在**本轮所属会话**（user_line 已记过就是它），不是活动会话。
@@ -259,12 +260,18 @@ extension _ChatTurnLifecycle on ChatController {
       // 旧服务端的帧没有 epoch：当前轮还不知道代次时从帧上补记。
       _guard.noteFrameEpoch(epoch);
     }
-    bubble.text += text;
+    if (!spokenOnly) bubble.text += text;
+    if (spokenOnly) {
+      bubble.turnProgress = '正在播放语音';
+    } else {
+      bubble.turnProgress ??= '正在生成回复';
+    }
     if (sentenceSeq != null) {
       bubble.spoken.add(SpokenSpan(seq: sentenceSeq, text: text));
     }
     _assistant = bubble;
     _streaming = true;
+    _watchTurn();
     _notify();
   }
 
@@ -336,6 +343,7 @@ extension _ChatTurnLifecycle on ChatController {
   }
 
   void _finishTurn({bool failed = false, bool stopped = false}) {
+    _turnWatchdog?.cancel();
     // ── 攒句器的收尾信号（2026-09-11）────────────────────────────────────
     // 收口是「不会再有本句分片」的**唯一确定时点**：引擎允许某句
     // final_chunk 样本数为 0，那一句就永远等不到 end（end=true 才是
@@ -369,7 +377,7 @@ extension _ChatTurnLifecycle on ChatController {
           break;
         case TurnSettlement.failed:
           bubble.failed = true;
-          bubble.text = '（生成失败）';
+          bubble.turnError ??= _error ?? kTurnFailedWithoutDetailMessage;
         case TurnSettlement.wordless:
           _replaceInTurnSession(
             bubble,

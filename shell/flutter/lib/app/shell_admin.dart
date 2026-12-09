@@ -58,6 +58,21 @@ extension _ShellAdminWiring on _ShellRootState {
     _refresh();
   }
 
+  Future<void> _refreshInstalledMods() async {
+    if (_readingModStatus) return;
+    _readingModStatus = true;
+    try {
+      final enabled = await _modsApi.isInstalledAndEnabled('desk-pet');
+      if (!mounted || enabled == _deskPetEnabled) return;
+      _deskPetEnabled = enabled;
+      _refresh();
+    } on ApiException {
+      // 连接短暂断开时保留最近一次状态。
+    } finally {
+      _readingModStatus = false;
+    }
+  }
+
   Future<void> _loadAdmin() async {
     _adminLoading = true;
     _adminError = null;
@@ -143,6 +158,14 @@ extension _ShellAdminWiring on _ShellRootState {
 
   Future<void> _loadLogs() async {
     try {
+      final status = await _diagApi.status();
+      if (!mounted) return;
+      if (status['dev_mode'] != true) {
+        _logs = const <LogLine>[];
+        _logsError = null;
+        _refresh();
+        return;
+      }
       final List<LogLine> lines = await _diagApi.logs();
       if (!mounted) return;
       _logs = lines;

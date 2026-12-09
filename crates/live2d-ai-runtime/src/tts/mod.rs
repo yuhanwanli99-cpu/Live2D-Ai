@@ -85,7 +85,7 @@ impl crate::OpenAiClient {
         let url = crate::join_endpoint(&self.tts.base_url, "/audio/speech")?;
         let body = SpeechRequestBody::from_config(input, &self.tts);
 
-        let mut request = self.http.post(url).json(&body);
+        let mut request = self.http.post(url).timeout(std::time::Duration::from_secs(30)).json(&body);
         if let Some(key) = &self.tts.api_key {
             request = request.bearer_auth(key.expose_secret());
         }

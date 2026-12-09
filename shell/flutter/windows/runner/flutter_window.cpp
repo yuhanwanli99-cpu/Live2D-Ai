@@ -2,6 +2,8 @@
 
 #include <optional>
 
+#include <flutter/standard_method_codec.h>
+
 #include "flutter/generated_plugin_registrant.h"
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -25,6 +27,33 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  wav_recorder_ = std::make_unique<WavRecorder>(flutter_controller_->engine()->messenger());
+  window_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      flutter_controller_->engine()->messenger(), "live2d_ai/window",
+      &flutter::StandardMethodCodec::GetInstance());
+  window_channel_->SetMethodCallHandler([](const auto& call, auto result) {
+    if (call.method_name() != "activateProcessWindow" || !call.arguments()) {
+      result->NotImplemented();
+      return;
+    }
+    const auto* pid = std::get_if<int32_t>(call.arguments());
+    if (!pid || *pid <= 0) {
+      result->Success(flutter::EncodableValue(false));
+      return;
+    }
+    struct WindowSearch { DWORD pid; HWND found; } search{static_cast<DWORD>(*pid), nullptr};
+    EnumWindows([](HWND hwnd, LPARAM data) -> BOOL {
+      auto& search = *reinterpret_cast<WindowSearch*>(data);
+      DWORD owner = 0;
+      GetWindowThreadProcessId(hwnd, &owner);
+      if (owner != search.pid || !IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER)) return TRUE;
+      search.found = hwnd;
+      return FALSE;
+    }, reinterpret_cast<LPARAM>(&search));
+    if (search.found && IsIconic(search.found)) ShowWindow(search.found, SW_RESTORE);
+    result->Success(flutter::EncodableValue(
+        search.found && SetForegroundWindow(search.found) != FALSE));
+  });
   stage_texture_ = std::make_unique<StageTexture>(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
   file_drop_target_ = std::make_unique<FileDropTarget>(
@@ -44,6 +73,9 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (window_channel_) window_channel_->SetMethodCallHandler(nullptr);
+  window_channel_.reset();
+  wav_recorder_.reset();
   file_drop_target_.reset();
   stage_texture_.reset();
   if (flutter_controller_) {

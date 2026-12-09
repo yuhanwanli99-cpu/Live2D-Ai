@@ -641,6 +641,8 @@ pub(crate) fn build_web_supervisor(
     // 两个 emit 闭包（有/无 cpal 声卡）各持一份 clone。
     let show_reasoning_for_emit = show_reasoning.clone();
     let show_reasoning_for_emit2 = show_reasoning;
+    let output_for_emit = Arc::clone(&native_volume);
+    let last_audio_error_epoch = std::sync::atomic::AtomicU64::new(u64::MAX);
     // M1R：前端事件 hub + 身份态也各持一份 clone。发布走
     // `publish_frontend_event`（UserLine 锚定 turn/session，同轮事件补齐身份；
     // emit 闭包与 supervisor 同线程，身份态无竞态）。
@@ -724,6 +726,24 @@ pub(crate) fn build_web_supervisor(
                     mod_events: mod_events.clone(),
                 },
                 move |ev| {
+                    if let crate::app_event::AppEvent::Conversation(
+                        crate::app_event::ConversationUiEvent::Synthesizing { epoch },
+                    ) = &ev
+                        && !output_for_emit.level().available
+                        && last_audio_error_epoch.swap(*epoch, std::sync::atomic::Ordering::Relaxed) != *epoch
+                    {
+                        let err = crate::app_event::AppEvent::Error(crate::app_event::AppErrorEvent {
+                            code: "audio_device_unavailable".into(),
+                            stage: "audio".into(),
+                            message: "Windows 无法播放声音，文字回复已保留。请检查音频输出设备。".into(),
+                            hint: None,
+                            epoch: *epoch,
+                            fatal: false,
+                        });
+                        if let Some(frame) = ws::app_event_to_ws_frame(&err) {
+                            emit_bc.broadcast(&frame.to_string());
+                        }
+                    }
                     // M1R：同上——前端事件投影发布（与 WS 闸门正交）。
                     crate::supervisor::publish_frontend_event(
                         &frontend_events_for_emit2,

@@ -266,15 +266,24 @@ struct ChatStreamState {
     decoder: SseDecoder,
     queue: VecDeque<Result<LlmEvent>>,
     done: bool,
+    first_text_deadline: Option<tokio::time::Instant>,
 }
 
 impl ChatStreamState {
     async fn advance(mut self) -> Result<Option<(LlmEvent, Self)>> {
+        let deadline = self.first_text_deadline.unwrap_or_else(|| {
+            tokio::time::Instant::now() + std::time::Duration::from_secs(20)
+        });
         loop {
             // 已解码的事件优先吐出。
             if let Some(event) = self.queue.pop_front() {
                 return match event {
-                    Ok(event) => Ok(Some((event, self))),
+                    Ok(event) => {
+                        if matches!(event, LlmEvent::TextDelta(_)) {
+                            self.first_text_deadline = None;
+                        }
+                        Ok(Some((event, self)))
+                    }
                     Err(e) => Err(e),
                 };
             }
@@ -284,7 +293,10 @@ impl ChatStreamState {
                 return Ok(None);
             }
 
-            match self.response.chunk().await {
+            match tokio::time::timeout_at(deadline, self.response.chunk())
+                .await
+                .map_err(|_| Error::ReplyTimeout)?
+            {
                 Ok(Some(chunk)) => {
                     // 关键：任意切割的字节先进缓冲，再按「完整事件」粒度取出。
                     self.decoder.push(&chunk);
@@ -336,10 +348,17 @@ impl crate::OpenAiClient {
             request = request.bearer_auth(key.expose_secret());
         }
 
-        let response = request.send().await?;
+        let first_text_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let response = tokio::time::timeout_at(first_text_deadline, request.send())
+            .await
+            .map_err(|_| Error::ReplyTimeout)??;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let body = tokio::time::timeout_at(first_text_deadline, response.text())
+                .await
+                .ok()
+                .and_then(|body| body.ok())
+                .unwrap_or_default();
             return Err(Error::status(status, &body));
         }
 
@@ -349,6 +368,7 @@ impl crate::OpenAiClient {
                 decoder: SseDecoder::new(),
                 queue: VecDeque::new(),
                 done: false,
+                first_text_deadline: Some(first_text_deadline),
             },
             ChatStreamState::advance,
         )))

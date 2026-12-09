@@ -574,6 +574,13 @@ class DesktopTextTransport implements Live2DTransport {
     return pending;
   }
 
+  Future<int?> readTargetFps() async {
+    final response = await _client.get(base.resolve('/api/v1/render/state'))
+        .timeout(const Duration(seconds: 2));
+    if (response.statusCode != 200) return null;
+    return (jsonDecode(response.body) as Map<String, dynamic>)['target_fps'] as int?;
+  }
+
   Future<void> _send(String raw) async {
     if (_closed) throw StateError('舞台连接已断开');
     final message = jsonDecode(raw) as Map<String, dynamic>;
@@ -591,6 +598,9 @@ class DesktopTextTransport implements Live2DTransport {
           'viewport_width',
           'viewport_height',
           'viewport_scale',
+          'offset_x',
+          'offset_y',
+          'target_fps',
         ])
           if (payload.containsKey(name)) name: payload[name],
       };
@@ -671,6 +681,8 @@ Widget buildLive2DHost({
   Key? key,
   int? desktopPort,
   double scale = 1,
+  Offset offset = Offset.zero,
+  int targetFps = 60,
   required void Function(Live2DTransport transport) onTransport,
   required void Function(String message) onError,
 }) {
@@ -678,6 +690,8 @@ Widget buildLive2DHost({
     key: key,
     port: desktopPort ?? resolveDesktopRenderPort(Platform.environment),
     scale: scale,
+    offset: offset,
+    targetFps: targetFps,
     showFrameDiagnostics: desktopPort == null,
     onTransport: onTransport,
     onError: onError,
@@ -693,6 +707,8 @@ class DesktopFrameSurface extends StatefulWidget {
     super.key,
     this.port,
     this.scale = 1,
+    this.offset = Offset.zero,
+    this.targetFps = 60,
     this.link,
     this.showFrameDiagnostics = true,
     this.onError,
@@ -701,6 +717,8 @@ class DesktopFrameSurface extends StatefulWidget {
 
   final int? port;
   final double scale;
+  final Offset offset;
+  final int targetFps;
   final DesktopFrameLink? link;
   final bool showFrameDiagnostics;
   final void Function(String message)? onError;
@@ -725,8 +743,8 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
   bool _readingStats = false;
   Size _logicalSize = Size.zero;
   double _dpr = 1;
-  (int, int, double)? _lastSizeSent;
-  (int, int)? _textureSize;
+  (int, int, double, Offset, int)? _lastSizeSent;
+  bool _sendingViewport = false;
 
   bool get _native =>
       Platform.isWindows && widget.link == null && widget.port != null;
@@ -786,7 +804,6 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
       }
       setState(() {
         _textureId = id;
-        _textureSize = null;
       });
       _statsTimer ??= Timer.periodic(const Duration(milliseconds: 250), (_) {
         unawaited(_readStats());
@@ -812,11 +829,18 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
       final frameWidth = stats['width'] as int;
       final frameHeight = stats['height'] as int;
       if (frameWidth > 0 && frameHeight > 0) {
-        final size = (frameWidth, frameHeight);
-        if (size != _textureSize) setState(() => _textureSize = size);
         final fps = (stats['textureFps'] as num).round();
         _link?.reportNativeFrame(stats['modelGeneration'] as int, fps);
       }
+      final transport = _link?.transport;
+      if (transport is DesktopTextTransport) {
+        try {
+          stats['targetFps'] = await transport.readTargetFps();
+        } catch (_) {
+          // 宿主状态暂时不可读时，保留纹理侧的实测数据。
+        }
+      }
+      if (!mounted || _textureId != id) return;
       stageRenderDiagnostics.value = StageRenderDiagnostics(
         _logicalSize,
         _dpr,
@@ -837,9 +861,8 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
   }
 
   void _scheduleResize() {
-    _resizeTimer?.cancel();
-    if (_logicalSize.isEmpty) return;
-    _resizeTimer = Timer(const Duration(milliseconds: 100), () async {
+    if (_logicalSize.isEmpty || _sendingViewport || _resizeTimer?.isActive == true) return;
+    _resizeTimer = Timer(const Duration(milliseconds: 16), () async {
       final transport = _link?.transport;
       if (!mounted || transport == null || transport.isClosed) return;
       final wide = _logicalSize.width >= _logicalSize.height;
@@ -855,9 +878,12 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
         math.max(1, (physical.width * ratio).round()),
         math.max(1, (physical.height * ratio).round()),
         widget.scale,
+        widget.offset,
+        widget.targetFps,
       );
       if (size == _lastSizeSent) return;
       _lastSizeSent = size;
+      _sendingViewport = true;
       try {
         await transport.send(
           jsonEncode({
@@ -866,14 +892,20 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
               'viewport_width': size.$1,
               'viewport_height': size.$2,
               'viewport_scale': size.$3,
+              'offset_x': size.$4.dx,
+              'offset_y': size.$4.dy,
+              'target_fps': size.$5,
             },
           }),
         );
       } on Exception {
         if (mounted && _lastSizeSent == size) {
           _lastSizeSent = null;
-          widget.onError?.call('宿主未应用舞台尺寸。');
+          widget.onError?.call('宿主未应用舞台设置。');
         }
+      } finally {
+        _sendingViewport = false;
+        if (mounted && _lastSizeSent != null) _scheduleResize();
       }
     });
   }
@@ -897,7 +929,8 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
       unawaited(_owned?.dispose());
       _disposeTexture();
       _attach();
-    } else if (_native && oldWidget.scale != widget.scale) {
+    } else if (_native && (oldWidget.scale != widget.scale ||
+        oldWidget.offset != widget.offset || oldWidget.targetFps != widget.targetFps)) {
       _scheduleResize();
     }
   }
@@ -934,15 +967,10 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
           _updateViewport(constraints.biggest, dpr);
           final id = _textureId;
           if (id == null || _hideTexture) return const SizedBox.expand();
-          final size = _textureSize;
-          final texture = Texture(
+          return SizedBox.expand(child: Texture(
             textureId: id,
             filterQuality: FilterQuality.low,
-          );
-          if (size == null) return texture;
-          return Center(
-            child: AspectRatio(aspectRatio: size.$1 / size.$2, child: texture),
-          );
+          ));
         },
       );
     }

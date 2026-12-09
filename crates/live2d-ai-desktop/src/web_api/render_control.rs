@@ -45,6 +45,12 @@ struct SettingsPatch {
     viewport_height: Option<u32>,
     #[serde(rename = "viewport_scale")]
     viewport_scale: Option<f32>,
+    #[serde(rename = "offset_x")]
+    offset_x: Option<f32>,
+    #[serde(rename = "offset_y")]
+    offset_y: Option<f32>,
+    #[serde(rename = "target_fps")]
+    target_fps: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -99,11 +105,21 @@ pub(super) fn patch(body: &str) -> Response<Cursor<Vec<u8>>> {
         _ => return reply(400, "舞台像素尺寸不正确"),
     };
     let scale = patch.viewport_scale;
-    if scale.is_some_and(|scale| !(0.5..=2.0).contains(&scale)) {
-        return reply(400, "舞台缩放倍率须在 0.5 到 2.0 之间");
+    if scale.is_some_and(|scale| !(0.5..=3.0).contains(&scale)) {
+        return reply(400, "舞台缩放倍率须在 0.5 到 3.0 之间");
     }
-    let viewport_generation = (size.is_some() || scale.is_some())
-        .then(|| super::render_stream::set_viewport(size, scale));
+    let (x, y) = (patch.offset_x, patch.offset_y);
+    if [x, y].into_iter().flatten().any(|offset| !(-2.0..=2.0).contains(&offset)) {
+        return reply(400, "舞台偏移超出范围");
+    }
+    if let Some(fps) = patch.target_fps {
+        if !(15..=240).contains(&fps) {
+            return reply(400, "帧率上限须在 15 到 240 之间");
+        }
+        super::render_stream::set_target_fps(fps);
+    }
+    let viewport_generation = (size.is_some() || scale.is_some() || x.is_some() || y.is_some())
+        .then(|| super::render_stream::set_viewport(size, scale, x, y));
     let mut state = settings().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(value) = patch.lip_sync {
         state.lip_sync = value;

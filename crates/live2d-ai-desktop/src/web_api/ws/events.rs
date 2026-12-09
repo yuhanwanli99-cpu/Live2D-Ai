@@ -95,6 +95,14 @@ pub fn app_event_to_ws_frame(event: &AppEvent) -> Option<Value> {
                 "completed": completed,
             }));
         }
+        AppEvent::Conversation(ConversationUiEvent::Synthesizing { epoch }) => {
+            frame.set_type("runtime_status");
+            frame.set_data(serde_json::json!({"epoch": epoch, "event": "synthesizing"}));
+        }
+        AppEvent::Conversation(ConversationUiEvent::ReplyDelta { epoch, ts_ms, text }) => {
+            frame.set_type("text_delta");
+            frame.set_data(serde_json::json!({"epoch": epoch, "ts_ms": ts_ms, "text": text}));
+        }
         AppEvent::Conversation(ConversationUiEvent::TextDelta {
             epoch,
             ts_ms,
@@ -108,6 +116,7 @@ pub fn app_event_to_ws_frame(event: &AppEvent) -> Option<Value> {
                 "epoch": epoch,
                 "ts_ms": ts_ms,
                 "sentence_seq": sentence_seq,
+                "spoken_only": true,
                 "text": text,
             }));
         }

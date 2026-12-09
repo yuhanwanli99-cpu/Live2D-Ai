@@ -60,10 +60,11 @@ const Set<String> kPersistedKeys = <String>{
   'volume',
   'allowDragZoom',
   'tier',
+  'targetFps',
 };
 
 /// 键总数（与 [kPersistedKeys] 分开写，是为了让「改了一个忘了另一个」也红）。
-const int kPersistedKeyCount = 16;
+const int kPersistedKeyCount = 17;
 
 /// 2026-10-07 外观卡片简化时**从落盘面删除**的键。
 ///
@@ -110,6 +111,7 @@ final Map<String, DisplayPrefs> nonDefaultPrefs = <String, DisplayPrefs>{
   'volume': const DisplayPrefs(volume: 0.3),
   'allowDragZoom': const DisplayPrefs(allowDragZoom: false),
   'tier': const DisplayPrefs(tier: 16384),
+  'targetFps': const DisplayPrefs(targetFps: 240),
 };
 
 /// 从库源码里抽 const DisplayPrefs({ ... }) 的 this.<字段> 集合。

@@ -30,6 +30,7 @@ use super::ErrorKind;
 pub fn sentence_error_is_recoverable(err: &Error) -> bool {
     match err {
         Error::Status { .. }
+        | Error::ReplyTimeout
         | Error::Http(_)
         | Error::TruncatedPcm { .. }
         | Error::UnsupportedFormat { .. }
@@ -43,7 +44,7 @@ pub fn sentence_error_is_recoverable(err: &Error) -> bool {
 pub fn kind_is_recoverable(kind: &ErrorKind) -> bool {
     match kind {
         ErrorKind::Tts(e) | ErrorKind::Decode(e) => sentence_error_is_recoverable(e),
-        ErrorKind::Llm(_) | ErrorKind::Backpressure { .. } => false,
+        ErrorKind::Llm(_) | ErrorKind::Director | ErrorKind::SpeechWarning { .. } | ErrorKind::Backpressure { .. } => false,
     }
 }
 

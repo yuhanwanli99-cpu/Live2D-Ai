@@ -9,6 +9,7 @@
 #include "file_drop_target.h"
 #include "stage_texture.h"
 #include "win32_window.h"
+#include "wav_recorder.h"
 
 // A window that does nothing but host a Flutter view.
 class FlutterWindow : public Win32Window {
@@ -32,6 +33,8 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::unique_ptr<StageTexture> stage_texture_;
   std::unique_ptr<FileDropTarget> file_drop_target_;
+  std::unique_ptr<WavRecorder> wav_recorder_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> window_channel_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

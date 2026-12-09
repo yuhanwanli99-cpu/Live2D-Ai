@@ -40,11 +40,13 @@ class ChatController extends ChangeNotifier {
         // **通道掉了就收口**（2026-09-11）：见 `turn_liveness.dart` 的
         // `mustReleaseTurnOnWsLoss`——收口帧在断连期间不会重放，丢了就再也
         // 回不来，输入框会永久卡在「停止本轮」而 `send()` 静默 return。
-        if (mustReleaseTurnOnWsLoss(turnInFlight: _streaming, status: status)) {
+        if (mustReleaseTurnOnWsLoss(turnInFlight: _turnInFlight, status: status)) {
           _releaseTurn(
             message: kWsDroppedMidTurnMessage,
             code: kWsDroppedMidTurnCode,
           );
+          audio.interrupt();
+          unawaited(api.stopChat().then<void>((_) {}, onError: (Object _) {}));
         }
         // 通道断了 / 换服务端：轮次身份全部失效（帧本来也不会重放）。
         // 不清理的话「待停」闸门（#17）可能永远把输入框挡住——它必须有出口。
@@ -106,6 +108,23 @@ class ChatController extends ChangeNotifier {
   List<ChatMessage> get messages => sessions.messages;
 
   bool _streaming = false;
+  Timer? _turnWatchdog;
+
+  void _watchTurn() {
+    _turnWatchdog?.cancel();
+    final bubble = _assistant;
+    if (bubble == null) return;
+    _turnWatchdog = Timer(const Duration(seconds: 65), () {
+      if (!identical(_assistant, bubble) || !_turnInFlight) return;
+      _releaseTurn(
+        message: '本轮长时间没有收到进展，请重试。',
+        code: 'chat_stalled',
+      );
+      audio.interrupt();
+      unawaited(api.stopChat().then<void>((_) {}, onError: (Object _) {}));
+      notifyListeners();
+    });
+  }
 
   /// 一轮的**本地身份**（token + 服务端 epoch）与「作废后吞帧」判据。
   ///
@@ -218,6 +237,7 @@ class ChatController extends ChangeNotifier {
     sessions.append(bubble);
     // 本轮身份（token + 所属会话）：受理响应 / 迟到帧 / 切走后的作废全按它归档。
     final int token = _guard.start(sessionId: sessions.activeId);
+    _watchTurn();
     notifyListeners();
     try {
       // **L1 会话绑定**：把当前会话 id 一起发出去。服务端据此决定本轮
@@ -232,7 +252,7 @@ class ChatController extends ChangeNotifier {
         text,
         sessionId: sessions.activeId,
         history: buildChatHistory(sessions.messages),
-      );
+      ).timeout(const Duration(seconds: 5));
       if (!accepted.accepted) {
         // 200 但没受理（忙碌）：本轮根本没开始，就地收成失败，别让它转圈。
         _failLocalTurn(bubble, '发送未被受理（服务端忙碌）', 'busy');
@@ -252,10 +272,13 @@ class ChatController extends ChangeNotifier {
     } on ApiException catch (error) {
       // 本地（HTTP）失败也有码——`ApiClient._errorFrom` 从响应体里取的
       // `error.code`（`busy` / `no_supervisor` / `invalid_payload` …）。
-      _failLocalTurn(bubble, error.toString(), error.code);
+      _failLocalTurn(bubble, error.message, error.code);
+      _guard.dropAbandonedTurn();
+    } on TimeoutException {
+      _failLocalTurn(bubble, '宿主没有及时确认发送，请稍后重试。', 'chat_timeout');
       _guard.dropAbandonedTurn();
     } catch (error) {
-      _failLocalTurn(bubble, '发送失败：$error', null);
+      _failLocalTurn(bubble, '发送失败，请确认宿主正在运行。', null);
       _guard.dropAbandonedTurn();
     }
   }
@@ -418,13 +441,14 @@ class ChatController extends ChangeNotifier {
         :final completed,
         :final epoch,
         :final sentenceSeq,
+        :final spokenOnly,
       ):
         // **轮次身份守卫**（2026-11-18，#16）：本地已作废那一轮的迟到 delta
         // 静默丢弃——否则 `_assistant == null` 会让它在**当前**会话里新开一条
         // 助手气泡（第二个气泡，落在错误的对话里）。
         final FrameVerdict verdict = _guard.verdictFor(epoch);
         if (text != null && text.isNotEmpty && verdict.accepted) {
-          _appendDelta(text, epoch, sentenceSeq);
+          _appendDelta(text, epoch, sentenceSeq, spokenOnly: spokenOnly);
         }
         // 收口信号必须属于当前轮：迟到的旧轮 completed 帧会收掉刚开始的新一轮；
         // 没有在飞的一轮时（空闲）也不该被一帧迟到的 completed 收口。
@@ -467,6 +491,11 @@ class ChatController extends ChangeNotifier {
         }
       case final RuntimeStatusEvent status:
         final String name = status.event;
+        if (name == 'synthesizing' && _belongsToCurrentTurn(status.epoch)) {
+          _assistant?.turnProgress = '正在合成语音';
+          _watchTurn();
+          notifyListeners();
+        }
         if (name == 'voice_started') {
           // 服务端先说起来了：本地也开一轮（token + 会话归属），否则这一轮的
           // 正文帧会被当成「作废轮的迟到帧」丢掉（#16）。
@@ -514,7 +543,19 @@ class ChatController extends ChangeNotifier {
         // **错误码上屏**（2026-09-11）：`code` 是契约锚点，也是后端日志里的
         // 字段名——只有 message 时用户根本无法定位（「上游非成功状态 401」
         // 查不到任何东西）。`hint` 由后端给，前端只显示。
-        _error = formatWsError(code: code, message: message, hint: hint);
+        _error = switch (code) {
+          'llm_upstream_401' => 'DeepSeek 拒绝了当前密钥，请到设置检查密钥是否有效。',
+          'llm_transport' || 'llm_base_url_invalid' || 'llm_upstream_404' =>
+            '无法连接模型服务，请检查 API 地址和网络。',
+          'llm_timeout' => '模型长时间没有响应，请检查网络后重试。',
+          'tts_timeout' => '语音合成超时，文字回复已保留。',
+          _ when code.startsWith('tts_') || code.startsWith('decode_') =>
+            '语音合成失败，文字回复已保留。请检查语音设置。',
+          _ => formatWsError(code: code, message: message, hint: hint),
+        };
+        if (_assistant case final bubble? when _belongsToCurrentTurn(epoch)) {
+          bubble.turnError = _error;
+        }
         _errorCode = code;
         notifyListeners();
         // **致命错误兜底收口**（2026-09-23）：收口帧若丢了，界面会永久转圈。
@@ -616,6 +657,7 @@ class ChatController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _turnWatchdog?.cancel();
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel());
     }
