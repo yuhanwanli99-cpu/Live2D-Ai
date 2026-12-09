@@ -1,150 +1,128 @@
 # Live2D-Ai
 
-**0.8.0-rc.7 收口候选（未发布）** — 面向 **Windows 11 x64** 的本地优先 **Live2D 皮套 ↔ AI 对话**接入服务。
+> **面向 Windows 11 的原生 Live2D + AI 表演应用，采用类似《我的世界》的「本体 + Mod」架构。**
+> 本体开箱即可作为 AI 对话与表演应用，驱动任意通用人形 Live2D 皮套；桌宠、长期记忆、本地语音引擎、外部接入等能力以独立 Mod 仓库扩展，保持主仓和各 Mod 仓都干净、易维护。
 
-实际发行形态是 **Windows 原生启动器 + 会话窗口 + 无窗宿主**；产品核心仍是三块，其余都在 Mod 边界后面：
-
-1. **一路表演 LLM**（`[llm]`，纯对话）
-2. **二路导演**（按句清洗，这一句上屏、送 TTS，并按原文出动作）
-3. **一个原生前端**（启动器 + 会话窗口：渲染、动作、设置、对话）
-
-**文本 → LLM（纯对话）→ TTS → 口型 → 原生窗口里的 Live2D**
-
-本包**未签名**，SmartScreen 可能提示；请用 `SHA256SUMS.txt` 核对下载（见 [packaging/windows/README.txt](packaging/windows/README.txt)）。
-0.8 起 Web（`--web`、`/app/`）**不再是发布形态**，路由只为过渡保留（见 [docs/versions/0.8.md](docs/versions/0.8.md)）。
-
-
-出厂不设人设。基础发行包不含任何模型；源码仓有白模开发样例（条约见 [`assets/models/bai/MODEL_LICENSE.md`](assets/models/bai/MODEL_LICENSE.md)，**不是**作者授权再分发）。其余模型由你合法取得后自行导入，只留在本机模型库，不写入仓库。
-
-克隆主仓、填好 `[llm]` / `[tts]` 就能编译并跑，不需要旁边再克隆 Mod。云端 TTS 也不需要本机 Melo。
-
-> English (default): [README.md](./README.md)
-> 现行契约：[docs/architecture/CURRENT.md](docs/architecture/CURRENT.md)
+[English (README.md)](./README.md)
 
 ---
 
-## 功能
+## 核心理念：像《我的世界》一样分层
 
-### 核心链路
-- **LLM 纯对话** — OpenAI 兼容 `/chat/completions`（SSE）。请求体不含 tools / function calling（有回归测试）。`[llm].mode` 只有 `cloud | local`。
-- **TTS 属于核心** — OpenAI 兼容 `/audio/speech`；端点来自 `live2d-ai.toml` 的 `[tts]`，可以是云端 API。`[tts].mode` 缺省 `local`（本机 Melo 地址 `http://127.0.0.1:8091/v1`）。
-- **一句一单元** — 按真实句读切分；口型由逐句音频与音量包络驱动。
-- **导演在核心里**，常开，没有启用开关。动作走 `action_cue` → 渲染面 `preset`。`action_tx` 仍休眠。
-- **纯 reducer**（`live2d-ai-core`）— epoch 闸门 + 闩锁，无 IO、无 async。
-- **Supervisor** — 独立线程 + 事件循环推进 turn。
+很多 AI 皮套项目把渲染、桌宠窗口、记忆库、语音引擎和第三方接口全部揉成一个大泥球，越改越难维护。**Live2D-Ai 坚持「本体最小闭环 + 独立 Mod 扩展」：**
 
-### Live2D 与界面
-- **渲染** — [Ayagami](https://github.com/AyagamiDev/ayagami)（MIT OR Apache-2.0）+ wgpu；Rust 基线**不依赖** Live2D Cubism 专有 SDK。
-- **原生窗口** — Flutter Desktop 启动器 + 会话窗口；宿主无窗运行，经本机 WS 提供渲染/状态。
-- **Web 渲染路径（仅过渡）** — `/render` 与 `/models/*`（`l2d-wasm-demo`）；不随 Windows 包分发，也不再是发布形态。
-- **0.3.11 已落地**：启动前这一页只有三类操作——勾选本次确认哪些**已编进二进制的** Mod、预启动开或关（缺省关）、以及由此算出的三个数字（已注册 / 本次确认 / 本次拉起）。点「进入」后播放加载动画，按勾选调用现有启停接口，再对当前 `[llm]` / `[tts]` 地址各探测一次（只报告，不改档），然后进入 `/app/`。自动预启动撤掉，也不再为本地 TTS 空等 600 秒。执行单 [`docs/plans/PLAN-0.3.11-launcher-2026-10-20.md`](docs/plans/PLAN-0.3.11-launcher-2026-10-20.md)。
-- **0.3.13 已落地**（0.3.12 只预检、不执行；0.3.13 起进入时启动）：启动器扫描工作目录 `mods/<id>/mod.toml`，列出「已发现 / 不可用（原因）」；点「进入」时，勾选的 `process` / `with_app` 会**启动本目录里的程序**（`on_demand` 只记勾选），扫描与「刷新」仍不执行。子进程不经过 shell、不传密钥，父进程退出时收到 `SIGTERM`。工厂仍 0，Mod 不会被编回缺省二进制。执行单 [`docs/plans/PLAN-0.3.13-folder-spawn-2026-10-21.md`](docs/plans/PLAN-0.3.13-folder-spawn-2026-10-21.md)。
+- **本体（本仓库）**：开箱即用。双击启动、拖入 Live2D 皮套、填上 OpenAI 兼容的 LLM / TTS / ASR 密钥即可对话与表演。
+- **Mod 生态（独立仓库）**：桌宠窗口、长期记忆、CosyVoice3、外部弹幕/事件接入、A2A 等能力各自独立维护，通过版本化本机协议（`live2d-ai-mod-protocol`）接入本体，互不污染。
 
-### Mod
-- trait 注册中心（`live2d-ai-mod-system`）留在主仓。**缺省构建的工厂数是 0**（`AVAILABLE_MOD_FACTORIES` 为空，`default_mods_manifest` 的 `mods` 是空对象）。`external-input` 与 `local-tts-melo` 都不再缺省启用，也没有被编进缺省二进制。
-- 九个实现各自一个公开源码仓库（0.7.0 随包 6 个；`persona` / `voice-input` / `memory` 为 legacy），主仓不依赖它们。没有动态加载器，也没有打包好的二进制 Mod。要加进正在跑的进程，把仓库放到主仓同级，再按 [`docs/architecture/two-repo-mods.md`](docs/architecture/two-repo-mods.md) §4 重新编译。`mods.json` 只能开关**已经编进去**的 id。往 `mods/` 放文件夹、让启动器看见并记住勾选的步骤见 [`docs/mods-user.md`](docs/mods-user.md)：0.3.13 起点「进入」会启动勾选的文件夹程序；它仍不是把代码载入主进程。
-
-  | 公开仓库 | id |
-  | --- | --- |
-  | [live2d-ai-mod-external-input](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-external-input) | `external-input` |
-  | [live2d-ai-mod-persona](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-persona) | `persona`（legacy，0.7.0 起不随包） |
-  | [live2d-ai-mod-voice-input](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-voice-input) | `voice-input`（legacy，0.7.0 起不随包） |
-  | [live2d-ai-mod-memory](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-memory) | `memory`（legacy，0.7.0 起不随包） |
-  | [live2d-ai-mod-local-tts](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-local-tts) | `local-tts-melo` |
-  | [live2d-ai-mod-local-engine](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-local-engine) | `local-engine` |
-  | [live2d-ai-mod-a2a](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-a2a) | `a2a` |
-  | [live2d-ai-mod-cosyvoice3](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-cosyvoice3) | `cosyvoice3-tts` |
-  | [live2d-ai-mod-desk-pet](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-desk-pet) | `desk-pet` |
-
-- 未挂载时这些路由回 **404**，`error.code = "mod_disabled"`，不打 LLM、不 `say`：`POST /api/v1/external/chat`、`POST /api/v1/voice/transcript`、`GET /.well-known/agent-card.json`、`POST /api/v1/a2a`。
-- `local-tts-melo` 只拉起外部 Melo 进程，不写 `[tts]`。权重不在公开仓库里。缺省构建不会自动拉起 Melo。
-- `local-engine` 只拉起进程（program / args_json / workdir / launch_mode），不写 `[llm]` / `[tts]`，不探活。设置里不显示这张卡。
-- CosyVoice 的 `local-tts`、`local-llm`、`wallpaper`、`pet-desktop` 已删除或封存，**不要挂回**。见 [`docs/architecture/ARCHIVED-mods.md`](docs/architecture/ARCHIVED-mods.md)。用户自己的舞台/壳背景（`DisplayPrefs`）还在。
-- 导演 crate 还在主仓，但已退出工厂表，**不要再注册成 Mod**。
-- Mod 失败只关掉该 Mod，主链路继续。
-
-### 平台与支持口径
-- **支持形态：Windows 11 x64**（原生启动器 + 无窗宿主）。
-- Windows 10 / ARM64 / 32 位本期不承诺。
-- 开发与构建：WSL2 编 Rust 宿主，Windows 侧编 Flutter Windows 启动器。
-- 包**未签名**：如实披露，不承诺消除 SmartScreen 提示。
-
----
-
-## 快速开始
-
-### 用 Windows 包（受支持形态）
-
-发布形态是 `scripts/pack-native-windows.ps1` 产出的 **Windows 11 x64 原生包**（便携 ZIP + 可选 setup.exe）。
-先核对 `SHA256SUMS.txt`，解压后双击 `live2d-ai-launcher.exe`；启动器负责拉起无窗宿主。
-包**未签名**，SmartScreen 可能提示；包内**不含任何皮套模型**，请自行合法取得并解压，打开会话后在「皮套库」选择 `.model3.json` 导入并使用。已导入的皮套可就地切换。原生窗口支持舞台缩放和外观、本地会话历史，以及对话/语音独立自检。桌宠等独立 Mod 通过启动器的「功能包」安装和管理。
-详见 [packaging/windows/README.txt](packaging/windows/README.txt) 与 [Win11 x64 验收清单](packaging/windows/ACCEPTANCE-WIN11-x64.md)。
-
-### 从源码构建
-
-前置：Rust **1.98.1**（宿主需 `x86_64-pc-windows-gnu`）、Flutter **3.50.1**（Windows desktop）、Python 3（打包）、7-Zip（仅 setup.exe 需要）。
-
-```bash
-# 1) 宿主（WSL2；链接器用 WSL 的 mingw gcc）
-cargo build -p live2d-ai-desktop --release --target x86_64-pc-windows-gnu
-# 2) 启动器（Windows；入口必须是 launcher_main.dart）
-cd shell/flutter && flutter pub get && flutter build windows --release -t lib/launcher_main.dart
-# 3) 打包（加 -BuildSetup 出 setup.exe）
-pwsh scripts/pack-native-windows.ps1 -Version 0.8.0-rc.7 -Variant noskin \
-  -HostExe target/x86_64-pc-windows-gnu/release/live2d-ai-desktop.exe \
-  -LauncherDir shell/flutter/build/windows/x64/runner/Release \
-  -OutDir build/native/out -RustcVersion 1.98.1 -FlutterVersion 3.50.1 \
-  -SourceHost <sha> -SourceLauncher <sha> -Python py -BuildSetup
-```
-
-0.8 起 Web 构建（`--web`、`/app/`、`scripts/ignite.sh`）**不再是发布形态**，路由只为过渡保留；不要用它做验收。
-
-### 宿主 CLI（开发 / 工具）
-
-无窗宿主仍保留少量开发参数；`--web` 仅为过渡 Web 路径保留，不是发布形态：
-
-```bash
---web [--http-port P]    # 启动宿主本地控制面与原生帧流，兼容旧 Web 路径
-```
-
-原生第二壳已经不在构建里：`--chat` / `--window-smoke` / `--model-smoke` / `--pet-mode` / `--benchmark*` 都没有了。还在的工具项：
-
-```bash
---audio-smoke [--audio-smoke-secs S] [--audio-smoke-silence]   # 音频冒烟
-```
-
-### 测试
-```bash
-cargo test --workspace --all-targets
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+```text
+用户输入（文字 / 麦克风语音识别）
+   │
+   ▼
+LLM 对话（OpenAI 兼容接口）──► 正文优先流式上屏，不被语音卡住
+   │
+   ▼
+导演系统（按句生成表情与动作指令）
+   │
+   ▼
+TTS 语音合成（OpenAI 兼容 / DeepSeek / 本地 TTS）──► 声卡播放 + 实时口型同步
+   │
+   ▼
+Live2D 渲染器（Ayagami + wgpu）──► 共享内存原生纹理（最高 240 FPS）
+   │
+   ▼
+Windows 原生桌面界面（Flutter Desktop）◄──► 外置进程型 Mod（协议 v2）
 ```
 
 ---
 
-## 架构（crates）
+## 主要特性
 
+### Windows 11 原生体验
+- **高清高帧率渲染**：按窗口尺寸与系统 DPI 动态出帧，经 `wgpu` 双异步读回 → 三槽共享内存 → Flutter Windows 原生 `PixelBufferTexture` 呈现，设置页支持 **60 / 120 / 144 / 240 FPS** 热切换。
+- **自由缩放与拖动**：缩放（最高 300%）与拖动由宿主渲染器在满舞台画布内统一计算，没有隐形裁切框，透明边缘自然叠加在自定义背景上。
+- **全拖放交互**：
+  - 直接将 `.model3.json` 文件或**整个模型文件夹**拖进窗口即可导入并热切换皮套（文件夹含多个模型时自动弹窗选择）。
+  - 直接将 `.png` / `.jpg` / `.jpeg` / `.webp` 图片拖进舞台或主题页即可立即应用并持久化为背景。
+- **内置语音输入（ASR）**：原生 Windows 麦克风录音（Win32 `waveIn`，16 位单声道 PCM WAV），对接 DeepSeek `/v1/tools/asr`，识别文字自动回填输入框。
+- **清晰反馈与热生效**：正文优先显示、API 密钥修改后热加载生效；鉴权失败（401）、超时、网络或 TTS 故障均直接在聊天区给出清晰提示并支持就地重试。
+
+### 通用皮套与干净内核
+- **零专有 Cubism SDK 依赖**：基于开源 [Ayagami](https://github.com/AyagamiDev/ayagami)（MIT / Apache-2.0）+ `wgpu` 渲染。
+- **通用人形皮套**：不绑定单一角色，支持导入任意合法获取的 Live2D `.model3.json` 模型；源码仓仅附带最小白模参考样例（`bai`），用户导入的模型保存在本地模型库。
+- **本体零硬编码 Mod**：默认构建不包含任何内置 Mod 实现；例如「切换到桌宠」按钮仅在安装并启用桌宠 Mod 后动态出现。
+
+---
+
+## Mod 生态（独立仓库）
+
+| Mod | 仓库地址 | 说明 |
+|---|---|---|
+| **桌宠（Desk Pet）** | [live2d-ai-mod-desk-pet](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-desk-pet) | 桌面透明置顶桌宠窗口（点击穿透、气泡、OBS 绿幕） |
+| **长期记忆（Memory）** | [live2d-ai-mod-memory](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-memory) | 本地长期对话记忆扩展 |
+| **CosyVoice3 语音** | [live2d-ai-mod-cosyvoice3](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-cosyvoice3) | 本地 CosyVoice3 语音合成桥接 |
+| **本地 TTS（Melo）** | [live2d-ai-mod-local-tts](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-local-tts) | 本地 MeloTTS 进程启动器 |
+| **本地推理引擎** | [live2d-ai-mod-local-engine](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-local-engine) | 本地模型服务进程启动管理 |
+| **外部事件接入** | [live2d-ai-mod-external-input](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-external-input) | 外部弹幕 / Webhook / 第三方消息注入 |
+| **A2A 协议** | [live2d-ai-mod-a2a](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-a2a) | Agent-to-Agent 协议扩展 |
+| **角色卡（旧版）** | [live2d-ai-mod-persona](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-persona) | 历史角色卡 Mod |
+| **语音输入（旧版）** | [live2d-ai-mod-voice-input](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-voice-input) | 历史 ASR sidecar Mod（现已内置于本体） |
+
+---
+
+## 快速开始（Windows 11 x64）
+
+### 方式一：直接使用便携包
+1. 下载并解压 Windows 便携 ZIP（可用 `SHA256SUMS.txt` 校验完整性）。
+2. 双击 `live2d-ai-launcher.exe`（发行包未签名，SmartScreen 可能提示）。
+3. 把你的 Live2D 模型文件夹直接拖进窗口，在 **设置 → 模型服务 / 密钥** 填好 API 密钥即可开始对话。
+
+### 方式二：纯 Windows 从源码构建（无需 WSL2）
+
+**环境要求：**
+- Windows 11 x64 + Visual Studio 2022 C++ Build Tools
+- Rust 工具链
+- Flutter Desktop for Windows（`3.50+`）
+
+```powershell
+# 1. 编译 Rust 本地宿主
+cargo build -p live2d-ai-desktop --release
+
+# 2. 编译 Flutter Windows 原生应用
+Push-Location shell\flutter
+flutter pub get
+flutter build windows --release -t lib/launcher_main.dart
+Pop-Location
+
+# 3. 打包为 Windows 便携 ZIP（可选）
+.\scripts\pack-native-windows.ps1 `
+  -Version 0.8.0-rc.8 `
+  -HostExe target\release\live2d-ai-desktop.exe `
+  -LauncherDir shell\flutter\build\windows\x64\runner\Release
 ```
+
+---
+
+## 仓库目录结构
+
+```text
 crates/
-  l2d                      Live2D 渲染（Ayagami + wgpu）
-  live2d-ai-core           纯 reducer 状态机
-  live2d-ai-runtime        LLM / TTS / 对话 / 设置
-  live2d-ai-desktop        Supervisor + Web API
-  l2d-wasm-demo            Web WASM 渲染
-  live2d-ai-mod-system     Mod trait / 注册
-  live2d-ai-mod-director   规则表已迁入核心；不要再注册成 Mod
-  live2d-ai-mod-template   新 Mod 脚手架
+  live2d-ai-core           纯状态机与核心逻辑（无 I/O）
+  live2d-ai-runtime        LLM、TTS、ASR、对话引擎与导演编排
+  live2d-ai-desktop        无窗本地宿主（HTTP/WS 接口、声卡播放、共享内存渲染）
+  l2d                      Live2D 模型解析与 wgpu 离屏渲染（Ayagami）
+  l2d-preset               表情与动作预设运行时
+  live2d-ai-mod-system     Mod 接口与生命周期注册表
+  live2d-ai-mod-protocol   宿主 <-> 进程型 Mod 版本化协议（协议 v2）
+  live2d-ai-mod-template   新 Mod 开发模板
+shell/flutter/             Windows 原生 Flutter 界面 + Win32 原生纹理/拖放/录音桥接
+packaging/windows/         Windows 安装包、清单与打包脚本
 ```
-
-七个 Mod 实现不在这棵树里。文档索引：[docs/README.md](./docs/README.md)
 
 ---
 
-## 许可与资产
+## 开源协议与素材说明
 
-- **项目自有代码：** [AGPL-3.0-only](LICENSE) © 2026 Sakura Motion Project——项目自有代码的**唯一**公开许可证。照 AGPL 履约即可商业使用，不需要另买许可。
-- **想避开 AGPL 的源码义务？** 那不是第二份公开许可证，而是**商业付费 + 单独书面协议**，见 [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)。
-- **第三方：** 见 [NOTICE](NOTICE)、[CREDITS.md](CREDITS.md)
-- **Live2D 模型 / 贴图：** 不受 AGPL 覆盖；须合法取得并自行导入。出厂白模型**渲染必需的那几份已跟踪**（`bai.moc3`、`texture_00_4096.png`），条约见 [`assets/models/bai/MODEL_LICENSE.md`](assets/models/bai/MODEL_LICENSE.md)——**不是**作者授权再分发；用户导入的模型只留本机模型库、不进仓库。范围说明：[LICENSE-SCOPE.md](LICENSE-SCOPE.md)
-
-渲染栈使用开源 Ayagami，而非 Live2D Inc. 的专有 Cubism Core SDK。若你自行加入第三方 Cubism 二进制，它们仍受 Live2D EULA 约束，且不属于本项目许可范围。
+- **项目代码**：采用 [AGPL-3.0-only](LICENSE) © 2026 Sakura Motion Project（唯一公开开源协议）。遵守 AGPL-3.0 条款即可商用；如需免除 AGPL 开源义务的商业授权，需另行签署书面商业协议，详见 [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)（联系 QQ：`338438383`）。
+- **第三方组件声明**：见 [NOTICE](NOTICE) 与 [CREDITS.md](CREDITS.md)。
+- **Live2D 模型与贴图**：不在 AGPL 授权范围内，请自行合法获取并导入。源码仓白模样例（`assets/models/bai`）须遵守 [`assets/models/bai/MODEL_LICENSE.md`](assets/models/bai/MODEL_LICENSE.md)，不可视为再分发授权；范围说明见 [LICENSE-SCOPE.md](LICENSE-SCOPE.md)。
+- **渲染栈**：基于开源 Ayagami，不包含 Live2D 官方专有 Cubism Core SDK。
