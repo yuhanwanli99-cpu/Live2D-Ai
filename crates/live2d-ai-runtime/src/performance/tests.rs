@@ -315,9 +315,9 @@ fn segments_count_and_chars_limits_fail_as_a_whole() {
     );
 }
 
-/// T8：`field=body` 丢该条 + warn（**不整份失败**）；顺带钉住轴越界钳位与强度钳位。
+/// 身体支持 x/y，头还支持 z。两个字段都校验范围。
 #[test]
-fn body_cue_is_dropped_with_warning_and_axis_rules_still_hold() {
+fn body_cue_is_kept_and_axis_rules_still_hold() {
     let plan = parse_plan(
         r#"{"segments":["好。"],"cues":[
             {"field":"body","x":1.7,"y":-9.0,"z":0.5,"intensity":9,"at":"now","hold":false},
@@ -326,16 +326,14 @@ fn body_cue_is_dropped_with_warning_and_axis_rules_still_hold() {
         &allow(),
         "好。",
     )
-    .expect("body 丢条不是整份失败；越界只钳位");
-    assert_eq!(plan.cues.len(), 1, "body 必须丢掉该条：{:?}", plan.warnings);
-    assert!(
-        plan.warnings
-            .iter()
-            .any(|w| matches!(w, PlanWarning::BodyNotAllowed { index: 0 })),
-        "body 必须 warn：{:?}",
-        plan.warnings
-    );
-    let head = plan.cues[0].to_json();
+    .expect("身体轴越界按范围钳位");
+    assert_eq!(plan.cues.len(), 2);
+    assert_eq!(plan.cues[0].to_json()["field"], "body");
+    assert_eq!(plan.cues[0].to_json()["x"], AXIS_MAX);
+    assert_eq!(plan.cues[0].to_json()["y"], AXIS_MIN);
+    assert!(plan.cues[0].to_json().get("z").is_none());
+    assert!(plan.warnings.iter().any(|w| matches!(w, PlanWarning::AxisNotAllowed { index: 0, key: "z" })));
+    let head = plan.cues[1].to_json();
     assert_eq!(head["field"], "head");
     assert_eq!(head["x"], AXIS_MAX, "越界轴值钳位到上界");
     assert_eq!(head["y"], AXIS_MIN, "越界轴值钳位到下界");

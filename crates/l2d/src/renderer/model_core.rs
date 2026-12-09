@@ -20,7 +20,7 @@ use super::{
 };
 use crate::asset::ParamBinder;
 use crate::model::LoadedModel;
-use crate::pose_stack::PoseStack;
+use crate::pose_stack::{DirectorBlend, PoseStack};
 
 /// 渲染核心（与输出目标解耦）。
 pub struct ModelRendererCore {
@@ -122,6 +122,36 @@ impl ModelRendererCore {
         stack.clear_parameter(binder.resolve(id).unwrap_or(id))
     }
 
+    pub fn enable_desktop_blink(&mut self) {
+        self.stack.enable_blink(&self.eye_ids);
+    }
+
+    pub fn set_director_parameter(&mut self, id: &str, value: f32) -> bool {
+        let blend = match id {
+            "ParamAngleX" | "ParamAngleY" | "ParamAngleZ" => DirectorBlend::Offset(30.0),
+            "ParamBodyAngleX" | "ParamBodyAngleY" | "ParamBodyAngleZ" => DirectorBlend::Offset(10.0),
+            "ParamEyeLOpen" | "ParamEyeROpen" => DirectorBlend::EyeRatio,
+            "ParamMouthForm" | "ParamEyeLSmile" | "ParamEyeRSmile" | "ParamBrowLY" | "ParamBrowRY" => DirectorBlend::Expression,
+            _ => return false,
+        };
+        if self.binder.is_disabled(id) { return false; }
+        let id = self.binder.resolve(id).unwrap_or(id);
+        if self.mouth_ids.iter().any(|mouth| mouth == id) { return false; }
+        self.stack.set_director_parameter(id, blend, value)
+    }
+
+    pub fn read_pose(&self, names: &[&'static str]) -> Vec<(&'static str, f32)> {
+        let pose = self.stack.finalize();
+        names.iter().filter_map(|name| {
+            let id = self.binder.resolve(name).unwrap_or(name);
+            pose.get_flattened(&ayagami::pose::Key::param(id)).map(|value| (*name, value))
+        }).collect()
+    }
+
+    pub fn clear_director_parameter(&mut self, id: &str) -> bool {
+        self.stack.clear_director_parameter(self.binder.resolve(id).unwrap_or(id))
+    }
+
     /// 向 **final_override 层**写入最高优先级覆盖。
     ///
     /// 与 [`Self::set_parameter`] 同一套 [`ParamBinder`] 解析：动作预设、三字段
@@ -156,7 +186,7 @@ impl ModelRendererCore {
     /// adapter `disable_channels`（后者只作用于 13 条语义通道）。
     pub fn set_mouth_open(&mut self, value: f32) {
         for id in &self.mouth_ids {
-            self.stack.set_parameter(id, value);
+            self.stack.set_lip_parameter(id, value);
         }
     }
 

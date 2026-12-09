@@ -59,6 +59,10 @@ pub fn should_broadcast(event: &AppEvent, show_reasoning: bool) -> bool {
 pub fn app_event_to_ws_frame(event: &AppEvent) -> Option<Value> {
     let mut frame = WsFrame::new();
     match event {
+        AppEvent::Conversation(ConversationUiEvent::SilentSentence { epoch, sentence_seq }) => {
+            frame.set_type("runtime_status");
+            frame.set_data(serde_json::json!({"event": "silent_sentence", "epoch": epoch, "sentence_seq": sentence_seq}));
+        }
         AppEvent::RootAudit(RootFact::TurnCompleted {
             epoch,
             outcome_completed,

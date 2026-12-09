@@ -62,6 +62,7 @@ impl SupervisorHandle {
         }
         self.say_tx
             .try_send(super::SayRequest {
+                stop_generation: self.stop_generation.load(std::sync::atomic::Ordering::Acquire),
                 text,
                 session,
                 history,

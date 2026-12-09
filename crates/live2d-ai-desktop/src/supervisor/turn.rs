@@ -9,12 +9,10 @@
 //! Stage D `drain_watch` 抽成独立 `pub(crate) async fn`，但三宏
 //! `do_stop!` / `on_action_finished!` / `on_any_pcm_progress!` 引用
 //! `run_one_turn` 局部状态（`root` / `pending_pcm` / `stopped` / `cancel` /
-//! `say_rx` / `audio` / `emit` / `turn_id` / `playback_started` /
+//! `audio` / `emit` / `turn_id` / `playback_started` /
 //! `voice_started_emitted` / `control_rx` / `finish_rx` / `quitting`），抽函数
 //! 须把这些可变借用全部作为参数传入，会与 `biased select!` 内部的「同一
-//! 借用上既读又写」语义发生 borrow checker 冲突；尤其 `control_rx` 与
-//! `say_rx` 的 `&mut` 借用在 select 多臂上必须共存，抽函数后无法在不引入
-//! `Pin` / 自引用结构的前提下保留当前时序铁律（B-P0-2/B2-P0-3/B-P0-5）。
+//! 借用上既读又写」语义发生 borrow checker 冲突。
 //! 保留单文件是保证「三宏同文件、零语义变化」的唯一解。
 //!
 //! 时序铁律（B2-P0-1/2/3 + 复审裁决）：
@@ -40,7 +38,7 @@ use live2d_ai_core::{
     Effect as RootEffect, Event as RootEvent, GenerationOutcome, State as RootState,
 };
 // D4（2026-10-05）：取消令牌走 runtime 的公开面，本 crate 不再直接依赖 tokio-util。
-use live2d_ai_runtime::{CancellationToken, ConversationEngine, EngineEvent, TurnReport};
+use live2d_ai_runtime::{CancellationToken, ConversationEngine, EngineEvent};
 
 use crate::app_event::{AppEvent, ConversationUiEvent, TurnStageTimings};
 use crate::audio::{PreparedPcm, TryEnqueue};
@@ -76,7 +74,7 @@ pub(crate) async fn run_one_turn(
     root: &mut RootState,
     engine: &mut ConversationEngine,
     audio: &mut Option<Box<dyn crate::audio::PcmProducer>>,
-    say_rx: &mut mpsc::Receiver<super::SayRequest>,
+    submitted_generation: u64,
     control_rx: &mut mpsc::UnboundedReceiver<ControlCommand>,
     finish_rx: &mut mpsc::UnboundedReceiver<ActionFinishedFact>,
     current_epoch: &std::sync::atomic::AtomicU64,
@@ -136,7 +134,7 @@ pub(crate) async fn run_one_turn(
     }
 
     // ---- stop 事务（D7 序）：①root epoch → ②cancel → ③clear pending →
-    // ④效果执行 → ⑤VoiceEnded → ⑥清排队 Say（B-P0-6）。
+    // ④效果执行 → ⑤VoiceEnded。空闲循环按停止代次丢掉旧请求。
     macro_rules! do_stop {
         () => {{
             if !stopped {
@@ -153,7 +151,6 @@ pub(crate) async fn run_one_turn(
                 emit(AppEvent::Conversation(ConversationUiEvent::VoiceEnded {
                     epoch: root.epoch.get(),
                 }));
-                while say_rx.try_recv().is_ok() {}
                 stopped = true;
             }
         }};
@@ -197,16 +194,7 @@ pub(crate) async fn run_one_turn(
     // Mod——按句清洗 + cue 由核心第二路独家产出（单一 cue 写者）。
 
     // ================= 阶段 A：生成 + 即时 PCM 泵（engine 独占借用作用域） ======
-    struct GenOut {
-        report: TurnReport,
-        stopped: bool,
-        saw_llm_error: bool,
-        saw_fatal_kind: bool,
-    }
-    let turn_phase: GenOut = {
-        // gen 臂是唯一 break 出口且必先赋值；跨 select 静态不可见。
-        #[allow(unused_assignments)]
-        let mut report_slot: Option<TurnReport> = None;
+    let turn_report = {
         // 写（None 分支）/读（守卫条件）跨 select 迭代，静态分析不可见。
         #[allow(unused_assignments)]
         let mut events_closed = false;
@@ -229,7 +217,8 @@ pub(crate) async fn run_one_turn(
                     // B4-P0：通道关闭（句柄被 drop）与 Quit 同义；摘臂后继续
                     // 轮询 gen_fut 至自然返回，绝不 abandon（D2 契约）。
                     match maybe_ctrl {
-                        Some(ControlCommand::Stop) => do_stop!(),
+                        Some(ControlCommand::Stop(generation)) if generation > submitted_generation => do_stop!(),
+                        Some(ControlCommand::Stop(_)) => {},
                         Some(ControlCommand::Quit) => {
                             *quitting = true;
                             do_stop!();
@@ -307,7 +296,6 @@ pub(crate) async fn run_one_turn(
                     }
                 }
                 rep = &mut gen_fut => {
-                    report_slot = Some(rep);
                     // 节点 D 收口兜底：`gen_fut` 返回意味着 engine 已 send
                     // 完 Terminal（`send_terminal` 在 `run_turn` 末尾）——
                     // 若上面的 `event_rx.recv()` 分支未抢到该事件，**兜底**
@@ -315,60 +303,35 @@ pub(crate) async fn run_one_turn(
                     if ts_terminal.is_none() {
                         ts_terminal = Some(Instant::now());
                     }
-                    break 'generating;
+                    break 'generating rep;
                 }
             }
         }
-        // ---- 生成返回后**必须先把通道里剩下的事件按正常路径处理掉**
-        //      （2026-09-13 rc.3 N0 修，真机抓到的缺陷）----
-        //
-        // `gen_fut` 的**最后一次轮询**可能在返回前同步塞进若干事件
-        // （`send_event` 在缓冲未满时立即完成）。而 biased select 一旦选中
-        // `gen_fut` 臂就立刻返回，**不会**回头再 poll 上面的 `event_rx` 臂——
-        // 于是这批事件留在通道里，被后面的 `drain_residual_events` **静默丢掉**。
-        //
-        // 真机实测（TTS 传输失败）：`EngineEvent::TextFallback`（**已经生成的
-        // 整轮正文**）正是这样被丢掉的——用户看到「（生成失败）」而不是正文。
-        // 顺序不变、语义不变：仍走同一个 `handle_engine_event`。
-        for _ in 0..256 {
-            let Ok(ev) = event_rx.try_recv() else { break };
-            if ev_epoch(&ev) == root.epoch.get() {
-                handle_engine_event(
-                    &ev,
-                    root,
-                    audio,
-                    turn_id,
-                    &mut pending_pcm,
-                    &mut playback_started,
-                    &mut voice_started_emitted,
-                    &mut saw_fatal_kind,
-                    &mut saw_llm_error,
-                    emit,
-                );
-            }
-        }
-        GenOut {
-            report: report_slot.take().expect("生成阶段必须以 TurnReport 返回"),
-            stopped,
-            saw_llm_error,
-            saw_fatal_kind,
-        }
     }; // ← engine 借用随块结束释放
 
-    if turn_phase.stopped {
+    if stopped {
         drain_residual_events(&mut event_rx);
         return TurnClose {
-            assistant_text: turn_phase.report.assistant_text.clone(),
+            assistant_text: turn_report.assistant_text.clone(),
             interrupted: true,
         };
     }
 
-    // ================= 阶段 B：pending PCM 收尾泵（B2-P0-3 可取消） ============
-    // 生成返回≠全部 PCM 入环；此阶段不读引擎事件、不发任何 root 生成侧事实，
-    // 只负责把最后一段 prepared 写完或判定停滞/故障后退出。
+    // 阶段 B：生成返回时，通道可能还有正文、语音或失败事件。先把手上的 PCM
+    // 完整入环，再消费下一个事件，避免后续音频块覆盖还没写完的前一块。
     const MAX_STALL: u32 = 250; // 连续 5s @20ms 零进展 ⇒ AudioStalled 致命
     let mut stall_ticks = 0u32;
-    while let Some(mut prep) = pending_pcm.take() {
+    loop {
+        let Some(mut prep) = pending_pcm.take() else {
+            let Ok(event) = event_rx.try_recv() else { break };
+            if ev_epoch(&event) == root.epoch.get() {
+                handle_engine_event(
+                    &event, root, audio, turn_id, &mut pending_pcm, &mut playback_started,
+                    &mut voice_started_emitted, &mut saw_fatal_kind, &mut saw_llm_error, emit,
+                );
+            }
+            continue;
+        };
         let r = audio.as_mut().map(|a| a.try_enqueue_prepared(&mut prep));
         let accepted_now = match &r {
             Some(TryEnqueue::Enqueued { accepted }) => *accepted,
@@ -388,16 +351,16 @@ pub(crate) async fn run_one_turn(
                 }
                 pending_pcm = Some(prep);
             }
-            _ => break,
+            _ => continue,
         }
         // 可取消等待：control / finish / 健康 / 停滞哨兵全部在场（B2-P0-3）。
         tokio::select! {
             biased;
             maybe_ctrl = control_rx.recv(), if !control_closed => {
-                // B4-P0：通道关闭按 Quit 处理。此处 break 后即 return（stopped
-                // 检查），无需摘臂——写 control_closed 是无用赋值（clippy）。
+                // 通道关闭按 Quit 处理；热重载或已过期的停止命令继续泵送 PCM。
                 match maybe_ctrl {
-                    Some(ControlCommand::Stop) => do_stop!(),
+                    Some(ControlCommand::Stop(generation)) if generation > submitted_generation => do_stop!(),
+                    Some(ControlCommand::Stop(_)) => {},
                     Some(ControlCommand::Quit) => {
                         *quitting = true;
                         do_stop!();
@@ -409,7 +372,6 @@ pub(crate) async fn run_one_turn(
                         do_stop!();
                     }
                 }
-                break;
             }
             maybe_fact = finish_rx.recv(), if !finish_closed => {
                 match maybe_fact {
@@ -435,7 +397,7 @@ pub(crate) async fn run_one_turn(
     if stopped {
         drain_residual_events(&mut event_rx);
         return TurnClose {
-            assistant_text: turn_phase.report.assistant_text.clone(),
+            assistant_text: turn_report.assistant_text.clone(),
             interrupted: true,
         };
     }
@@ -457,7 +419,7 @@ pub(crate) async fn run_one_turn(
     let outcome = if saw_fatal_kind || audio_stalled {
         GenerationOutcome::Failed
     } else {
-        gen_outcome(turn_phase.report.status)
+        gen_outcome(turn_report.status)
     };
     {
         let cur = root.epoch;
@@ -577,7 +539,8 @@ pub(crate) async fn run_one_turn(
             maybe_ctrl = control_rx.recv(), if !control_closed => {
                 // B4-P0：通道关闭按 Quit 处理并摘臂。
                 match maybe_ctrl {
-                    Some(ControlCommand::Stop) => do_stop!(),
+                    Some(ControlCommand::Stop(generation)) if generation > submitted_generation => do_stop!(),
+                    Some(ControlCommand::Stop(_)) => {},
                     Some(ControlCommand::Quit) => {
                         *quitting = true;
                         do_stop!();
@@ -591,7 +554,9 @@ pub(crate) async fn run_one_turn(
                         do_stop!();
                     }
                 }
-                break 'drain_watch;
+                if stopped {
+                    break 'drain_watch;
+                }
             }
             maybe_fact = finish_rx.recv(), if !finish_closed => {
                 match maybe_fact {
@@ -609,28 +574,27 @@ pub(crate) async fn run_one_turn(
     // 继续执行会被盖上新代次，形成「stop 又复活动作」的竞态）。
     if stopped {
         return TurnClose {
-            assistant_text: turn_phase.report.assistant_text.clone(),
+            assistant_text: turn_report.assistant_text.clone(),
             interrupted: true,
         };
     }
 
-    if turn_phase.saw_llm_error && !turn_phase.saw_fatal_kind && !turn_phase.stopped {
+    if saw_llm_error && !saw_fatal_kind {
         println!("[turn] LLM 中途失败；已生成的语音继续播放完毕，本轮不进入记忆。");
     }
 
     tracing::debug!(turn = turn_id, ?outcome, stopped, "turn 收口");
 
     // ================= P0-4 提交资格（简单直接；B3 复审裁决） ==================
-    // stop 权威状态取**当前** `stopped`（do_stop! 兜底也可能在此前置位），
-    // 不依赖 Stage A 快照 `turn_phase.stopped`。
+    // 使用当前停止状态，覆盖生成完成后才到达的停止请求。
     let commit_allowed = !stopped
         && matches!(outcome, GenerationOutcome::Completed)
         && completed_completed_effect_seen
         && audio.as_deref().map(|a| a.healthy()).unwrap_or(true)
-        && !turn_phase.saw_fatal_kind
+        && !saw_fatal_kind
         && !audio_stalled;
     if commit_allowed {
-        engine.commit_completed_turn(&user_text, &turn_phase.report.assistant_text);
+        engine.commit_completed_turn(&user_text, &turn_report.assistant_text);
     }
 
     // 2026-09-11 用户裁决：LLM 不暴露任何工具、只做对话——动作系统整体移除。
@@ -681,7 +645,7 @@ pub(crate) async fn run_one_turn(
     // 再发 new_epoch 会让前端误开一个空 bubble。
     // NewEpoch 只由 stop 路径（`do_stop!`）在真正推进 epoch 时发送。
     TurnClose {
-        assistant_text: turn_phase.report.assistant_text.clone(),
+        assistant_text: turn_report.assistant_text,
         interrupted: false,
     }
 }

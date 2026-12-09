@@ -34,6 +34,14 @@ impl NativeVolume {
                     u32::from(available) * AVAILABLE | u32::from(forced_muted) * FORCED_MUTED;
                 Some(preferences | device)
             });
+        self.publish_audible();
+    }
+
+    fn publish_audible(&self) {
+        let level = self.level();
+        super::sentence_clock::set_audible_output(
+            level.available && !level.muted && !level.forced_muted && level.volume_percent > 0,
+        );
     }
 
     pub(crate) fn level(&self) -> OutputLevel {
@@ -58,6 +66,7 @@ impl NativeVolume {
                 }
                 Some(current)
             });
+        self.publish_audible();
     }
 
     pub(crate) fn gain(&self) -> f32 {

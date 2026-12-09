@@ -17,6 +17,16 @@ fn cue(id: &str, sentence_seq: u64) -> PerformanceCue {
     }
 }
 
+#[test]
+fn sparse_keeps_all_three_fields_of_one_question() {
+    use crate::performance::CueField;
+    let cues: Vec<_> = [CueField::Body, CueField::Head, CueField::Expression]
+        .into_iter().map(|field| PerformanceCue { field: Some(field), ..cue(field.as_str(), 1) })
+        .collect();
+    assert_eq!(filter_cues(MotionRate::Sparse, false, "真的吗？", 1, cues.clone()), cues);
+    assert!(filter_cues(MotionRate::Sparse, false, "是的。", 1, cues).is_empty());
+}
+
 fn ids(cues: &[PerformanceCue]) -> Vec<&str> {
     cues.iter().map(|c| c.preset_id.as_str()).collect()
 }

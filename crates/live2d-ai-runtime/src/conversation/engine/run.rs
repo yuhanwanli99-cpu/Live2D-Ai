@@ -359,12 +359,16 @@ impl ConversationEngine {
                         .as_ref()
                         .map(|c| c.bias_is_restrained())
                         .unwrap_or(true);
+                    let selected: Vec<_> = resolution.cues.iter()
+                        .filter(|cue| cue.sentence_seq == sentence_seq)
+                        .cloned().collect();
+                    let selected = if resolution.reason.is_fallback() || resolution.segments.is_none() {
+                        crate::performance::rules::rule_cues_for_sentence(&sentence, sentence_seq)
+                    } else {
+                        selected
+                    };
                     let cues = crate::motion_rate::filter_cues(
-                        rate,
-                        restrained,
-                        &sentence,
-                        sentence_seq,
-                        crate::performance::rules::rule_cues_for_sentence(&sentence, sentence_seq),
+                        rate, restrained, &sentence, sentence_seq, selected,
                     );
                     if !cues.is_empty() {
                         let delivered = send_event(

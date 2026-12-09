@@ -139,11 +139,7 @@ void main() {
       isTrue,
       reason: '四个出口必须在组合根注入（顺序由纯逻辑钉住）',
     );
-    expect(
-      main.contains('_directorCues.clear()'),
-      isTrue,
-      reason: 'clearCuePlan 的实体 = 清空 action_cue 计划（0.3.14 起是 clear）',
-    );
+    expect(main, contains('cuesPending: _audio.performancePending.value'));
     expect(
       main.contains("applyPreset('none', source: reason)"),
       isTrue,
@@ -265,7 +261,7 @@ void main() {
       expect(wiring, contains('stopTurn: _stop'));
       expect(
         audio,
-        contains('bool get hasPending => !_queue.isEmpty;'),
+        contains('bool get hasPending => pendingState.value;'),
         reason: 'hasPending 只读队列事实——不改播放 / 口型 / WAV',
       );
     });

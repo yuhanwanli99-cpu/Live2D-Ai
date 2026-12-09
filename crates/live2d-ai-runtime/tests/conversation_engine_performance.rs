@@ -414,7 +414,7 @@ async fn segments_are_one_to_one_with_sentences_and_never_resplit() {
         &llm_base,
         &tts_base,
         Some(
-            r#"{"segments":["第一句。第二句。","第三句。"],"cues":[{"field":"head","y":0.2,"intensity":1,"at":"seg:2","hold":false}]}"#,
+            r#"{"segments":["第一句。第二句。","第三句。"],"cues":[{"field":"body","y":0.3,"intensity":1,"at":"seg:2","hold":false},{"field":"head","z":0.4,"intensity":1,"at":"seg:2","hold":false},{"field":"expression","id":"smile","intensity":1,"at":"seg:2","hold":false}]}"#,
         ),
     );
     let (tx, rx) = mpsc::channel(64);
@@ -441,11 +441,9 @@ async fn segments_are_one_to_one_with_sentences_and_never_resplit() {
             (2, "第三句。".to_string())
         ]
     );
-    // 两段都是中性原文 → 规则表空 → 0 ActionCue（中性段不发，表演层 cue 被抑制）。
-    assert!(
-        cues_of(&events).is_empty(),
-        "中性段不发 ActionCue：{events:?}"
-    );
+    assert_eq!(cue_frames(&events), vec![(2, vec![
+        (2, "body".to_string()), (2, "head".to_string()), (2, "smile".to_string())
+    ])]);
     assert_eq!(calls.load(Ordering::SeqCst), 1, "不得新增 LLM 调用");
 }
 

@@ -530,17 +530,12 @@ void _hostWiringSourceGuards() {
       );
     });
 
-    test('换模成功：清 DirectorCuePlan + 按新 model_id 重设并 force 补发幅度', () {
+    test('换模成功：按新 model_id 重设并 force 补发幅度', () {
       final String body = balancedFrom(
         shellSource,
         'void _onStageModelSwapped(',
         '{',
         '}',
-      );
-      expect(
-        body,
-        contains('_directorCues.clear()'),
-        reason: '旧 cue 不得落到新模型（0.3.14 起计划用 clear 作废）',
       );
       expect(
         body,
@@ -552,10 +547,9 @@ void _hostWiringSourceGuards() {
         contains('_syncActionScalesNow(force: true)'),
         reason: '补发一次有效幅度；force 绕过同值去重但保留 pin 优先',
       );
-      // 顺序：先清计划，再重设幅度（清计划不能等异步）。
       expect(
-        body.indexOf('_directorCues.clear'),
-        lessThan(body.indexOf('_actionScalesSyncer.setModelContext')),
+        body.indexOf('_actionScalesSyncer.setModelContext'),
+        lessThan(body.indexOf('_syncActionScalesNow')),
       );
     });
 

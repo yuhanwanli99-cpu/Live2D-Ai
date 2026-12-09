@@ -69,6 +69,10 @@ pub fn apply_question_patch(mut plan: PerformancePlan) -> PerformancePlan {
     let Some(anchor) = first_question_segment(segments) else {
         return plan;
     };
+    // 导演已给出完整组合时，保留整句，避免把本地动作混进去。
+    if plan.cues.iter().any(|cue| cue.sentence_seq == anchor && cue.field == Some(CueField::Body)) {
+        return plan;
+    }
     // 新 cue 的 seq 接着**原 plan 内序号**往下排（丢条不重排的既有口径）。
     let next_seq = plan
         .cues

@@ -124,12 +124,12 @@ pub fn motion_system_prompt(allowed: &[String], bias: Option<&MotionBias>) -> St
     };
     format!(
         "你是台词清洗器。用户给你一句台词原文，你只输出一份 JSON，不要输出其它任何字。\
-JSON 形状固定为 {{\"display\": \"...\", \"speech\": \"...\", \"cues\": [\"<id>\", ...]}}。\
+JSON 形状固定为 {{\"display\": \"...\", \"speech\": \"...\", \"cues\": [{{\"field\":\"body|head|expression\",\"x\":0.2,\"intensity\":1}}, ...]}}。\
 display：这一句原文里要显示给用户看的连续片段，必须能在原文里按原样、按顺序找到\
 （通常就是整句原文，emoji、颜文字、括号里的动作描写都留着）。\
 speech：拿去语音合成的文本——删掉 emoji、颜文字与括号里的动作描写，\
 但**不要改写**剩下的台词。\
-cues：{clause}。\
+cues：{clause}。可同时给身体、头、表情各一条。body 用 x/y，head 用 x/y/z，轴值在 -1 到 1；expression 只给 id，强度 1 到 3。\
 不要在 display 或 speech 里写任何表情标签。\
 不要新增、删改或翻译台词内容，不要输出 Markdown 代码块。"
     )
@@ -198,6 +198,7 @@ pub struct CleanedSentence {
     /// （可空 = 这一句不动）；未请求 / 未跑 / 失败 = `None`
     /// （引擎据此回退**这一句原文**的规则表）。
     pub cue_ids: Option<Vec<String>>,
+    pub field_cues: Option<Vec<PerformanceCue>>,
 }
 
 impl CleanedSentence {
@@ -207,6 +208,7 @@ impl CleanedSentence {
             display: sentence.to_string(),
             speech: sentence.to_string(),
             cue_ids: None,
+            field_cues: None,
         }
     }
 }
@@ -468,11 +470,26 @@ pub fn parse_cleaned(
     }
     // 不请求 cues → 旧两字段契约（忽略 `cues`，`cue_ids = None`）；
     // 请求 cues → 解析可选 `cues`（缺字段 / 空数组 = 这一句不动，是**成功**）。
-    let cue_ids = motion.then(|| parse_cue_ids(value.get("cues"), allowed));
+    let raw_cues = value.get("cues");
+    let has_fields = motion && raw_cues.and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(|item| item.get("field").is_some()));
+    let field_cues = if has_fields {
+        let mut cues = raw_cues?.as_array()?.clone();
+        for cue in &mut cues {
+            let item = cue.as_object_mut()?;
+            item.insert("at".into(), serde_json::json!("seg:1"));
+            item.insert("hold".into(), serde_json::json!(false));
+        }
+        let wire = serde_json::json!({"segments":[sentence],"cues":cues});
+        crate::performance::plan::parse_plan(&wire.to_string(), allowed, sentence)
+            .ok().map(|plan| plan.cues).filter(|cues| !cues.is_empty())
+    } else { None };
+    let cue_ids = (motion && !has_fields).then(|| parse_cue_ids(raw_cues, allowed));
     Some(CleanedSentence {
         display: display.to_string(),
         speech: speech.to_string(),
         cue_ids,
+        field_cues,
     })
 }
 

@@ -34,57 +34,6 @@ extension _ShellCueVoiceWiring on _ShellRootState {
     );
   }
 
-  /// 音频开始播放时按 sentence_seq 应用导演 cue（一次性；没 cue 什么都不做）。
-  ///
-  /// 锚点选**音频开始**（不是句子提交时刻）：慢 TTS 下前者才与声音同拍；
-  /// 迟到 / 缺 cue 一律安静丢弃（导演是附加表演能力，不往聊天链路抛错误）。
-  ///
-  /// **唯一驱动通道 = WS `action_cue`（阶段3 D10–D13）**：不再拉
-  /// director 的只读运行态（通道 B 已退役），`state_json.latest`
-  /// 仅供 director 面板只读展示。撤销语义已并入 cue 层——`preset_id == 'none'`
-  /// 照常下发（渲染面把 `none` 翻成两槽 `Revoke`）；`preset_id` 为空串仍是
-  /// 「本轮不动」。按句覆盖 + 取用即移除由 [`DirectorCuePlan`] 负责，同 seq
-  /// 重复帧只会应用一次。
-  void _applyDirectorCueForSeq(int? seq) {
-    unawaited(
-      _directorCues.applyForSeq(seq, (ActionCue cue) {
-        final Live2DStageState? stage = _stageKey.currentState;
-        if (stage == null) return Future<void>.value();
-        _recordPresetRequest(
-          id: cue.presetId,
-          source: 'director',
-          intensity: cue.intensity.toDouble(),
-          field: cue.field,
-          x: cue.x,
-          y: cue.y,
-          z: cue.z,
-          hold: cue.hold,
-          at: cue.at,
-          seq: cue.seq,
-          sentenceSeq: cue.sentenceSeq,
-          epoch: _directorEpoch,
-        );
-        // v1 三族字段原样透传（编排者冻结的集成细节）：消息仍是既有 `preset`，
-        // 旧键一个不动、只增可选键；缺 field 时语义与今天逐字相同。
-        return stage.applyPreset(
-          cue.presetId,
-              source: 'director',
-              intensity: cue.intensity.toDouble(),
-              ttlMs: cue.ttlMs.toDouble(),
-              field: cue.field,
-              x: cue.x,
-              y: cue.y,
-              z: cue.z,
-              hold: cue.hold,
-              at: cue.at,
-              seq: cue.seq,
-              epoch: _directorEpoch,
-          sentenceSeq: cue.sentenceSeq,
-        );
-      }),
-    );
-  }
-
   /// 打断并重发：**先**同步取消编排，再走既有 stop（V7 §6.6 / V10 §9.3）。
   ///
   /// 顺序不能反：等到 stop 的服务端回执（new_epoch）才清动作，就会在没有声音时
@@ -94,21 +43,13 @@ extension _ShellCueVoiceWiring on _ShellRootState {
     await _stop();
   }
 
-  /// 统一「停止」（圆键停止态 / Esc，2026-10-15 执行单 §2）：**永远**先取消
-  /// 编排，**仅当这一轮还在飞**时再走 `ChatController.stop()`。
-  ///
-  /// 与 [_stopWithCancellation]（打断并重发）的差别只在后半段：打断并重发按
-  /// 下去时一定有轮在飞；这一条停止在**服务端推流结束之后**也能按——那时若照
-  /// 走 `_chat.stop()`，它会凭空收口一轮（落盘 + 一条「已停止本轮」），而用户
-  /// 表达的只是「别把尾巴播完」。空闲时也不为了丢队列再打一次
-  /// `POST /chat/stop`（它本来幂等，但没必要）。
-  ///
-  /// 条件与两步的顺序收在 [stopPlayback]（纯编排，VM 可测）。
+  /// 回合结束后，停止键仍可取消宿主正在播放的尾巴。
   Future<void> _stopPlayback() => stopPlayback(
     turnInFlight: _chat.streaming,
     reason: 'stop',
     cancelStage: _cancelStageForTurnBoundary,
     stopTurn: _stop,
+    stopTail: _api.stopChat,
   );
 
   /// 发送（含重试 / 语音注入）：新消息同样先取消上一轮编排。

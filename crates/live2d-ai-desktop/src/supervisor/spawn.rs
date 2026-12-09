@@ -84,6 +84,8 @@ fn spawn_supervisor_impl(
     emit_audio: Option<Arc<AudioCb>>,
 ) -> SupervisorHandle {
     let (say_tx, say_rx) = mpsc::channel(1);
+    let stop_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let stop_generation_for_thread = Arc::clone(&stop_generation);
     let (control_tx, control_rx) = mpsc::unbounded_channel();
     let (finish_tx, finish_rx) = mpsc::unbounded_channel();
     let reload_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -158,6 +160,7 @@ fn spawn_supervisor_impl(
             rt.block_on(run_forever(
                 config,
                 say_rx,
+                stop_generation_for_thread,
                 control_rx,
                 finish_rx,
                 reload_pending_for_thread,
@@ -177,6 +180,7 @@ fn spawn_supervisor_impl(
 
     SupervisorHandle {
         say_tx,
+        stop_generation,
         control_tx,
         finish_tx,
         join: Some(join),

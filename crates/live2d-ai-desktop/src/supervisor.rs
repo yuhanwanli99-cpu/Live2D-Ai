@@ -141,6 +141,7 @@ pub struct ActionFinishedFact {
 /// 界面上是哪个会话」。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SayRequest {
+    stop_generation: u64,
     /// 用户输入正文。
     pub text: String,
     /// 该输入所属的会话（已归一化）；`None` = 不带会话（全局桶）。
@@ -157,7 +158,7 @@ pub struct SayRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlCommand {
     /// 取消当前轮并清理（等同终端 `/stop`）。
-    Stop,
+    Stop(u64),
     /// 开始关机 handshake（等同 `/quit`、窗口关闭、托盘退出）。
     Quit,
     /// 配置已保存：重建 LLM/TTS client（热重载；失败保留旧配置继续运行）。
@@ -201,6 +202,7 @@ pub struct SupervisorConfig {
 /// supervisor 对外句柄：两条命令入口 + 动作完成事实 + 关机回收。
 pub struct SupervisorHandle {
     say_tx: mpsc::Sender<SayRequest>,
+    stop_generation: Arc<std::sync::atomic::AtomicU64>,
     control_tx: mpsc::UnboundedSender<ControlCommand>,
     // 2026-10-01（W2-B / D1 第二段）：动作完成回报的**壳半边**——原调用方是
     // winit 壳的事件循环（`app/handler.rs`）。AGENTS「动作与表演的休眠台账」把
@@ -304,7 +306,8 @@ impl SupervisorHandle {
 
     /// 请求停止当前轮（非阻塞；幂等）。
     pub fn stop(&self) {
-        let _ = self.control_tx.send(ControlCommand::Stop);
+        let generation = self.stop_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let _ = self.control_tx.send(ControlCommand::Stop(generation));
     }
 
     /// 请求关机（非阻塞；幂等）。

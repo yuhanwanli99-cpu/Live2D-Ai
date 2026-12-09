@@ -262,6 +262,20 @@ fn restrained_bias() -> MotionBias {
 
 /// `bias=None` = 既有「克制」文案逐字不变（`cues：` 那一句结尾是能力集 + 句号）。
 #[test]
+fn parses_body_head_and_expression_as_one_sentence() {
+    let sentence = "你好。";
+    let output = r#"{"display":"你好。","speech":"你好。","cues":[
+        {"field":"body","y":0.3,"intensity":1},
+        {"field":"head","z":0.4,"intensity":1},
+        {"field":"expression","id":"smile","intensity":1}
+    ]}"#;
+    let cleaned = parse_cleaned(output, sentence, true, &["smile".to_owned()]).unwrap();
+    let fields: Vec<_> = cleaned.field_cues.unwrap().into_iter().map(|cue| cue.field.unwrap().as_str()).collect();
+    assert_eq!(fields, ["body", "head", "expression"]);
+    assert!(cleaned.cue_ids.is_none());
+}
+
+#[test]
 fn motion_system_prompt_without_bias_keeps_the_legacy_clause() {
     let allowed = vec!["nod".to_string(), "smile".to_string()];
     let prompt = motion_system_prompt(&allowed, None);

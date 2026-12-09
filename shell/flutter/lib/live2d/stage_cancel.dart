@@ -57,7 +57,7 @@ class StageCancellation {
 /// 三条任一非空就得让用户按得到：
 /// - [turnInFlight]：这一轮还在飞（`ChatController.streaming`）；
 /// - [audioPending]：浏览器里还排着没播完的句子（`AudioPlayer.hasPending`）；
-/// - [cuesPending]：舞台上还压着没演完的导演 cue（`DirectorCuePlan.length`）。
+/// - [cuesPending]：宿主舞台仍有等待或正在播放的动作。
 ///
 /// 输入区那颗圆键与 Esc 都用这三条判据，**界面相位不再参与**——服务端推完
 /// PCM 之后相位先归零，尾巴只剩这三条看得见。三者都没有 = 按下去什么都
@@ -77,7 +77,7 @@ bool canStopPlayback({
 /// 2. [stopTurn]（`ChatController.stop` 那条路）：本地收口 + `POST /chat/stop`。
 ///    只有 [turnInFlight] 为真才走——空闲时那一条会凭空收口一轮（落盘 + 一条
 ///    「已停止本轮」），而用户表达的只是「别把尾巴播完」；`/chat/stop` 本身幂等，
-///    也不为了丢队列再打一次。
+///    空闲时由 [stopTail] 只取消宿主未播完的动作和音频。
 ///
 /// 先取消再 stop 与既有 `_stopWithCancellation` 同一条纪律：等服务端回执才清
 /// 动作，就会在没有声音时把旧 cue 演完（V7 §6.6）。
@@ -90,8 +90,12 @@ Future<void> stopPlayback({
   required String reason,
   required StageCancelStep cancelStage,
   required Future<void> Function() stopTurn,
+  Future<void> Function()? stopTail,
 }) async {
   cancelStage(reason);
-  if (!turnInFlight) return;
-  await stopTurn();
+  if (turnInFlight) {
+    await stopTurn();
+  } else {
+    await stopTail?.call();
+  }
 }

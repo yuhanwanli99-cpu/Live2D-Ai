@@ -132,7 +132,7 @@ mod field_map_expressions;
 mod field_reload;
 mod field_runtime;
 #[allow(unused_imports)]
-pub use field_clock::{ClockDomain, ClockState, StageClock};
+pub use field_clock::{ClockDomain, ClockState, PlaybackClock, StageClock};
 #[allow(unused_imports)]
 pub use field_map::{FACIAL_PARAMS, Field, FieldMap, field_allows, model_id_from_url};
 #[allow(unused_imports)]

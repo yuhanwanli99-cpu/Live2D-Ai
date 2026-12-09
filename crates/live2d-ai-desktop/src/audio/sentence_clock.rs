@@ -49,6 +49,15 @@ fn timeline() -> &'static Mutex<Timeline> {
 static PLAYED_SAMPLES: AtomicU64 = AtomicU64::new(0);
 /// 声卡回调是否真的在跑（dry-run / 无设备时为 false）。
 static CLOCK_LIVE: AtomicBool = AtomicBool::new(false);
+static AUDIBLE_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_audible_output(audible: bool) {
+    AUDIBLE_OUTPUT.store(audible, Ordering::Relaxed);
+}
+
+pub(crate) fn audible_output() -> bool {
+    AUDIBLE_OUTPUT.load(Ordering::Relaxed) && clock_live()
+}
 
 /// 音频回调每块调用：只做原子写（实时路径，不加锁、不分配）。
 pub(crate) fn publish_played(samples: u64) {
@@ -100,6 +109,10 @@ pub(crate) fn set_device_samples_per_second(rate: u64) {
 
 /// 当前正在播放的 (epoch, sentence_seq)；还没进入任何句子时为 None。
 pub(crate) fn current_sentence() -> Option<(u64, u64)> {
+    current_playback().map(|(key, _)| key)
+}
+
+pub(crate) fn current_playback() -> Option<((u64, u64), f64)> {
     let played = PLAYED_SAMPLES.load(Ordering::Acquire);
     let mut tl = timeline().lock().unwrap_or_else(|e| e.into_inner());
     while tl.spans.len() > KEEP_PLAYED && tl.spans.front().is_some_and(|span| span.end <= played) {
@@ -109,7 +122,7 @@ pub(crate) fn current_sentence() -> Option<(u64, u64)> {
         .iter()
         .rev()
         .find(|span| played >= span.start && played < span.end)
-        .map(|span| (span.epoch, span.sentence_seq))
+        .map(|span| ((span.epoch, span.sentence_seq), played as f64 * 1000.0 / tl.device_samples_per_second.max(1) as f64))
 }
 
 /// 停止 / 新回合 / 宿主收尾：清空区间。播放位置保留（设备域绝对计数）。

@@ -220,9 +220,7 @@ fn stop_clears_pending_say() {
 
     // ---- 同步到「stop 已被处理」：do_stop! 是 stop 的唯一事务入口，它推进
     // root epoch 并发出 NewEpoch（正常收口路径从不发 NewEpoch）。看到
-    // NewEpoch 即意味着 do_stop! 已经跑过；而 do_stop! 在发 NewEpoch 之后
-    // 同步执行 while say_rx.try_recv().is_ok() {} 清掉 pending B——
-    // 从这一刻起才开始观察「stop 之后有没有人被误启动」。
+    // NewEpoch 表示停止已生效。待处理的 B 属于旧停止代次，空闲循环会丢弃它。
     let stop_seen = wait_for(Duration::from_secs(5), || {
         collector.lock().expect("poison").iter().any(|e| {
             matches!(

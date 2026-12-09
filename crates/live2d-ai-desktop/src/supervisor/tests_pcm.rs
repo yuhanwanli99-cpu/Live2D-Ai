@@ -15,6 +15,93 @@ use super::*;
 use crate::app_event::{AppEvent, RootFact};
 use crate::audio::{PreparedPcm, TryEnqueue};
 
+#[test]
+fn settings_reload_does_not_end_playback_before_the_device_drains() {
+    use super::support::{spawn_llm_mock, spawn_tts_mock};
+
+    let llm = spawn_llm_mock(
+        Arc::new(Mutex::new(Vec::new())),
+        "data: {\"choices\":[{\"delta\":{\"content\":\"好。\"}}]}\n\ndata: [DONE]\n\n".into(),
+    );
+    let client = live2d_ai_runtime::OpenAiClient::new(
+        live2d_ai_runtime::LlmConfig::new(llm, "test-model"),
+        live2d_ai_runtime::TtsConfig::new(spawn_tts_mock(), "alloy"),
+    ).expect("client");
+    let (producer, mut device) = detached_audio(64);
+    let collector: Collector = Arc::new(Mutex::new(Vec::new()));
+    let events = collector.clone();
+    let handle = spawn_supervisor(
+        SupervisorConfig {
+            client,
+            conversation: live2d_ai_runtime::ConversationConfig::new("人设"),
+            capabilities: live2d_ai_core::ModelCapabilities::all(),
+            audio: Some(producer),
+            config_path: None,
+            mod_events: None,
+        },
+        move |event| events.lock().unwrap().push(event),
+    );
+    assert!(handle.say("播放期间重载"));
+    assert!(wait_for(Duration::from_secs(3), || collector.lock().unwrap().iter().any(|event| {
+        matches!(event, AppEvent::RootAudit(RootFact::GenerationFinished { .. }))
+    })));
+    handle.reload();
+    std::thread::sleep(Duration::from_millis(60));
+    device.render_f32(&mut [0.0; 128]);
+    assert!(wait_for(Duration::from_secs(3), || collector.lock().unwrap().iter().any(|event| {
+        matches!(event, AppEvent::RootAudit(RootFact::PlaybackDrained { .. }))
+    })));
+}
+
+#[test]
+fn queued_audio_after_generation_waits_for_space_between_chunks() {
+    use super::support::{spawn_llm_mock, spawn_tts_mock};
+
+    let llm = spawn_llm_mock(
+        Arc::new(Mutex::new(Vec::new())),
+        "data: {\"choices\":[{\"delta\":{\"content\":\"今天真开心！哇，太惊讶了！让我想一想。\"}}]}\n\ndata: [DONE]\n\n".into(),
+    );
+    let client = live2d_ai_runtime::OpenAiClient::new(
+        live2d_ai_runtime::LlmConfig::new(llm, "test-model"),
+        live2d_ai_runtime::TtsConfig::new(spawn_tts_mock(), "alloy"),
+    ).expect("client");
+    let (producer, mut device) = detached_audio(2);
+    let collector: Collector = Arc::new(Mutex::new(Vec::new()));
+    let events = collector.clone();
+    let handle = spawn_supervisor(
+        SupervisorConfig {
+            client,
+            conversation: live2d_ai_runtime::ConversationConfig::new("人设"),
+            capabilities: live2d_ai_core::ModelCapabilities::all(),
+            audio: Some(producer),
+            config_path: None,
+            mod_events: None,
+        },
+        move |event| events.lock().unwrap().push(event),
+    );
+    assert!(handle.say("播放三段音频"));
+    assert!(wait_for(Duration::from_secs(3), || collector.lock().unwrap().iter().any(|event| {
+        matches!(event, AppEvent::RootAudit(RootFact::PlaybackStarted { .. }))
+    })));
+    std::thread::sleep(Duration::from_millis(100));
+    let mut nonzero_samples = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let mut out = [0.0; 2];
+        device.render_f32(&mut out);
+        nonzero_samples += out.iter().filter(|sample| **sample != 0.0).count();
+        if collector.lock().unwrap().iter().any(|event| {
+            matches!(event, AppEvent::RootAudit(RootFact::PlaybackDrained { .. }))
+        }) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "音频未排空");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // 每个测试句只有 32 个设备样本。超过两句的总数才能证明第三句没有被覆盖。
+    assert!(nonzero_samples > 64, "只播放了 {nonzero_samples} 个非零样本");
+}
+
 // ---- P0-2: partial_write_reports_playback_started_immediately（重写） ----
 //
 // 必须经 `handle_engine_event` 真实路径 + 真实 `try_enqueue_prepared` 制造

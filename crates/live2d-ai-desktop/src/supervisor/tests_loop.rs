@@ -8,6 +8,49 @@ use super::*;
 use crate::app_event::{AppEvent, RootFact};
 use live2d_ai_mod_system::ModEventTopic;
 
+#[test]
+fn say_submitted_during_stop_cleanup_starts_a_new_turn() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let llm = super::support::spawn_llm_mock_slow(
+        requests.clone(),
+        "data: {\"choices\":[{\"delta\":{\"content\":\"好。\"}}]}\n\ndata: [DONE]\n\n".into(),
+        Duration::from_secs(1),
+    );
+    let client = live2d_ai_runtime::OpenAiClient::new(
+        live2d_ai_runtime::LlmConfig::new(llm, "test-model"),
+        live2d_ai_runtime::TtsConfig::new(spawn_tts_mock(), "alloy"),
+    ).expect("client");
+    let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+    let submitted = Arc::new(AtomicBool::new(false));
+    let submitted_in_supervisor = submitted.clone();
+    let handle = spawn_supervisor(
+        SupervisorConfig {
+            client,
+            conversation: live2d_ai_runtime::ConversationConfig::new("人设"),
+            capabilities: live2d_ai_core::ModelCapabilities::all(),
+            audio: None,
+            config_path: None,
+            mod_events: None,
+        },
+        move |event| {
+            if matches!(event, AppEvent::Conversation(crate::app_event::ConversationUiEvent::NewEpoch { .. })) {
+                let _ = stopped_tx.send(());
+                wait_for(Duration::from_secs(3), || submitted_in_supervisor.load(Ordering::Acquire));
+            }
+        },
+    );
+    assert!(handle.say("停止前"));
+    assert!(wait_for(Duration::from_secs(3), || !requests.lock().unwrap().is_empty()));
+    handle.stop();
+    stopped_rx.recv_timeout(Duration::from_secs(3)).expect("已进入停止收尾");
+    assert!(handle.say("停止后立即发新消息"));
+    submitted.store(true, Ordering::Release);
+    assert!(wait_for(Duration::from_secs(3), || requests.lock().unwrap().len() == 2));
+    assert!(requests.lock().unwrap()[1].to_string().contains("停止后立即发新消息"));
+}
+
 /// M1R 真实受理：空串 / 纯空白**直接拒绝**（不进 Say 通道、不占容量）——
 /// 「受理成功但内容为空」是假成功（ASR 转写为空时 UI 会显示一条空轮次）。
 #[test]
@@ -39,7 +82,7 @@ fn say_rejects_empty_and_whitespace_text() {
 
 #[test]
 fn closed_loop_two_turns_commit_history_via_drain_path() {
-    let _ = ControlCommand::Stop; // 命令通道枚举与句柄 API 联动的引用锚
+    let _ = ControlCommand::Stop(1); // 命令通道枚举与句柄 API 联动的引用锚
 
     let llm_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
     let sse = concat!(

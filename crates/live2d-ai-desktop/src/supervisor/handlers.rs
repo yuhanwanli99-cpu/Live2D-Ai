@@ -147,6 +147,11 @@ pub(crate) fn handle_engine_event(
             // 现在**只跳过声卡入环**（空样本没有可播的东西，入环会破坏
             // partial-write/排空语义），WS 广播照常进行：`build_audio_frames`
             // 会为空 PCM 发一帧只有边界、没有音频体的句界帧。
+            if samples.is_empty() && *first_chunk && *final_chunk {
+                emit(AppEvent::Conversation(ConversationUiEvent::SilentSentence {
+                    epoch: *epoch, sentence_seq: *sentence_seq,
+                }));
+            }
             if !samples.is_empty()
                 && let Some(producer) = audio
             {

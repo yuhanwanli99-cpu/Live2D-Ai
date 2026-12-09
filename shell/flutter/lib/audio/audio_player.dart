@@ -13,6 +13,7 @@ class AudioPlayer {
   final Uri base;
   final http.Client client;
   final pendingState = ValueNotifier<bool>(false);
+  final performancePending = ValueNotifier<bool>(false);
   final unlockState = ValueNotifier<bool>(true);
   final _sentenceStarts = StreamController<int?>.broadcast();
   final _clock = StreamController<StageClockSample>.broadcast();
@@ -61,6 +62,7 @@ class AudioPlayer {
       final playback = jsonDecode(response.body) as Map<String, dynamic>;
       final current = playback['current'] as Map<String, dynamic>?;
       if (_disposed) return;
+      performancePending.value = playback['performance_pending'] == true;
       if (_outputChanged) _queueOutput();
       final epoch = (current?['epoch'] as num?)?.toInt();
       final sentence = (current?['sentence_seq'] as num?)?.toInt();
@@ -82,7 +84,10 @@ class AudioPlayer {
         _clearPlayback();
       }
     } catch (_) {
-      if (!_disposed) _clearPlayback();
+      if (!_disposed) {
+        _clearPlayback();
+        performancePending.value = false;
+      }
     } finally {
       _reading = false;
     }
@@ -139,6 +144,7 @@ class AudioPlayer {
     _timer?.cancel();
     _outputTimer?.cancel();
     pendingState.dispose();
+    performancePending.dispose();
     unlockState.dispose();
     unawaited(_sentenceStarts.close());
     unawaited(_clock.close());

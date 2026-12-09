@@ -63,7 +63,10 @@ struct ScalePatch {
 
 #[derive(Deserialize)]
 pub(super) struct Preview {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
+    pub cues: Vec<serde_json::Value>,
     pub intensity: Option<f64>,
     pub ttl_ms: Option<f64>,
 }
@@ -162,7 +165,7 @@ pub(super) fn preview(body: &str) -> Response<Cursor<Vec<u8>>> {
     let Ok(preview) = serde_json::from_str::<Preview>(body) else {
         return reply(400, "动作试播请求格式不正确");
     };
-    if preview.id.is_empty() || preview.id.len() > 128 {
+    if (preview.id.is_empty() == preview.cues.is_empty()) || preview.id.len() > 128 || preview.cues.len() > 3 {
         return reply(400, "动作名称不正确");
     }
     let (send, receive) = mpsc::sync_channel(1);

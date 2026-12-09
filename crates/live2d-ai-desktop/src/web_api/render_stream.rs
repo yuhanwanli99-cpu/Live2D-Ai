@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use std::path::PathBuf;
 
-use crate::web_api::desktop_preset::{CorePresetSink, DesktopPresetDriver, PresetEvent, bridge};
+use crate::web_api::desktop_preset::{CorePresetSink, DesktopPresetDriver, PresetEvent, RenderEvent, bridge};
 use crate::web_api::model_root::resolve_model3_in_root;
 use crate::web_api::models_routes::{
     ActiveModelState, ModelStore, active_model_state, default_store,
@@ -573,7 +573,9 @@ fn frame_loop(
     generation: u64,
 ) -> FrameLoopOutcome {
     // 动作预设（M2）：桌面渲染与 wasm 渲染面共用同一份 l2d-preset 状态机。
+    renderer.core().enable_desktop_blink();
     let mut presets = DesktopPresetDriver::new();
+    presets.set_model(&selection.id);
     match std::fs::read_to_string(PRESETS_REL) {
         Ok(text) => match presets.load_table_json(&text) {
             Ok(()) => tracing::info!(target: "mod", path = PRESETS_REL, "桌面动作预设表已加载"),
@@ -584,8 +586,7 @@ fn frame_loop(
         Err(err) => tracing::debug!(target: "mod", "未找到桌面动作预设表（{err}），用内建表"),
     }
     // 渲染线程起来时丢掉旧的 action_cue / 生命周期事件，避免把上一场补到现在。
-    let _ = bridge().take_action_cues();
-    let _ = bridge().take_lifecycles();
+    let _ = bridge().take();
     let mut last_frame_at = Instant::now();
 
     let expected = format!("ready:{}", selection.url);
@@ -654,21 +655,20 @@ fn frame_loop(
         // 动作预设（M2）：WS 泵投递的 action_cue → 宿主端 preset 状态机。
         // 口型走 set_parameter（input 层），preset 写 final_override 层，互不覆盖；
         // dt 用真实帧间隔，TTL 按墙钟走。
-        let lifecycles = bridge().take_lifecycles();
-        let cues = bridge().take_action_cues();
+        let preset_events = bridge().take();
         let dt_ms = {
             let now = Instant::now();
             let ms = now.duration_since(last_frame_at).as_secs_f64() * 1000.0;
             last_frame_at = now;
-            ms.clamp(0.0, 200.0)
+            ms
         };
         {
             let mut sink = CorePresetSink(renderer.core());
-            for lifecycle in lifecycles {
-                presets.on_lifecycle(lifecycle, &mut sink);
-            }
-            for payload in &cues {
-                presets.on_action_cue(payload, &mut sink);
+            for event in preset_events {
+                match event {
+                    RenderEvent::Lifecycle(event) => presets.on_lifecycle(event, &mut sink),
+                    RenderEvent::Cue(payload) => presets.on_action_cue(&payload, &mut sink),
+                }
             }
             if let Some(request) = super::render_control::take_preview() {
                 let applied =
@@ -709,19 +709,26 @@ fn frame_loop(
             };
             hub.broadcast_text(payload.to_string());
         }
-        if presets.frames.is_multiple_of(15) {
-            bridge().set_diag(presets.diag_json());
-        }
         // The physics engine subdivides large steps internally. Keep idle
         // motion on the same clock when the target or achieved rate changes.
         let model_dt = if settings.paused {
             0.0
         } else {
-            (dt_ms / 1000.0).max(0.000_001) as f32
+            (dt_ms / 1000.0).clamp(0.000_001, 0.2) as f32
         };
         if let Err(err) = renderer.update(model_dt) {
             hub.publish_model_error(generation, "render", format!("模型步进失败：{err}"));
             return FrameLoopOutcome::Fatal;
+        }
+        if presets.frames.is_multiple_of(15) {
+            let mut diag = presets.diag_json();
+            let keys = ["ParamAngleX","ParamAngleY","ParamAngleZ","ParamBodyAngleX",
+                "ParamBodyAngleY","ParamBodyAngleZ","ParamEyeLOpen","ParamEyeROpen",
+                "ParamMouthOpenY","ParamMouthForm","ParamBreath"];
+            let pose = renderer.core().read_pose(&keys).into_iter()
+                .collect::<std::collections::BTreeMap<_,_>>();
+            diag["pose"] = serde_json::json!(pose);
+            bridge().set_diag(diag);
         }
         if let Err(err) =
             publish_completed_frames(hub, renderer, generation, viewport, &mut fps_count)

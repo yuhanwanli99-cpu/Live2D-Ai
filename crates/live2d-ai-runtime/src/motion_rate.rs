@@ -83,7 +83,11 @@ pub fn filter_cues(
         MotionRate::Sparse => {
             if has_question_mark(raw) {
                 // 问句已经是「这一句值得动一下」的最小信号：只留第一条。
-                cues.into_iter().take(1).collect()
+                if cues.iter().any(|cue| cue.field.is_some()) {
+                    cues
+                } else {
+                    cues.into_iter().take(1).collect()
+                }
             } else {
                 // 无问号 = 稀疏档这一句不动（不随机、不补规则表）。
                 Vec::new()

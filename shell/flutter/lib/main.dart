@@ -77,7 +77,6 @@ import 'app/desktop_file_drop.dart';
 import 'app/desktop_io.dart';
 import 'app/shortcut_help_dialog.dart';
 import 'audio/audio_player.dart';
-import 'audio/epoch_gate.dart';
 import 'audio/stage_clock.dart';
 import 'chat/chat_controller.dart';
 import 'chat/chat_session.dart';
@@ -191,20 +190,8 @@ class _ShellRootState extends State<ShellRoot> {
     onEvent: DirectorObserverFeed.instance.pushRenderEvent,
   );
 
-  /// 当前 action_cue 的轮次代号（v1 可选键透传给渲染面用，缺省 null）。
-  int? _directorEpoch;
-
   /// 停止 / 新消息的取消纪律（V7 §6.6 / V10 §9.3）——四步顺序的唯一出口。
   late final StageCancellation _stageCancellation;
-
-  /// 导演按句 cue（P1-3，2026-09-16）：**唯一**的舞台驱动通道（阶段3 D10–D13）。
-  ///
-  /// 新 cue 到达即**按 sentence_seq 覆盖这一条**（0.3.14；以前是整表替换，会把
-  /// 还没开播的句子整片丢掉）；音频开始播放时按当前句的 sentence_seq 取用一次
-  /// 并移除。产品设置里的幅度倍率由渲染面乘，这里只透传 cue 的 intensity。
-  /// `state_json.latest` 在 rc4 已**没有任何前端读取路径**（导演并回核心，
-  /// 可观测 A 栏不再读状态端点），更不驱动舞台（通道 B 已于阶段3 退役）。
-  final DirectorCuePlan _directorCues = DirectorCuePlan();
 
   /// 当前设置分区（受控；外壳只上报意图）。
   SettingsSection _section = SettingsSection.theme;
@@ -536,6 +523,7 @@ class _ShellRootState extends State<ShellRoot> {
         _ui,
         _audio.unlockState,
         _audio.pendingState,
+        _audio.performancePending,
         _settings,
         _voiceListen,
         // T2（2026-10-13）：Mod 表单草稿的脏 / 净决定底部操作条的可见性，
@@ -550,7 +538,7 @@ class _ShellRootState extends State<ShellRoot> {
         final bool canStop = canStopPlayback(
           turnInFlight: _chat.streaming,
           audioPending: _audio.hasPending,
-          cuesPending: _directorCues.length > 0,
+          cuesPending: _audio.performancePending.value,
         );
         final shell = AppShell(
           key: _shellKey,

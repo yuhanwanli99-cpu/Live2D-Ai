@@ -7,6 +7,35 @@
 
 use std::collections::BTreeSet;
 
+/// 单调表演时间。播放时用已消费的样本时间，其他时候用墙钟。
+/// 切换时保留当前时间，避免回位突然跳到另一时钟的起点。
+#[derive(Debug, Default)]
+pub struct PlaybackClock {
+    now_ms: f64,
+    audio_ms: Option<f64>,
+}
+
+impl PlaybackClock {
+    pub fn advance(&mut self, wall_delta_ms: f64, audio_ms: Option<f64>) -> f64 {
+        let wall = if wall_delta_ms.is_finite() { wall_delta_ms.max(0.0) } else { 0.0 };
+        let audio_ms = audio_ms.filter(|t| t.is_finite() && *t >= 0.0);
+        self.now_ms += match (self.audio_ms, audio_ms) {
+            (Some(previous), Some(current)) if current >= previous => current - previous,
+            _ => wall,
+        };
+        self.audio_ms = audio_ms;
+        self.now_ms
+    }
+
+    pub fn now_ms(&self) -> f64 {
+        self.now_ms
+    }
+
+    pub fn domain(&self) -> ClockDomain {
+        if self.audio_ms.is_some() { ClockDomain::Audio } else { ClockDomain::Wall }
+    }
+}
+
 /// 时钟域：没有 stage-clock = 墙钟；有 = 音频时钟。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClockDomain {

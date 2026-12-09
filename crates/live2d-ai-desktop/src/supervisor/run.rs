@@ -30,6 +30,7 @@ use super::{
 pub(super) async fn run_forever(
     config: SupervisorConfig,
     mut say_rx: mpsc::Receiver<SayRequest>,
+    stop_generation: Arc<std::sync::atomic::AtomicU64>,
     mut control_rx: mpsc::UnboundedReceiver<ControlCommand>,
     mut finish_rx: mpsc::UnboundedReceiver<ActionFinishedFact>,
     reload_pending: Arc<std::sync::atomic::AtomicBool>,
@@ -108,7 +109,7 @@ pub(super) async fn run_forever(
         tokio::select! {
             ctrl = control_rx.recv() => match ctrl {
                 Some(ControlCommand::Quit) | None => quitting = true,
-                Some(ControlCommand::Stop) => {}
+                Some(ControlCommand::Stop(_)) => {}
                 Some(ControlCommand::Reload) => {
                     // 热重载：仅在空闲态（`run_one_turn` 不在飞）处理；
                     // 失败保留旧 client 继续运行，旧 engine 不会被破坏。
@@ -152,10 +153,14 @@ pub(super) async fn run_forever(
             request = say_rx.recv() => match request {
                 Some(request) => {
                     let SayRequest {
+                        stop_generation: submitted_generation,
                         text,
                         session,
                         history,
                     } = request;
+                    if submitted_generation < stop_generation.load(Ordering::Acquire) {
+                        continue;
+                    }
                     // 3.0 队首第一片（2026-10-17）：一轮在飞标志。2026-10-19 起
                     // 消费者（外部文本端点的忙时合并窗口）已随 `external-input`
                     // Mod 移出主仓，标志暂时无人读；仍按原语义在本轮任何事件之前
@@ -240,7 +245,7 @@ pub(super) async fn run_forever(
                         text: String::new(), // 载荷不参与规则；正文走引擎请求体
                     });
                     let close = turn::run_one_turn(
-                        &mut root, &mut engine, &mut audio, &mut say_rx, &mut control_rx,
+                        &mut root, &mut engine, &mut audio, submitted_generation, &mut control_rx,
                         &mut finish_rx, current_epoch.as_ref(), next_turn_id, epoch, text,
                         &history, &mut quitting, &emit,
                     )

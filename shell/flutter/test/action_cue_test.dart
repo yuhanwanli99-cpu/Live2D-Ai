@@ -318,14 +318,8 @@ void main() {
       // test/action_scales_wiring_test.dart）。
       final String main = readLibrarySource('lib/main.dart');
       expect(main.contains('ActionCueEvent'), isTrue);
-      expect(
-        main.contains('_directorCues.upsert(event.cues)'),
-        isTrue,
-        reason: 'action_cue 到达必须按 sentence_seq 覆盖（0.3.14；整表替换已删）',
-      );
-      expect(main.contains('sentenceStarts'), isTrue,
-          reason: '锚点必须是「该句音频开始播放」（与声音同拍）');
-      expect(main.contains('_applyDirectorCueForSeq'), isTrue);
+      expect(main, contains('cuesPending: _audio.performancePending.value'));
+      expect(main, isNot(contains('_directorCues')));
       for (final String gone in <String>[
         '_applyDirectorPreset',
         'DirectorPresetGate',
@@ -344,138 +338,18 @@ void main() {
       );
     });
 
-    // 0.3.14（执行单 §行为 / §测试）：更新只有一条路（按句 upsert），清空只在
-    // 六个触发点。源码扫描面走 readLibrarySource（main.dart 的 parts 一并扫到）。
-    test('源码级断言（0.3.14）：只按句 upsert；clear 只在六个触发点', () {
+    test('宿主负责按句表演，前端只消费 baseline 和宿主报告的忙闲', () {
       final String lib = stripCommentsAndStrings(
         readLibrarySource('lib/main.dart'),
       );
-
-      // ① 整表替换彻底退役：计划类里没有 replace，接线也不许再调它。
-      expect(
-        readLibrarySource('lib/live2d/director_cue_plan.dart')
-            .contains('void replace('),
-        isFalse,
-        reason: '更新只有 upsert 一条路（整表替换会把还没开播的句子丢掉）',
-      );
-      expect(
-        lib.contains('_directorCues.replace'),
-        isFalse,
-        reason: '_directorCues 不得再用整表替换',
-      );
-
-      // ② 非 baseline 的 action_cue → upsert；baseline 立即应用 + 清计划。
-      final String cueBranch = balancedFrom(
-        lib,
-        'if (event is ActionCueEvent)',
-        '{',
-        '}',
-      );
-      expect(cueBranch.contains('_directorCues.upsert(event.cues)'), isTrue);
       final String baseline = balancedFrom(
-        cueBranch,
-        'if (event.baseline)',
-        '{',
-        '}',
-      );
-      expect(
-        baseline.contains('_directorCues.clear()'),
-        isTrue,
-        reason: 'baseline 是取消信号：还没开播的按句计划一并作废',
-      );
-      expect(
-        baseline.contains('_applyBaselineCues('),
-        isTrue,
-        reason: 'baseline 仍立即应用到舞台（不进按句 map）',
-      );
-      expect(
-        baseline.contains('upsert'),
-        isFalse,
-        reason: 'baseline 不写入按句计划',
-      );
-
-      // ③ 停止（StageCancellation 的 clearCuePlan 实体）。
-      final String cancel = balancedFrom(lib, 'StageCancellation(', '(', ')');
-      expect(
-        cancel.contains('_directorCues.clear()'),
-        isTrue,
-        reason: '停止 / 新消息必须清计划',
-      );
-
-      // ④ new_epoch（判据复用既有纯函数 mustInterruptAudio）。
-      expect(
-        lib.contains('if (mustInterruptAudio(event)) _directorCues.clear();'),
-        isTrue,
-        reason: 'new_epoch = 上一轮作废 ⇒ 清计划',
-      );
-
-      // ⑤ 换模成功。
-      final String swap = balancedFrom(
         lib,
-        'void _onStageModelSwapped(',
+        'if (event is ActionCueEvent && event.baseline)',
         '{',
         '}',
       );
-      expect(
-        swap.contains('_directorCues.clear()'),
-        isTrue,
-        reason: '旧 cue 不得落到新模型',
-      );
-
-      // ⑥ 被接受的新 user_line：三种「接受」都清，重复帧 / 空文本不清。
-      final String userLine = balancedFrom(
-        lib,
-        'void _onUserLineCueBoundary()',
-        '{',
-        '}',
-      );
-      for (final String accepted in <String>[
-        'case UserLineAction.acceptInjected:',
-        'case UserLineAction.appendOnly:',
-        'case UserLineAction.appendSystem:',
-      ]) {
-        expect(userLine.contains(accepted), isTrue, reason: '$accepted 必须清计划');
-      }
-      final int clear = userLine.indexOf('_directorCues.clear()');
-      expect(
-        clear,
-        greaterThan(userLine.indexOf('case UserLineAction.acceptInjected:')),
-        reason: '三种「被接受」共用同一个清点',
-      );
-      expect(
-        clear,
-        lessThan(userLine.indexOf('case UserLineAction.skipDuplicate:')),
-        reason: '重复帧不得清计划（clear 不得落到重复 / 空文本分支）',
-      );
-      expect(
-        lib.contains('_chat.lastUserLineAction'),
-        isTrue,
-        reason: '判据只在控制器的决策点算一次：壳晚于它，重算会把「已接受」算成重复',
-      );
-
-      // ⑦ 播放从忙变闲、且聊天不在 streaming。
-      final String idle = balancedFrom(
-        lib,
-        'void _onPlaybackPendingChanged()',
-        '{',
-        '}',
-      );
-      expect(
-        idle.contains('_playbackReporter.report(busy)'),
-        isTrue,
-        reason: 'hasPending 翻转必须静默上报 /api/v1/playback',
-      );
-      final int guard = idle.indexOf('!_chat.streaming');
-      expect(
-        guard,
-        greaterThanOrEqualTo(0),
-        reason: '还在 streaming 时不许清（后面还有句子要来）',
-      );
-      expect(
-        idle.indexOf('_directorCues.clear()'),
-        greaterThan(guard),
-        reason: '播完清计划必须在 streaming 判据之后',
-      );
+      expect(baseline, contains('_applyBaselineCues(event.cues'));
+      expect(lib, isNot(contains('_applyDirectorCueForSeq')));
     });
   });
 

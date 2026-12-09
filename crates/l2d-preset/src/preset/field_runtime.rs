@@ -34,7 +34,7 @@ use serde_json::Value;
 
 use super::field_clock::{ClockDomain, ClockState};
 use super::field_map::{Field, FieldMap, field_allows};
-use super::{PresetScales, PresetSink, REVOKE_ID, clamp_to_channel};
+use super::{PresetScales, PresetSink, PresetSpec, REVOKE_ID, base_params_for_intensity, clamp_to_channel, pack_gain, progress_at};
 
 /// `body` / `head` 的默认 ttl（= 现有手势包时长，O3 / §2.5）。
 pub const DEFAULT_TTL_BODY_MS: f64 = 900.0;
@@ -402,6 +402,7 @@ struct Contribution {
     provided: [bool; 3],
     /// param → `amount × 轴值 × intensity`（未乘倍率、未钳位）。
     targets: Vec<(String, f32)>,
+    legacy: Option<&'static PresetSpec>,
     elapsed_ms: f64,
     ttl_ms: f64,
     hold: bool,
@@ -443,6 +444,7 @@ pub struct FieldRuntime {
     clock: ClockState,
     last_now_ms: Option<f64>,
     last_domain: ClockDomain,
+    relative_eyes: bool,
 }
 
 impl Default for FieldRuntime {
@@ -464,7 +466,48 @@ impl FieldRuntime {
             clock: ClockState::default(),
             last_now_ms: None,
             last_domain: ClockDomain::Wall,
+            relative_eyes: false,
         }
+    }
+
+    /// 桌面的眼睛参数是相对睁眼比例，和眨眼相乘。
+    pub fn use_relative_eyes(&mut self) {
+        self.relative_eyes = true;
+    }
+
+    /// 旧预设在入口拆成三个字段，沿用预设的波形，并交给同一个时长与参数混合逻辑。
+    pub fn accept_preset(&mut self, spec: &'static PresetSpec, intensity: f32, ttl_ms: f64, now: f64) {
+        self.sync(now);
+        let values = base_params_for_intensity(spec, intensity);
+        for field in Field::ALL {
+            let targets: Vec<_> = values.iter().filter(|(id, _)| field_allows(field, id))
+                .map(|(id, value)| (id.to_string(), self.eye_target(id, *value, intensity)))
+                .collect();
+            if targets.is_empty() { continue; }
+            self.states[field.index()].contributions.push(Contribution {
+                seq: 0, field, id: Some(spec.id.to_string()), intensity,
+                axes: [0.0; 3], provided: [false; 3], targets, legacy: Some(spec),
+                elapsed_ms: 0.0, ttl_ms, hold: false, ack_pending: true,
+            });
+        }
+    }
+
+    fn eye_target(&self, id: &str, value: f32, intensity: f32) -> f32 {
+        if self.relative_eyes && matches!(id, "ParamEyeLOpen" | "ParamEyeROpen") {
+            (value - intensity).clamp(-1.0, 0.65)
+        } else {
+            value
+        }
+    }
+
+    pub fn active_id(&self, field: Field) -> Option<&str> {
+        self.states[field.index()].contributions.last().map(|c| c.id.as_deref().unwrap_or(field.as_str()))
+    }
+
+    pub fn remaining_ms(&self) -> Option<f64> {
+        self.states.iter().flat_map(|state| &state.contributions)
+            .filter(|cue| !cue.hold).map(|cue| (cue.ttl_ms - cue.elapsed_ms).max(0.0))
+            .reduce(f64::max)
     }
 
     /// 当前映射表。
@@ -675,7 +718,8 @@ impl FieldRuntime {
             let mut sums: Vec<(String, f32)> = Vec::new();
             for c in &self.states[idx].contributions {
                 for (p, v) in &c.targets {
-                    let scaled = v * self.scales.for_param(p);
+                    let gain = c.legacy.map_or(1.0, |spec| pack_gain(spec.kind, spec.wave, progress_at(c.elapsed_ms, c.ttl_ms), p));
+                    let scaled = v * gain * self.scales.for_param(p);
                     add_into(&mut sums, p, scaled);
                 }
             }
@@ -877,6 +921,7 @@ impl FieldRuntime {
                 axes,
                 provided,
                 targets,
+                legacy: None,
                 elapsed_ms: 0.0,
                 ttl_ms: cue.ttl_ms,
                 hold: cue.hold,
@@ -910,7 +955,8 @@ impl FieldRuntime {
                     if !field_allows(Field::Expression, &t.param) {
                         continue;
                     }
-                    add_into(&mut out, &t.param, t.amount * cue.intensity);
+                    let value = self.eye_target(&t.param, t.amount * cue.intensity, cue.intensity);
+                    add_into(&mut out, &t.param, value);
                 }
             }
         }

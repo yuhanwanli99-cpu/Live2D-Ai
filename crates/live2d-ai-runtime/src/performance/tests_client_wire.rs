@@ -23,8 +23,8 @@ fn schema_and_validator_share_the_same_bounds() {
     );
     assert_eq!(
         cue["properties"]["field"]["enum"],
-        serde_json::json!(["head", "expression"]),
-        "T8：body 已停用，schema 不得再邀请它"
+        serde_json::json!(["body", "head", "expression"]),
+        "导演 Schema 必须允许三个字段"
     );
     assert_eq!(cue["properties"]["intensity"]["minimum"], MIN_INTENSITY);
     assert_eq!(cue["properties"]["intensity"]["maximum"], MAX_INTENSITY);

@@ -211,11 +211,7 @@ pub fn handle_chat_with_supervisor(
         return no_supervisor();
     };
     // V10 §9.3（阶段4e）：**新用户消息** = 取消上一轮编排 + 回该会话 baseline。
-    // 这里**不**注入 server 侧 Stop：`supervisor/turn.rs` 的 `do_stop!` 在收到
-    // Stop 时会 `while say_rx.try_recv().is_ok() {}`（清 pending says）——那样这条
-    // 新消息会被自己的 Stop 吞掉。新消息这条路径上的「清三样」由上一轮的取消事务
-    // 与前端的 `StageCancellation` 承担；host 的职责是**回该会话 baseline**并
-    // 保证**不补帧**（见报告未决）。
+    // 前端在打断上一轮时先发停止。接受新消息时撤销上一轮的编排并回到会话 baseline。
     //
     // 先把**本条消息**的会话落成活动会话（同一道 `sanitize_session_id` 闸；
     // `say_scoped` 内部也会再做一次，幂等），否则「回 baseline」读到的是上一条

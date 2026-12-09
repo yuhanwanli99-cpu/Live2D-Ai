@@ -291,7 +291,7 @@ void main() {
       reason: '第 ① 路（HTTP 响应体）必须接线',
     );
     expect(
-      main.contains('if (event.baseline) {'),
+      main.contains('if (event is ActionCueEvent && event.baseline) {'),
       isTrue,
       reason: '第 ② 路（action_cue{baseline:true}，D31）必须识别',
     );

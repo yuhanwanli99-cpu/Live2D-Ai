@@ -51,7 +51,13 @@ pub(super) async fn sentence_texts(
         _ = cancel.cancelled() => return None,
         cleaned = cleaner.clean(raw) => cleaned,
     };
-    let cues = match &cleaned.cue_ids {
+    let cues = if let Some(mut cues) = cleaned.field_cues {
+        for cue in &mut cues {
+            cue.sentence_seq = sentence_seq;
+            cue.at = Some(format!("seg:{sentence_seq}"));
+        }
+        cues
+    } else { match &cleaned.cue_ids {
         // 主动档：模型交回空数组、且表演倾向允许空数组回退时，改用规则表
         // （实参仍是这一句一路原文）。克制 / 平常的空数组仍是成功、不回退。
         Some(ids) if ids.is_empty() && cleaner.empty_cues_fall_back() => {
@@ -67,7 +73,7 @@ pub(super) async fn sentence_texts(
         Some(ids) => crate::cleaning::cues_from_ids(ids, sentence_seq),
         // 未请求 cues / 失败 / 超时 / 坏 JSON：回退这一句原文的规则表。
         None => rule(),
-    };
+    }};
     // **顺序锁死：先倾向、再频率**。上面的 match 已完成倾向选择（主动档空数组
     // 回退整张规则表也发生在那里）；这里才按动作频率过滤：稀疏无问号清空 /
     // 有问号只留第一条，密集在本句空表且非克制档时补规则表第一条。

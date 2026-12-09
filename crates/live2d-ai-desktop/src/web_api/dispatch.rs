@@ -262,10 +262,11 @@ pub fn dispatch_with_security(
 
         // 0.3.14：浏览器播放忙上报（Origin + Content-Type 已由上方 mutating 校验完成）。
         RouteId::Playback => crate::web_api::playback_gate::handle_playback(ctx, body_str),
-        RouteId::NativePlayback => super::app_routes::json_response(
-            tiny_http::StatusCode(200),
-            &crate::audio::sentence_clock::diag_json(),
-        ),
+        RouteId::NativePlayback => {
+            let mut playback = crate::audio::sentence_clock::diag_json();
+            playback["performance_pending"] = super::desktop_preset::bridge().performance_pending().into();
+            super::app_routes::json_response(tiny_http::StatusCode(200), &playback)
+        }
         RouteId::RenderControl => super::render_control::patch(body_str),
         RouteId::RenderPreview => super::render_control::preview(body_str),
         RouteId::NativeOutput => super::native_output::handle(ctx, method, body_str),

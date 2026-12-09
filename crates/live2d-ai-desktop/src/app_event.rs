@@ -176,6 +176,8 @@ pub struct TurnStageTimings {
 /// 对话侧状态通知（携带业务 epoch；不含任何音频载荷）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConversationUiEvent {
+    /// 这一句没有可播放的音频，导演改用墙钟。
+    SilentSentence { epoch: u64, sentence_seq: u64 },
     /// 模型刚生成的正文，独立于语音播放。
     ReplyDelta { epoch: u64, ts_ms: u64, text: String },
     Synthesizing { epoch: u64 },

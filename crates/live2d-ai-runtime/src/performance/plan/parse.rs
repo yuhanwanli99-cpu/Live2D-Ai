@@ -85,7 +85,7 @@ fn parse_legacy(
         cues.push(PerformanceCue {
             sentence_seq,
             preset_id: preset_id.to_string(),
-            intensity: (intensity_raw as u8).clamp(MIN_INTENSITY, MAX_INTENSITY),
+            intensity: intensity_raw.clamp(u64::from(MIN_INTENSITY), u64::from(MAX_INTENSITY)) as u8,
             ttl_ms: ttl_raw.clamp(MIN_TTL_MS, MAX_TTL_MS),
             ..Default::default()
         });
@@ -145,12 +145,7 @@ fn parse_v1(
         let field = match cue.get("field").and_then(Value::as_str) {
             Some("head") => CueField::Head,
             Some("expression") => CueField::Expression,
-            // 2026-10-07（T8）：`body` 停用（只演头与表情）。丢该条 + warn，
-            // **不整份失败**——整份失败会连带丢掉本轮语音分段，代价远大于少一条身段。
-            Some("body") => {
-                warnings.push(PlanWarning::BodyNotAllowed { index });
-                continue;
-            }
+            Some("body") => CueField::Body,
             Some(other) => {
                 return Err(PlanError::UnknownField {
                     index,
@@ -351,7 +346,7 @@ pub fn json_schema_strict(allow: &[String]) -> Value {
                         "field": {
                             "type": "string",
                             "description": "只演头与表情；body 已停用（交上来会被丢掉）。",
-                            "enum": ["head", "expression"]
+                            "enum": ["body", "head", "expression"]
                         },
                         "x": { "type": "number", "minimum": AXIS_MIN, "maximum": AXIS_MAX },
                         "y": { "type": "number", "minimum": AXIS_MIN, "maximum": AXIS_MAX },

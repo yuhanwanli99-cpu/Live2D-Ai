@@ -20,7 +20,7 @@
 //! （摆动/弹簧需要连续性），但每帧先被「idle+input」信号刷新输入侧，
 //! 因此撤销/覆盖都能正确传播。其余层全部无状态合成。
 
-use std::{fmt, sync::Arc};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use ayagami::{meta, physics, pose};
 
@@ -72,6 +72,16 @@ impl fmt::Display for PoseStackError {
 impl std::error::Error for PoseStackError {}
 
 /// 姿态分层栈：无 GPU 纯逻辑，可独立测试（合成参数表即可构建）。
+#[derive(Clone, Copy)]
+pub enum DirectorBlend { Offset(f32), EyeRatio, Expression }
+
+struct DirectorParam {
+    blend: DirectorBlend,
+    current: f32,
+    velocity: f32,
+    target: Option<f32>,
+}
+
 pub struct PoseStack {
     map: Arc<pose::PoseMap>,
     /// input 层：外部显式输入（set/clear_parameter）。
@@ -80,6 +90,11 @@ pub struct PoseStack {
     physics_work: pose::Pose,
     /// final_override 层：最高优先级覆盖。
     final_override: pose::Pose,
+    director: BTreeMap<String, DirectorParam>,
+    director_inputs: BTreeMap<String, String>,
+    director_pose: pose::Pose,
+    lips: pose::Pose,
+    blink_ids: Vec<String>,
     /// 最近一次 update 重算出的 idle 层（finalize 用；初始为空 = 全默认）。
     latest_idle: pose::Pose,
     /// pose3 part 层（0.5.0 rc.4；空层 = 模型没有 pose3，不干预任何 part）。
@@ -118,6 +133,11 @@ impl PoseStack {
             input: empty.clone(),
             physics_work: empty.clone(),
             final_override: empty.clone(),
+            director: BTreeMap::new(),
+            director_inputs: BTreeMap::new(),
+            director_pose: empty.clone(),
+            lips: empty.clone(),
+            blink_ids: Vec::new(),
             latest_idle: empty,
             parts,
             engine: None,
@@ -177,7 +197,8 @@ impl PoseStack {
         }
         match binder.resolve(ANGLE_Z_PARAM) {
             Some(id) => {
-                self.angle_key = pose::Key::from_param(id.to_owned());
+                let input = self.director_inputs.get(id).map(String::as_str).unwrap_or(id);
+                self.angle_key = pose::Key::from_param(input.to_owned());
                 self.has_angle_z = self.map.has_key(&self.angle_key);
             }
             None => {
@@ -192,6 +213,26 @@ impl PoseStack {
     pub fn attach_physics_json(&mut self, json: &[u8]) -> Result<(), PoseStackError> {
         let setting: meta::Physics3 =
             serde_json::from_slice(json).map_err(|e| PoseStackError::PhysicsJson(e.to_string()))?;
+        // 有些模型把头身角度全交给物理输出。把动作送给该物理组的角度输入。
+        // 多个物理组同时驱动同一关节时，不猜测该选哪一组。
+        let mut routes = BTreeMap::<String, Option<String>>::new();
+        for group in &setting.physics_settings {
+            for out in group.output.iter().filter(|out| out.weight >= 99.9) {
+                let id = &out.destination.id;
+                let axis = ["ParamAngle", "ParamBodyAngle", "PARAM_ANGLE_", "PARAM_BODY_ANGLE_"]
+                    .iter().any(|prefix| id.strip_prefix(prefix).is_some_and(|s| matches!(s, "X"|"Y"|"Z")));
+                if !axis { continue; }
+                let input = group.input.iter().filter(|input| {
+                    input.input_type == meta::PhysicsType::Angle && input.weight > 0.0
+                        && input.source.id != *id
+                        && !input.source.id.to_ascii_lowercase().contains("breath")
+                        && self.map.has_key(&pose::Key::param(&input.source.id))
+                }).max_by(|a,b| a.weight.total_cmp(&b.weight));
+                let source = input.map(|input| input.source.id.clone());
+                routes.entry(id.clone()).and_modify(|old| *old = None).or_insert(source);
+            }
+        }
+        self.director_inputs = routes.into_iter().filter_map(|(id, source)| source.map(|source| (id,source))).collect();
         let mut engine =
             physics::PhysicsEngine::new(setting, physics::PhysicsOptions::compatible(None));
         engine.settle(&self.physics_work);
@@ -276,6 +317,36 @@ impl PoseStack {
         had
     }
 
+    pub fn enable_blink(&mut self, ids: &[String]) {
+        self.blink_ids = ids.to_vec();
+    }
+
+    pub fn set_lip_parameter(&mut self, id: &str, value: f32) {
+        let key = pose::Key::param(id);
+        if let Some((_, desc)) = self.map.get(&key) {
+            self.lips.set(&key, value.clamp(desc.min, desc.max));
+        }
+    }
+
+    /// 导演的值以零为中性。眼睛的值表示相对待机开合的变化比例。
+    pub fn set_director_parameter(&mut self, id: &str, blend: DirectorBlend, value: f32) -> bool {
+        let key = pose::Key::param(id);
+        if !value.is_finite() || !self.map.has_key(&key) || self.lips.has_value(&key) {
+            return false;
+        }
+        if let Some(param) = self.director.get_mut(id) {
+            param.target = Some(value);
+        } else {
+            self.director.insert(id.to_owned(), DirectorParam { blend, target: Some(value), current: 0.0, velocity: 0.0 });
+        }
+        true
+    }
+
+    pub fn clear_director_parameter(&mut self, id: &str) -> bool {
+        let Some(param) = self.director.get_mut(id) else { return false };
+        param.target.take().is_some()
+    }
+
     /// 向 **final_override 层**写入最高优先级覆盖（压过 idle/input/physics）。
     ///
     /// 模型没有该参数时返回 `false` 且状态不变。
@@ -333,18 +404,64 @@ impl PoseStack {
             }
         }
 
-        // ---- physics 层：工作姿态 ← 上帧输出 ⊕ 本帧信号（idle+input+final_override）----
-        // final_override 也进物理输入（同一参数上它最后写、即赢），于是导演写在
-        // `ParamAngleZ` 上的歪头会带动物理——头发/被物理带动的身体跟着这一下，
-        // 而不是继续 idle 层的 ±3°。新 cue 晚一帧进物理（tick 顺序不变）。
+        if self.idle_enabled && !self.blink_ids.is_empty() {
+            let phase = time.rem_euclid(4.17);
+            let open = if phase < 3.90 {
+                1.0
+            } else if phase < 3.975 {
+                1.0 - (phase - 3.90) / 0.075
+            } else {
+                (phase - 3.975) / 0.195
+            }.clamp(0.0, 1.0);
+            for id in &self.blink_ids {
+                let key = pose::Key::param(id);
+                if let Some((_, desc)) = self.map.get(&key) {
+                    idle.set(&key, desc.min + (desc.default - desc.min) * open);
+                }
+            }
+        }
+
+        let mut signal = idle.clone();
+        signal.update(&self.input);
+        self.director_pose = pose::Pose::with_map(Arc::clone(&self.map));
+        let step = dt.min(0.05);
+        let rate = 23.0;
+        let decay = (-rate * step).exp();
+        self.director.retain(|id, channel| {
+            let goal = channel.target.unwrap_or(0.0);
+            let offset = channel.current - goal;
+            let coupled = channel.velocity + rate * offset;
+            channel.current = goal + (offset + coupled * step) * decay;
+            channel.velocity = (channel.velocity - rate * coupled * step) * decay;
+            if channel.target.is_none() && channel.current.abs() < 0.0005 && channel.velocity.abs() < 0.01 {
+                return false;
+            }
+            let routed = self.director_inputs.get(id).map(String::as_str).unwrap_or(id);
+            let key = pose::Key::param(routed);
+            let Some((_, desc)) = self.map.get(&key) else { return false };
+            if self.lips.has_value(&key) { return false }
+            let base = signal.get_flattened(&key).unwrap_or(desc.default);
+            let span = |n: f32| if n >= 0.0 { desc.max - desc.default } else { desc.default - desc.min };
+            let amount = channel.current;
+            let value = match channel.blend {
+                DirectorBlend::Offset(reference) => base + amount / reference * span(amount),
+                DirectorBlend::EyeRatio => desc.min + (base - desc.min) * (1.0 + amount).max(0.0),
+                DirectorBlend::Expression => base + amount * span(amount),
+            };
+            self.director_pose.set(&key, value.clamp(desc.min, desc.max));
+            true
+        });
         if let Some(engine) = self.engine.as_mut() {
-            let mut signal = idle.clone();
-            signal.update(&self.input);
+            signal.update(&self.director_pose);
             signal.update(&self.final_override);
-            // 引擎在 work 上就地步进：输入参数读取 signal 刷新后的值，
-            // 被驱动参数继承上帧输出保证连续性。
-            self.physics_work.update(&signal);
-            engine.update(&mut self.physics_work, dt);
+            signal.update(&self.lips);
+            for key in engine.output_key_set() {
+                if !signal.has_value(key) && let Some(value) = self.physics_work.get(key) {
+                    signal.set_value(key, *value);
+                }
+            }
+            engine.update(&mut signal, dt);
+            self.physics_work = signal;
         }
 
         self.latest_idle = idle;
@@ -357,10 +474,16 @@ impl PoseStack {
         out.update(self.parts.values()); // part：pose3 组选中的 part 不透明度
         out.update(&self.latest_idle); // idle
         out.update(&self.input); // input
-        if self.engine.is_some() {
-            out.update(&self.physics_work); // physics 输出覆盖被驱动参数
+        out.update(&self.director_pose);
+        if let Some(engine) = &self.engine {
+            for key in engine.output_key_set() {
+                if let Some(value) = self.physics_work.get(key) {
+                    out.set_value(key, *value);
+                }
+            }
         }
-        out.update(&self.final_override); // 最终覆盖
+        out.update(&self.final_override); // 调试或外部显式覆盖
+        out.update(&self.lips);
         out
     }
 
@@ -434,6 +557,63 @@ mod tests {
         }
         add(&mut map, "ParamPlain", -10.0, 10.0, 0.0);
         Arc::new(map)
+    }
+
+    #[test]
+    fn director_fades_from_previous_pose_and_returns_to_moving_idle() {
+        let mut stack = PoseStack::from_pose_map(synthetic_map(true, true));
+        stack.update(0.016).unwrap();
+        let from = stack.get_parameter(ANGLE_Z_PARAM).unwrap();
+        assert!(stack.set_director_parameter(ANGLE_Z_PARAM, DirectorBlend::Offset(30.0), 20.0));
+        stack.update(0.016).unwrap();
+        let first = stack.get_parameter(ANGLE_Z_PARAM).unwrap();
+        assert!((first - from).abs() < 8.0);
+        for _ in 0..24 { stack.update(0.016).unwrap(); }
+        let peak = stack.get_parameter(ANGLE_Z_PARAM).unwrap();
+        assert!(peak > 18.0);
+        assert!(stack.clear_director_parameter(ANGLE_Z_PARAM));
+        stack.update(0.016).unwrap();
+        assert!((peak - stack.get_parameter(ANGLE_Z_PARAM).unwrap()).abs() < 8.0);
+        for _ in 0..60 { stack.update(0.016).unwrap(); }
+        assert!(stack.director.is_empty());
+        assert!(stack.get_parameter(ANGLE_Z_PARAM).unwrap().abs() <= 3.0);
+    }
+
+    #[test]
+    fn director_routes_fully_physics_owned_head_to_its_input() {
+        let mut map = (*synthetic_map(false, true)).clone();
+        map.add(Descriptor { key: pose::Key::param("AngleZ"), uid: 100, name: None, min: -30.0, max: 30.0, default: 0.0 });
+        let json = SYNTHETIC_PHYSICS_JSON
+            .replace("\"ParamAngleZ\"", "\"AngleZ\"")
+            .replace("\"ParamHairFront\"", "\"ParamAngleZ\"")
+            .replace("\"Weight\": 1", "\"Weight\": 100");
+        let mut stack = PoseStack::from_pose_map(Arc::new(map));
+        stack.attach_physics_json(json.as_bytes()).unwrap();
+        assert_eq!(stack.director_inputs.get(ANGLE_Z_PARAM).map(String::as_str), Some("AngleZ"));
+        assert!(stack.set_director_parameter(ANGLE_Z_PARAM, DirectorBlend::Offset(30.0), 20.0));
+        for _ in 0..45 { stack.update(0.016).unwrap(); }
+        assert!(stack.get_parameter("AngleZ").unwrap() > 18.0);
+        assert!(stack.get_parameter(ANGLE_Z_PARAM).unwrap().abs() > 0.01);
+        assert!(!stack.has_override_value(ANGLE_Z_PARAM));
+    }
+
+    #[test]
+    fn blink_and_lips_keep_their_own_control() {
+        let mut map = pose::PoseMap::new();
+        for (uid, name) in [(1,"ParamEyeLOpen"), (2,"ParamMouthOpenY")] {
+            map.add(Descriptor { key: pose::Key::from_param(name.into()), uid, name: None, min: 0.0, max: 1.2, default: 1.0 });
+        }
+        let mut stack = PoseStack::from_pose_map(Arc::new(map));
+        stack.enable_blink(&["ParamEyeLOpen".into()]);
+        stack.set_lip_parameter("ParamMouthOpenY", 0.42);
+        assert!(!stack.set_director_parameter("ParamMouthOpenY", DirectorBlend::Expression, -1.0));
+        assert!(stack.set_director_parameter("ParamEyeLOpen", DirectorBlend::EyeRatio, -0.4));
+        for _ in 0..100 { stack.update(0.016).unwrap(); }
+        assert!((stack.get_parameter("ParamEyeLOpen").unwrap() - 0.60).abs() < 0.01);
+        stack.elapsed = 3.975;
+        stack.update(0.016).unwrap();
+        assert!(stack.get_parameter("ParamEyeLOpen").unwrap() < 0.01);
+        assert_eq!(stack.get_parameter("ParamMouthOpenY"), Some(0.42));
     }
 
     #[test]
