@@ -250,55 +250,6 @@ pub fn handle_mods_route(
         ));
     }
 
-    if action == "config" && !registry.contains(id) {
-        let Some(folder) = installed_process_folder(id) else {
-            return Some(json_error(
-                StatusCode(404),
-                "not_found",
-                format!("Mod {id} 未安装"),
-            ));
-        };
-        let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-        let config = &parsed["config"];
-        if !config.is_object() {
-            return Some(json_error(
-                StatusCode(400),
-                "bad_request",
-                "config 必须为对象".to_string(),
-            ));
-        }
-        return Some(match registry.apply_raw_config_patch(id, config) {
-            Ok(()) => {
-                let manifest = registry.manifest_value();
-                let entry = &manifest["mods"][id];
-                let spec = installed_settings(&folder);
-                let enabled = entry["enabled"] == true;
-                drop(registry);
-                if enabled {
-                    let body =
-                        serde_json::json!({"toggle":{"id":id,"enabled":true,"restart":true}});
-                    return Some(handle_discovered_select(
-                        ctx,
-                        &body.to_string(),
-                        origin,
-                        Some("application/json"),
-                    ));
-                }
-                ok_response(
-                    StatusCode(200),
-                    &serde_json::json!({
-                        "ok": true,
-                        "id": id,
-                        "config": redacted_config(&entry["config"], spec.as_ref()),
-                        "enabled": false,
-                    })
-                    .to_string(),
-                )
-            }
-            Err(e) => json_error(StatusCode(409), "persist_failed", e.to_string()),
-        });
-    }
-
     // "command" action（产品级加强波次）：一次性动作，不改配置、不重启 Mod。
     //
     // body：`{"command":"clear","args":{…}}`；`args` 可省（缺省 `{}`）。
@@ -412,11 +363,53 @@ pub fn handle_mods_route(
                 "body 必须包含 \"config\" 字段".to_string(),
             ));
         };
+        if !registry.contains(id) {
+            let Some(folder) = installed_process_folder(id) else {
+                return Some(json_error(
+                    StatusCode(404),
+                    "not_found",
+                    format!("Mod {id} 未安装"),
+                ));
+            };
+            if !config.is_object() {
+                return Some(json_error(
+                    StatusCode(400),
+                    "bad_request",
+                    "config 必须为对象".to_string(),
+                ));
+            }
+            return Some(match registry.apply_raw_config_patch(id, config) {
+                Ok(()) => {
+                    let manifest = registry.manifest_value();
+                    let entry = &manifest["mods"][id];
+                    let spec = installed_settings(&folder);
+                    let enabled = entry["enabled"] == true;
+                    drop(registry);
+                    if enabled {
+                        let body =
+                            serde_json::json!({"toggle":{"id":id,"enabled":true,"restart":true}});
+                        return Some(handle_discovered_select(
+                            ctx,
+                            &body.to_string(),
+                            origin,
+                            Some("application/json"),
+                        ));
+                    }
+                    ok_response(
+                        StatusCode(200),
+                        &serde_json::json!({
+                            "ok": true,
+                            "id": id,
+                            "config": redacted_config(&entry["config"], spec.as_ref()),
+                            "enabled": false,
+                        })
+                        .to_string(),
+                    )
+                }
+                Err(e) => json_error(StatusCode(409), "persist_failed", e.to_string()),
+            });
+        }
         let enabled = registry.is_enabled(id_static);
-        // S-003（2026-10-16）：存在性判定挪到**调用前**。从前 404 与「写盘失败」
-        // 都走 `ModError::Other`，一律回 404 not_found——于是磁盘满 / 只读目录时
-        // 用户看到的是「Mod 不存在」。现在 404 只留给真的不在册。
-        let known = registry.contains(id_static);
         let reload_result = registry.reload_config(id_static, config.clone());
         drop(registry);
         match reload_result {
@@ -453,13 +446,6 @@ pub fn handle_mods_route(
                 return Some(ok_response(
                     StatusCode(200),
                     r#"{"ok":true,"enabled":false}"#,
-                ));
-            }
-            Err(live2d_ai_mod_system::ModError::Other(_)) if !known => {
-                return Some(json_error(
-                    StatusCode(404),
-                    "not_found",
-                    format!("Mod {id} 不在注册表"),
                 ));
             }
             Err(e) => {
