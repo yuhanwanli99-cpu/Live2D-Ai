@@ -118,7 +118,6 @@ pub mod models_routes;
 /// `GET /api/v1/mods` 与 `POST /api/v1/mods/{id}/{action}`。
 pub mod mods_routes;
 mod native_output;
-mod render_control;
 /// 0.4.6：**打包临时树专用**的宿主接线（七 Mod 静态链进 binary 时才编译）。
 /// 缺省提交不引用任何 Mod 实现，见 [`mod_front_routes`] 与 Cargo.toml 的
 /// `packed-mods` 特性说明。
@@ -127,6 +126,7 @@ pub mod packed_mods;
 /// 浏览器播放忙上报（0.3.14）：`POST /api/v1/playback`。状态 = [`ServerContext`]
 /// 上的 [`playback_gate::PlaybackGate`]；缺省闲，超时视为闲（不丢队列）。
 pub mod playback_gate;
+mod render_control;
 /// /render 页面与 wasm-bindgen 产物文件名解析（0.4.7 rc.5：js 与 wasm 各自 hash）。
 pub mod render_page;
 pub mod render_stream;
@@ -201,6 +201,7 @@ pub(crate) mod mod_capabilities;
 /// S6（2026-11-29）：进程型 Mod 能力协议的宿主运行时（实例注册表 /
 /// /api/v1/mod-runtime/* HTTP 端点 / 事件流 WS / GET /api/v1/mods/runtime）。
 pub(crate) mod mod_runtime;
+mod process_routes;
 
 // S6（2026-11-25）：`POST /api/v1/desk-pet/mode` 这条**专用路由**已删除。
 //

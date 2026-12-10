@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 
 use crate::mods_scan::DiscoveredMod;
 
+mod control;
+
 /// 按已扫描的行把缺依赖和版本不符标成不可选。不启动任何程序。
 pub fn apply_dependency_gates(rows: &mut [DiscoveredMod]) {
     let snapshot: Vec<(String, String, bool, Option<String>)> = rows
@@ -294,7 +296,9 @@ fn copy_dir(src: &Path, dest: &Path) -> Result<(), String> {
 
 /// 协议 2 的运行表 / 启动门 / 停止路径拆到子模块（2026-11-29，见该文件头注）。
 mod protocol2;
-pub use self::protocol2::{Protocol2Host, proc_alive, reconcile_protocol, stop_installed};
+pub use self::protocol2::{
+    Protocol2Host, call_process, dispatch_event, proc_alive, reconcile_protocol, stop_installed,
+};
 
 /// 握手结果。`Starting` 表示进程已创建但还没有 `READY`。
 #[derive(Debug, PartialEq, Eq)]
@@ -310,6 +314,7 @@ pub struct ExternalProc {
     #[cfg(windows)]
     job: crate::folder_job::Job,
     lines: Arc<Mutex<Vec<String>>>,
+    control: Option<Arc<control::Control>>,
 }
 
 impl ExternalProc {
@@ -329,7 +334,11 @@ impl ExternalProc {
         let mut command = Command::new(program);
         command
             .current_dir(dir)
-            .stdin(Stdio::null())
+            .stdin(if envs.is_empty() {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(windows)]
@@ -349,11 +358,25 @@ impl ExternalProc {
         #[cfg(not(windows))]
         let mut child = command.spawn().map_err(|e| format!("启动失败：{e}"))?;
         let lines = Arc::new(Mutex::new(Vec::new()));
+        let (control, replies) = match child.stdin.take() {
+            Some(stdin) => {
+                let (control, replies) = control::Control::new(stdin);
+                (Some(Arc::new(control)), Some(replies))
+            }
+            None => (None, None),
+        };
         if let Some(out) = child.stdout.take() {
             let sink = Arc::clone(&lines);
             thread::spawn(move || {
                 let reader = BufReader::new(out);
                 for line in reader.lines().map_while(Result::ok) {
+                    if let Some(raw) = line.strip_prefix(live2d_ai_mod_protocol::STDIO_REPLY_PREFIX)
+                    {
+                        if let (Some(replies), Ok(reply)) = (&replies, serde_json::from_str(raw)) {
+                            let _ = replies.try_send(reply);
+                        }
+                        continue;
+                    }
                     if let Ok(mut guard) = sink.lock() {
                         guard.push(line);
                     }
@@ -376,6 +399,7 @@ impl ExternalProc {
             #[cfg(windows)]
             job,
             lines,
+            control,
         })
     }
 
@@ -387,6 +411,15 @@ impl ExternalProc {
     /// stdout/stderr 行缓冲句柄（status 的 log_tail 读同一份；协议 1 不读）。
     pub fn log_sink(&self) -> Arc<Mutex<Vec<String>>> {
         Arc::clone(&self.lines)
+    }
+
+    fn advertised_control(&self) -> Option<Arc<control::Control>> {
+        let lines = self.lines.lock().ok()?;
+        lines
+            .iter()
+            .any(|line| line == live2d_ai_mod_protocol::STDIO_CONTROL_READY)
+            .then(|| self.control.clone())
+            .flatten()
     }
 
     /// 子进程是否还活着（已退出 = false；不改变就绪判定）。

@@ -1929,7 +1929,10 @@ dependencies = [
 name = "live2d-ai-mod-system"
 version = "0.8.0-rc.8"
 dependencies = [
+ "live2d-ai-mod-protocol",
  "log",
+ "reqwest",
+ "serde",
  "serde_json",
 ]
 

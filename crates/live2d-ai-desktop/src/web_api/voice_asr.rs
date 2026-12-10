@@ -170,7 +170,18 @@ fn transcribe(
     };
     let result = run_blocking(endpoint, &key, &upload);
     match result {
-        Ok(parsed) => json_response(StatusCode(200), &deepseek::AsrOkBody::from(parsed)),
+        Ok(parsed) => {
+            let mut output = deepseek::AsrOkBody::from(parsed);
+            let input =
+                serde_json::json!({"command":"prepare_transcript","args":{"text":output.text}});
+            if let Some(Ok(value)) =
+                crate::mod_external::call_process("voice-input", "command", input)
+                && let Some(text) = value["text"].as_str()
+            {
+                output.text = text.to_owned();
+            }
+            json_response(StatusCode(200), &output)
+        }
         Err(e) => upstream_error(&e),
     }
 }

@@ -174,7 +174,11 @@ fn handle_ready(ctx: &ServerContext, token: &str, body: &str) -> Response<Cursor
         Ok(report) => report,
         Err(resp) => return resp,
     };
-    let missing = missing_required(&report.capabilities);
+    let missing = if report.window.opened {
+        missing_required(&report.capabilities)
+    } else {
+        Vec::new()
+    };
     if !missing.is_empty() {
         // 不拒绝：宿主已授予全部能力，Mod 自报缺项是它自己的运行态，记下来
         // 便于排障（协议没有「缺能力就失败」的规定）。
@@ -187,7 +191,7 @@ fn handle_ready(ctx: &ServerContext, token: &str, body: &str) -> Response<Cursor
     if !ctx.mod_runtime.mark_function_ready(token, report.window) {
         return bad_request("ready 之前必须先完成 hello 握手".to_string());
     }
-    tracing::info!(target: "mod", "协议 2 Mod 功能就绪（窗口已可见）");
+    tracing::info!(target: "mod", "协议 2 Mod 功能就绪");
     ok_true()
 }
 

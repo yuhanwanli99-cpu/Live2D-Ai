@@ -29,6 +29,7 @@ struct RunningProc {
     proc: ExternalProc,
     token: Option<String>,
     runtime: Option<Arc<RuntimeRegistry>>,
+    topics: Vec<String>,
 }
 
 fn running_table() -> &'static Mutex<HashMap<String, RunningProc>> {
@@ -119,6 +120,7 @@ pub fn reconcile_protocol(
                     (running.token.as_deref(), running.runtime.as_ref())
                 {
                     runtime.process_exited(token);
+                    clear_prompt_owner(runtime, id);
                 }
                 tracing::info!(target: "mod", mod_id = %id, "外置 Mod 进程已退出，回收运行槽");
                 false
@@ -171,6 +173,50 @@ pub fn running_ids() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// 只在进程显式声明命令能力后发送，避免改变既有桌宠和协议 1 的行为。
+pub fn call_process(
+    id: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> Option<Result<serde_json::Value, protocol::ProtocolError>> {
+    let control = running_table()
+        .lock()
+        .ok()?
+        .get(id)?
+        .proc
+        .advertised_control()?;
+    Some(control.call(method, params, Duration::from_secs(8)))
+}
+
+pub fn dispatch_event(topic: &str, payload: &str, session: Option<&str>) {
+    let subscribed: Vec<_> = running_table()
+        .lock()
+        .map(|guard| {
+            guard
+                .iter()
+                .filter_map(|(id, running)| {
+                    if !running.topics.iter().any(|item| item == topic) {
+                        return None;
+                    }
+                    Some((id.clone(), running.proc.advertised_control()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let params = serde_json::json!({"topic":topic,"payload":payload,"session":session});
+    for (id, control) in subscribed {
+        if let Err(error) = control.call("event", params.clone(), Duration::from_millis(600)) {
+            tracing::warn!(target: "mod", %id, topic, code = %error.code, "功能包事件未完成");
+        }
+    }
+}
+
+fn clear_prompt_owner(runtime: &RuntimeRegistry, id: &str) {
+    if let Some(prompts) = runtime.capabilities().session_prompts {
+        prompts.clear_owner(id);
+    }
+}
+
 pub fn stop_installed(id: &str) -> bool {
     let running = running_table()
         .lock()
@@ -179,6 +225,9 @@ pub fn stop_installed(id: &str) -> bool {
     let Some(running) = running else {
         return false;
     };
+    if let Some(control) = running.proc.advertised_control() {
+        let _ = control.call("shutdown", serde_json::Value::Null, Duration::from_secs(2));
+    }
     if let (Some(token), Some(runtime)) = (running.token.as_deref(), running.runtime.as_ref()) {
         // 协议 §3：先发 WS shutdown 帧，等连接退出 ≤2s，再 kill。
         runtime.request_shutdown(token, "host_stop");
@@ -190,6 +239,7 @@ pub fn stop_installed(id: &str) -> bool {
             );
         }
         runtime.finish_shutdown(token);
+        clear_prompt_owner(runtime, id);
     }
     // Drop ExternalProc → kill + wait（协议 1 的停止路径逐字不变）。
     drop(running);
@@ -208,6 +258,7 @@ fn start_ready_v1(id: &str, program: &Path, dir: &Path) -> Result<(), String> {
                         proc,
                         token: None,
                         runtime: None,
+                        topics: Vec::new(),
                     },
                 );
             }
@@ -241,7 +292,17 @@ fn start_ready_v2(
         protocol: protocol::PROTOCOL_V2.to_string(),
         instance: lease.instance,
     };
-    let mut proc = match ExternalProc::spawn_with_env(program, dir, &launch_env(&context)) {
+    let mut env = launch_env(&context);
+    if let Some(root) = dir.parent().and_then(Path::parent) {
+        env.push((
+            "LIVE2D_MOD_DATA_DIR".to_owned(),
+            root.join("mod-data")
+                .join(id)
+                .to_string_lossy()
+                .into_owned(),
+        ));
+    }
+    let mut proc = match ExternalProc::spawn_with_env(program, dir, &env) {
         Ok(proc) => proc,
         Err(err) => {
             host.runtime.abort(&lease.token);
@@ -274,8 +335,22 @@ fn start_ready_v2(
     {
         proc.stop();
         host.runtime.abort(&lease.token);
+        clear_prompt_owner(&host.runtime, id);
         return Err(reason);
     }
+    let topics = proc
+        .advertised_control()
+        .and_then(|control| {
+            control
+                .call(
+                    "subscriptions",
+                    serde_json::Value::Null,
+                    Duration::from_secs(2),
+                )
+                .ok()
+        })
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
     if let Ok(mut guard) = running_table().lock() {
         guard.insert(
             id.to_string(),
@@ -283,6 +358,7 @@ fn start_ready_v2(
                 proc,
                 token: Some(lease.token),
                 runtime: Some(Arc::clone(&host.runtime)),
+                topics,
             },
         );
     }

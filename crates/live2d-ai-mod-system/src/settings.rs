@@ -3,14 +3,15 @@
 //! **禁止 Mod 注入 HTML/JS/DOM**——前端通过 `fields` 生成控件。
 
 /// 单个下拉选项。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SelectOption {
     pub value: String,
     pub label: String,
 }
 
 /// Mod 设置字段。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ModSettingField {
     Bool {
         key: String,
@@ -61,7 +62,7 @@ impl ModSettingField {
 }
 
 /// Mod 设置面板规格（一组字段）。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModSettingsSpec {
     pub mod_id: String,
     pub title: String,

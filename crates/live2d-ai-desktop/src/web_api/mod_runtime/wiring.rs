@@ -25,6 +25,10 @@ use live2d_ai_mod_system::{HostReadiness, OwnConfigOutcome};
 use super::caps::{AppOpenFn, Capabilities, ConfigGetFn, ConfigPatchFn, ConfigPatchOutcome, SayFn};
 use crate::web_api::ServerContext;
 
+#[path = "../packed_mods/a2a_llm.rs"]
+#[allow(dead_code)]
+mod text_service;
+
 /// config.patch 等终态的上限（协议 §2.5：≤2s）。
 const CONFIG_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 /// 等终态的轮询步长（写回线程正常在毫秒级落定）。
@@ -110,5 +114,16 @@ pub(crate) fn install_web_capabilities(
         config_patch: Some(config_patch),
         app_open_session: Some(app_open_session),
         say: Some(say),
+        session_prompts: Some(ctx.supervisor_slot.mod_session_prompts()),
+        text_generate: {
+            let status = Arc::clone(&ctx.status_ctx);
+            Some(Arc::new(move |text| {
+                text_service::generate_with_settings(
+                    &status.settings_snapshot(),
+                    text,
+                    &live2d_ai_runtime::secrets::lookup,
+                )
+            }))
+        },
     });
 }

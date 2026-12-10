@@ -38,6 +38,7 @@ pub(crate) type ConfigPatchFn = dyn Fn(&str, Value) -> ConfigPatchOutcome + Send
 pub(crate) type AppOpenFn = dyn Fn() -> Option<String> + Send + Sync;
 /// 主链 say 签名（返回是否受理）。
 pub(crate) type SayFn = dyn Fn(String) -> bool + Send + Sync;
+pub(crate) type TextGenerateFn = dyn Fn(&str) -> Result<String, String> + Send + Sync;
 
 /// 宿主注入的协议 2 能力集（缺省全 None = 全部 capability_unavailable）。
 ///
@@ -55,6 +56,8 @@ pub(crate) struct Capabilities {
     pub(crate) app_open_session: Option<Arc<AppOpenFn>>,
     /// 文本 → 主链 say；返回是否受理。
     pub(crate) say: Option<Arc<SayFn>>,
+    pub(crate) session_prompts: Option<live2d_ai_mod_system::ModSessionPrompts>,
+    pub(crate) text_generate: Option<Arc<TextGenerateFn>>,
 }
 
 /// config.patch 的同步终态（OwnConfigWriter 的账本判定的结果）。
@@ -91,6 +94,8 @@ pub(crate) fn dispatch_call(
         method::CONFIG_PATCH => config_patch(caps, mod_id, &request.params),
         method::APP_OPEN_SESSION => app_open_session(caps),
         method::SESSION_SAY => session_say(caps, &request.params),
+        method::SESSION_PROMPT => session_prompt(caps, mod_id, &request.params),
+        method::TEXT_GENERATE => text_generate(caps, &request.params),
         method::EVENT_SNAPSHOT => Ok(json!(snapshot_info(&hub.snapshot()))),
         other => Err(ProtocolError::new(
             error_code::UNSUPPORTED_METHOD,
@@ -110,6 +115,77 @@ pub(crate) fn dispatch_call(
             result: Value::Null,
             error: Some(error),
         },
+    }
+}
+
+fn text_generate(caps: &Capabilities, params: &Value) -> Result<Value, ProtocolError> {
+    let text = params["text"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.len() <= 32 * 1024)
+        .ok_or_else(|| ProtocolError::new(error_code::BAD_REQUEST, "文本为空或超出大小限制"))?;
+    let generate = caps
+        .text_generate
+        .as_ref()
+        .ok_or_else(|| unavailable("text.generate"))?;
+    generate(text)
+        .map(|text| json!({"text":text}))
+        .map_err(|message| ProtocolError::new("text_failed", message))
+}
+
+fn session_prompt(caps: &Capabilities, id: &str, params: &Value) -> Result<Value, ProtocolError> {
+    let prompts = caps
+        .session_prompts
+        .as_ref()
+        .ok_or_else(|| unavailable("session.prompt"))?;
+    let op = params["op"].as_str().unwrap_or_default();
+    match op {
+        "reset" => {
+            prompts.clear_owner(id);
+            return Ok(Value::Null);
+        }
+        "active" => return Ok(json!(prompts.active())),
+        "sessions" => {
+            return Ok(json!(
+                prompts
+                    .sessions()
+                    .into_iter()
+                    .filter(|session| {
+                        prompts
+                            .contributions(session)
+                            .iter()
+                            .any(|(owner, _)| owner == id)
+                    })
+                    .collect::<Vec<_>>()
+            ));
+        }
+        _ => {}
+    }
+    let session = params["session"]
+        .as_str()
+        .and_then(live2d_ai_mod_system::sanitize_session_id)
+        .ok_or_else(|| ProtocolError::new(error_code::BAD_REQUEST, "无效的会话 ID"))?;
+    match op {
+        "get" => Ok(json!(
+            prompts
+                .contributions(&session)
+                .into_iter()
+                .find(|(owner, _)| owner == id)
+                .map(|(_, text)| text)
+        )),
+        "set" => {
+            let text = params["text"]
+                .as_str()
+                .filter(|text| text.len() <= 128 * 1024)
+                .ok_or_else(|| ProtocolError::new(error_code::BAD_REQUEST, "提示词超出大小限制"))?;
+            prompts.set_owned(id, &session, text);
+            Ok(Value::Null)
+        }
+        "clear" => Ok(json!(prompts.clear_owned(id, &session))),
+        _ => Err(ProtocolError::new(
+            error_code::UNSUPPORTED_METHOD,
+            "未知的会话提示词操作",
+        )),
     }
 }
 

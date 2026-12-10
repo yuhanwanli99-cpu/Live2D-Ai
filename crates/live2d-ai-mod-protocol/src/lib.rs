@@ -35,6 +35,9 @@ use serde_json::Value;
 pub const PROTOCOL_V1: &str = "1";
 /// 能力协议版本（S6）。
 pub const PROTOCOL_V2: &str = "2";
+/// stdout 中区别命令响应与普通日志的前缀。
+pub const STDIO_REPLY_PREFIX: &str = "L2D_REPLY ";
+pub const STDIO_CONTROL_READY: &str = "L2D_CONTROL";
 /// 宿主支持的协议范围（清单 protocol 必须逐字命中其中之一）。
 pub const SUPPORTED_PROTOCOLS: &[&str] = &[PROTOCOL_V1, PROTOCOL_V2];
 
@@ -94,6 +97,8 @@ pub mod method {
     pub const CONFIG_PATCH: &str = "config.patch";
     pub const APP_OPEN_SESSION: &str = "app.open_session";
     pub const SESSION_SAY: &str = "session.say";
+    pub const SESSION_PROMPT: &str = "session.prompt";
+    pub const TEXT_GENERATE: &str = "text.generate";
     pub const EVENT_SNAPSHOT: &str = "event.snapshot";
 }
 

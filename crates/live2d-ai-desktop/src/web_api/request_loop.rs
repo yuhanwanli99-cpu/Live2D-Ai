@@ -32,6 +32,8 @@ const MAX_DISCOVERED_CONCURRENCY: usize = 8;
 static DISCOVERED_LIMITER: LazyLock<Arc<TaskLimiter>> =
     LazyLock::new(|| TaskLimiter::new(MAX_DISCOVERED_CONCURRENCY));
 static MODEL_IMPORT_LIMITER: LazyLock<Arc<TaskLimiter>> = LazyLock::new(|| TaskLimiter::new(1));
+static MOD_COMMAND_LIMITER: LazyLock<Arc<TaskLimiter>> = LazyLock::new(|| TaskLimiter::new(4));
+static RUNTIME_CALL_LIMITER: LazyLock<Arc<TaskLimiter>> = LazyLock::new(|| TaskLimiter::new(8));
 
 pub fn run_request_loop(server: tiny_http::Server, ctx: ServerContext) {
     // 0.4.6：打包树（`feature = "packed-mods"`）起外部注入队列泵——handler 只
@@ -164,6 +166,9 @@ fn run_guarded<F: FnOnce()>(f: F) -> bool {
 enum BackgroundRoute {
     Discovered,
     ModelImport,
+    ModCommand,
+    ModFrontend,
+    RuntimeCall,
 }
 
 fn handle_background_request(
@@ -190,6 +195,30 @@ fn handle_background_request(
             "models.import",
             "model_import_busy",
             "model_import_unavailable",
+        ),
+        BackgroundRoute::ModCommand => (
+            &MOD_COMMAND_LIMITER,
+            4,
+            "mod-command",
+            "mods.command",
+            "mod_command_busy",
+            "mod_command_unavailable",
+        ),
+        BackgroundRoute::ModFrontend => (
+            &MOD_COMMAND_LIMITER,
+            4,
+            "mod-frontend",
+            "mods.frontend",
+            "mod_command_busy",
+            "mod_command_unavailable",
+        ),
+        BackgroundRoute::RuntimeCall => (
+            &RUNTIME_CALL_LIMITER,
+            8,
+            "mod-runtime-call",
+            "mod.runtime.call",
+            "mod_runtime_busy",
+            "mod_runtime_unavailable",
         ),
     };
     let method = request.method().clone();
@@ -230,14 +259,37 @@ fn handle_background_request(
                         content_type.as_deref(),
                     )
                 }
-                BackgroundRoute::ModelImport => dispatch_with_security(
+                BackgroundRoute::ModelImport | BackgroundRoute::ModCommand => {
+                    dispatch_with_security(
+                        &ctx,
+                        &worker_method,
+                        &worker_path,
+                        &body,
+                        origin.as_deref(),
+                        content_type.as_deref(),
+                    )
+                }
+                BackgroundRoute::ModFrontend => crate::web_api::process_routes::handle(
                     &ctx,
-                    &worker_method,
+                    &request,
                     &worker_path,
                     &body,
                     origin.as_deref(),
                     content_type.as_deref(),
                 ),
+                BackgroundRoute::RuntimeCall => {
+                    let auth = request
+                        .headers()
+                        .iter()
+                        .find(|h| h.field.equiv("Authorization"));
+                    crate::web_api::mod_runtime::handle_http(
+                        &ctx,
+                        &worker_method,
+                        &worker_path,
+                        auth.map(|h| h.value.as_str()),
+                        &body,
+                    )
+                }
             }))
             .unwrap_or_else(|_| {
                 tracing::error!(task, "后台任务处理异常");
@@ -299,7 +351,9 @@ fn handle_request(mut request: tiny_http::Request, ctx: &ServerContext) {
                 return;
             }
             if path == crate::web_api::render_stream::WS_PATH {
-                if let Err(_resp) = crate::web_api::ws::handle_render_request(request, ctx.security.port) {
+                if let Err(_resp) =
+                    crate::web_api::ws::handle_render_request(request, ctx.security.port)
+                {
                     tracing::debug!(path = %path, "render WS 升级失败：101 已发，stream 已 drop");
                 }
                 return;
@@ -383,6 +437,17 @@ fn handle_request(mut request: tiny_http::Request, ctx: &ServerContext) {
     };
     // S6（2026-11-29）：协议 2 HTTP 端点（Bearer 令牌，见 mod_runtime::http
     // 头注；前置于 dispatch，不进浏览器同源 API 面）。
+    if method == Method::Post && path == "/api/v1/mod-runtime/call" {
+        handle_background_request(
+            request,
+            ctx,
+            BackgroundRoute::RuntimeCall,
+            body_str,
+            origin,
+            content_type,
+        );
+        return;
+    }
     if crate::web_api::mod_runtime::is_http_path(&path) {
         let resp = crate::web_api::mod_runtime::handle_http(
             ctx,
@@ -394,12 +459,33 @@ fn handle_request(mut request: tiny_http::Request, ctx: &ServerContext) {
         respond_and_log(request, &method, &path, "mod.runtime", resp);
         return;
     }
+    if crate::web_api::process_routes::is_running(&path) {
+        handle_background_request(
+            request,
+            ctx,
+            BackgroundRoute::ModFrontend,
+            body_str,
+            origin,
+            content_type,
+        );
+        return;
+    }
     // Mod discovery waits on a child handshake. Model import copies and parses textures.
     // Neither operation may block the accept loop or the runtime control routes.
     if method == Method::Post {
         let background = match path.as_str() {
             crate::web_api::mods_routes::MODS_DISCOVERED_PATH => Some(BackgroundRoute::Discovered),
             crate::web_api::models_routes::IMPORT_PATH => Some(BackgroundRoute::ModelImport),
+            path if path.starts_with("/api/v1/mods/")
+                && path.rsplit_once('/').is_some_and(|(_, action)| {
+                    matches!(
+                        action,
+                        "command" | "enable" | "disable" | "restart" | "config"
+                    )
+                }) =>
+            {
+                Some(BackgroundRoute::ModCommand)
+            }
             _ => None,
         };
         if let Some(route) = background {

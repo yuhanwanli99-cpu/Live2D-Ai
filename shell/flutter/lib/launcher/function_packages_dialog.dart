@@ -242,6 +242,13 @@ class _FunctionPackagesDialogState extends State<FunctionPackagesDialog> {
                     child: const Text('选择功能包目录'),
                   ),
                   if (selected != null)
+                    OutlinedButton(
+                      onPressed: _busy ? null : () => unawaited(_install(
+                        () => widget.installer.installDirectory(selected, enable: false),
+                      )),
+                      child: const Text('仅安装'),
+                    ),
+                  if (selected != null)
                     FilledButton(
                       onPressed: _busy
                           ? null

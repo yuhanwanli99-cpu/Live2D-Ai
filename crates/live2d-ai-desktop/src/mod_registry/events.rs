@@ -114,6 +114,8 @@ pub fn mod_event_sink(registry: Arc<Mutex<ModRegistry>>) -> crate::supervisor::M
         let Ok(reg) = registry.lock() else { return };
         if t == ModEventTopic::TurnPrompt {
             let _ = reg.dispatch_event_and_flush(t, p, s);
+            drop(reg);
+            crate::mod_external::dispatch_event(t.as_str(), p, s);
         } else {
             let _ = reg.dispatch_event(t, p, s);
         }
@@ -221,6 +223,9 @@ pub(super) fn event_worker_loop(
         }
         // 回执放在**所有 Mod 都处理完之后**：`dispatch_event_and_flush` 的语义是
         // 「这条事件已经被处理完」，而不是「worker 收到了」。
+        if topic != ModEventTopic::TurnPrompt {
+            crate::mod_external::dispatch_event(topic.as_str(), payload.as_str(), session.as_deref());
+        }
         if let Some(ack) = ack {
             let _ = ack.send(());
         }

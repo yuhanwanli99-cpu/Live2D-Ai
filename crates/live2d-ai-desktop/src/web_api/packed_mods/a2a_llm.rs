@@ -27,8 +27,15 @@ pub(super) fn llm_chat_upstream_with(
     text: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<String, String> {
-    let settings = ctx.status_ctx.settings_snapshot();
-    let llm = llm_config_for(&settings, lookup)?;
+    generate_with_settings(&ctx.status_ctx.settings_snapshot(), text, lookup)
+}
+
+pub(super) fn generate_with_settings(
+    settings: &live2d_ai_runtime::AppSettings,
+    text: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    let llm = llm_config_for(settings, lookup)?;
     let client = OpenAiClient::new(llm, TtsConfig::new("", "unused"))
         .map_err(|_| "构建 LLM 客户端失败（错误码 llm_client_build）".to_string())?;
     let runtime = tokio::runtime::Builder::new_current_thread()

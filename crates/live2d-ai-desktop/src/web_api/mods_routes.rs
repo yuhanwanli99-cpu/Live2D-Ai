@@ -234,8 +234,70 @@ pub fn handle_mods_route(
     // - "config"：body 必须携带 `{"config":{...}}`，reload_config + (enabled 则 restart)。
     // enable/disable/restart 的 id 参数是 `&'static str`：Box::leak 转换。
     // 未知 id 在 registry 内部以 ModError::Other 返回，下文映射为 404。
-    let id_static: &'static str = Box::leak(id.to_string().into_boxed_str());
     let mut registry = lock_registry(ctx);
+
+    if matches!(action, "enable" | "disable" | "restart")
+        && !registry.contains(id)
+        && installed_process_folder(id).is_some()
+    {
+        drop(registry);
+        let body = serde_json::json!({"toggle": {"id":id,"enabled":action != "disable","restart":action == "restart"}});
+        return Some(handle_discovered_select(
+            ctx,
+            &body.to_string(),
+            origin,
+            Some("application/json"),
+        ));
+    }
+
+    if action == "config" && !registry.contains(id) {
+        let Some(folder) = installed_process_folder(id) else {
+            return Some(json_error(
+                StatusCode(404),
+                "not_found",
+                format!("Mod {id} 未安装"),
+            ));
+        };
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let config = &parsed["config"];
+        if !config.is_object() {
+            return Some(json_error(
+                StatusCode(400),
+                "bad_request",
+                "config 必须为对象".to_string(),
+            ));
+        }
+        return Some(match registry.apply_raw_config_patch(id, config) {
+            Ok(()) => {
+                let manifest = registry.manifest_value();
+                let entry = &manifest["mods"][id];
+                let spec = installed_settings(&folder);
+                let enabled = entry["enabled"] == true;
+                drop(registry);
+                if enabled {
+                    let body =
+                        serde_json::json!({"toggle":{"id":id,"enabled":true,"restart":true}});
+                    return Some(handle_discovered_select(
+                        ctx,
+                        &body.to_string(),
+                        origin,
+                        Some("application/json"),
+                    ));
+                }
+                ok_response(
+                    StatusCode(200),
+                    &serde_json::json!({
+                        "ok": true,
+                        "id": id,
+                        "config": redacted_config(&entry["config"], spec.as_ref()),
+                        "enabled": false,
+                    })
+                    .to_string(),
+                )
+            }
+            Err(e) => json_error(StatusCode(409), "persist_failed", e.to_string()),
+        });
+    }
 
     // "command" action（产品级加强波次）：一次性动作，不改配置、不重启 Mod。
     //
@@ -243,7 +305,8 @@ pub fn handle_mods_route(
     // 状态码：200 ok / 400 坏 body / 404 不在注册表 / 409 不支持或执行失败
     //（`unsupported_command` / `command_failed`）/ 503 未启用或正忙（可重试）。
     if action == "command" {
-        if !registry.contains(id) {
+        let installed = !registry.contains(id);
+        if installed && installed_process_folder(id).is_none() {
             drop(registry);
             return Some(json_error(
                 StatusCode(404),
@@ -279,8 +342,27 @@ pub fn handle_mods_route(
             .get("args")
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
-        let result = registry.command(id, command, &args);
-        drop(registry);
+        let result = if installed {
+            drop(registry);
+            crate::mod_external::call_process(
+                id,
+                "command",
+                serde_json::json!({"command": command, "args": args}),
+            )
+            .unwrap_or_else(|| {
+                Err(live2d_ai_mod_protocol::ProtocolError::new(
+                    "command_unavailable",
+                    "功能包尚未运行",
+                ))
+            })
+            .map_err(|error| match error.code.as_str() {
+                "unsupported_command" => ModCommandError::Unsupported(command.to_string()),
+                "command_unavailable" => ModCommandError::Unavailable,
+                _ => ModCommandError::Failed(error.message),
+            })
+        } else {
+            registry.command(id, command, &args)
+        };
         return Some(match result {
             Ok(value) => ok_response(
                 StatusCode(200),
@@ -303,6 +385,7 @@ pub fn handle_mods_route(
             ),
         });
     }
+    let id_static: &'static str = Box::leak(id.to_string().into_boxed_str());
 
     // "config" action：**reload_config 仍然同步**（纯内存 + 一次原子写盘，
     // 毫秒级），只有随后的 restart 挪到后台线程——restart 会 stop + start，
@@ -508,7 +591,7 @@ fn lock_registry(
 /// - `settings_spec`：schema，无注册时为 `null`（旧 Mod 只显示开关）。
 fn handle_mods_list(ctx: &ServerContext) -> Response<Cursor<Vec<u8>>> {
     let registry = lock_registry(ctx);
-    let mods: Vec<serde_json::Value> = registry
+    let mut mods: Vec<serde_json::Value> = registry
         .list()
         .iter()
         .map(|(desc, status, enabled)| {
@@ -533,6 +616,25 @@ fn handle_mods_list(ctx: &ServerContext) -> Response<Cursor<Vec<u8>>> {
             })
         })
         .collect();
+    let roots = crate::host_layout::current_mods_scan_roots();
+    let manifest = registry.manifest_value();
+    let rows = crate::mods_scan_multi::scan_across(&roots, &registry.ids());
+    drop(registry);
+    for row in rows {
+        if row.protocol != "2" || !row.dir.join("settings.json").is_file() {
+            continue;
+        }
+        let spec = installed_settings(&row.dir);
+        let entry = &manifest["mods"][&row.id];
+        let enabled = entry["enabled"] == true;
+        let alive = crate::mod_external::proc_alive(&row.id) == Some(true);
+        mods.push(serde_json::json!({
+            "id": row.id, "name": row.name, "version": row.version, "api_version": row.api_version,
+            "enabled": enabled, "status": if alive { "running" } else if enabled { "failed" } else { "disabled" },
+            "config": redacted_config(&entry["config"], spec.as_ref()), "settings_spec": spec,
+            "last_error": row.reason,
+        }));
+    }
     let body = serde_json::json!({"mods": mods}).to_string();
     ok_response(StatusCode(200), &body)
 }
@@ -603,6 +705,19 @@ fn handle_director_config_post(ctx: &ServerContext, body: &str) -> Response<Curs
 fn handle_mod_config_get(ctx: &ServerContext, id: &str) -> Response<Cursor<Vec<u8>>> {
     let registry = lock_registry(ctx);
     let Some(config) = registry.config(id) else {
+        if let Some(folder) = installed_process_folder(id) {
+            let entry = registry.manifest_value()["mods"][id].clone();
+            let spec = installed_settings(&folder);
+            return ok_response(
+                StatusCode(200),
+                &serde_json::json!({
+                    "id": id,
+                    "config": redacted_config(&entry["config"], spec.as_ref()),
+                    "settings_spec": spec,
+                })
+                .to_string(),
+            );
+        }
         return json_error(StatusCode(404), "not_found", format!("Mod {id} 不在注册表"));
     };
     let redacted = redacted_config(config, registry.settings_spec(id));
@@ -630,6 +745,24 @@ fn handle_mod_config_get(ctx: &ServerContext, id: &str) -> Response<Cursor<Vec<u
 fn handle_mod_state_get(ctx: &ServerContext, id: &str) -> Response<Cursor<Vec<u8>>> {
     let registry = lock_registry(ctx);
     if !registry.contains(id) {
+        drop(registry);
+        if installed_process_folder(id).is_some() {
+            let state = crate::mod_external::call_process(id, "state", serde_json::Value::Null);
+            if let Some(Ok(state)) = state {
+                return ok_response(
+                    StatusCode(200),
+                    &serde_json::json!({
+                        "id": id, "enabled": true, "state": state
+                    })
+                    .to_string(),
+                );
+            }
+            return json_error(
+                StatusCode(503),
+                "state_unavailable",
+                format!("Mod {id} 当前无状态"),
+            );
+        }
         return json_error(StatusCode(404), "not_found", format!("Mod {id} 不在注册表"));
     }
     let enabled = registry.is_enabled(id);
@@ -644,6 +777,30 @@ fn handle_mod_state_get(ctx: &ServerContext, id: &str) -> Response<Cursor<Vec<u8
             format!("Mod {id} 运行态当前不可读（未启用 / 未实现 state_json / worker 正忙）"),
         ),
     }
+}
+
+fn installed_process_folder(id: &str) -> Option<PathBuf> {
+    let root = crate::host_layout::current_mods_scan_roots()
+        .into_iter()
+        .next()?;
+    crate::mod_external::installed_package_dir(&root, id).ok()
+}
+
+fn installed_settings(folder: &std::path::Path) -> Option<ModSettingsSpec> {
+    use std::io::Read;
+    let path = folder.join("settings.json").canonicalize().ok()?;
+    if !path.starts_with(folder.canonicalize().ok()?) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(128 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let spec: ModSettingsSpec = serde_json::from_slice(&bytes).ok()?;
+    spec.validate().ok()?;
+    Some(spec)
 }
 
 /// `GET /api/v1/mods/discovered`：工作目录 `mods/` 的只读清单预检（0.3.12）。
@@ -754,7 +911,33 @@ fn discovered_select_with_root(
         };
         return uninstall_discovered(ctx, &mods_root, id);
     }
-    let Some(enabled) = parsed.get("enabled").and_then(serde_json::Value::as_array) else {
+    let toggle = parsed.get("toggle").and_then(|value| {
+        Some((
+            value["id"].as_str()?,
+            value["enabled"].as_bool()?,
+            value["restart"] == true,
+        ))
+    });
+    let existing;
+    let enabled = if let Some((id, enabled, _)) = toggle {
+        if crate::mod_external::installed_package_dir(&mods_root, id).is_err() {
+            return json_error(StatusCode(404), "not_found", format!("Mod {id} 未安装"));
+        }
+        existing = lock_registry(ctx).manifest_value();
+        let mut selected: Vec<_> = existing["mods"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, value)| key.as_str() != id && value["enabled"] == true)
+            .map(|(key, _)| serde_json::json!(key))
+            .collect();
+        if enabled {
+            selected.push(serde_json::json!(id));
+        }
+        selected
+    } else if let Some(enabled) = parsed.get("enabled").and_then(serde_json::Value::as_array) {
+        enabled.clone()
+    } else {
         return json_error(
             StatusCode(400),
             "bad_request",
@@ -762,7 +945,7 @@ fn discovered_select_with_root(
         );
     };
     let mut selected: Vec<String> = Vec::with_capacity(enabled.len());
-    for item in enabled {
+    for item in &enabled {
         let Some(id) = item.as_str() else {
             return json_error(
                 StatusCode(400),
@@ -833,7 +1016,27 @@ fn discovered_select_with_root(
     };
 
     // 启动失败只进 failed；勾选已经落盘，HTTP 仍是 200。
+    if let Some((id, _, true)) = toggle {
+        crate::mod_external::stop_installed(id);
+    }
     let mut report = reconcile_discovered(ctx, &rows, &selected);
+    if let Some((id, true, _)) = toggle
+        && let Some(failure) = report.failed.iter().find(|failure| failure.id == id)
+    {
+        let restored: Vec<_> = selected
+            .iter()
+            .filter(|selected| selected.as_str() != id)
+            .cloned()
+            .collect();
+        if let Err(error) = lock_registry(ctx).persist_folder_selection(&selectable, &restored) {
+            return json_error(
+                StatusCode(409),
+                "start_failed",
+                format!("{}；恢复启用状态失败：{error}", failure.reason),
+            );
+        }
+        return json_error(StatusCode(409), "start_failed", failure.reason.clone());
+    }
     if let Some(id) = installed_id
         && let Some(failure) = report.failed.iter_mut().find(|failure| failure.id == id)
     {
@@ -858,6 +1061,7 @@ fn discovered_select_with_root(
         "selectable": selectable.len(),
         "started": report.started,
         "stopped": report.stopped,
+        "enabled": toggle.map(|(_, enabled, _)| enabled),
         "failed": failed,
     })
     .to_string();

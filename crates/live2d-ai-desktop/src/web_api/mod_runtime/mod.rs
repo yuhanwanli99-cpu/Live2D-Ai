@@ -39,7 +39,7 @@ mod ws;
 
 #[cfg(test)]
 pub(crate) use caps::Capabilities;
-pub(crate) use http::{handle_http, handle_status, is_http_path};
+pub(crate) use http::{bearer_token, handle_http, handle_status, is_http_path};
 pub(crate) use registry::RuntimeRegistry;
 pub(crate) use wiring::install_web_capabilities;
 pub(crate) use ws::{WS_PATH, handle_events_ws};

@@ -44,6 +44,8 @@ pub mod descriptor;
 pub mod error;
 pub mod factory;
 pub mod frontend;
+#[cfg(feature = "process")]
+pub mod process;
 pub mod readiness;
 pub mod registry;
 pub mod services;

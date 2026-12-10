@@ -244,10 +244,34 @@ class FunctionPackageInstaller {
 
   /// 从用户明确选中的解压目录安装。只提交这一份功能包。
   Future<FunctionPackageInstallResult> installDirectory(
-    String directory,
-  ) async {
-    if (!Directory(directory).isAbsolute || manifestId(directory) == null) {
+    String directory, {
+    bool enable = true,
+  }) async {
+    final String? id = Directory(directory).isAbsolute ? manifestId(directory) : null;
+    if (id == null) {
       return _failedBeforeStart('请选择包含有效 mod.toml 的功能包目录');
+    }
+    if (!enable) {
+      final List<InstalledFunctionPackage> before = await _discover();
+      if (before.any((InstalledFunctionPackage pkg) => pkg.id == id)) {
+        return _failedBeforeStart('功能包 $id 已安装');
+      }
+      await _select(
+        enabled: <String>[
+          for (final InstalledFunctionPackage pkg in before)
+            if (pkg.enabled) pkg.id,
+        ],
+        install: directory,
+      );
+      final bool installed = (await _discover()).any(
+        (InstalledFunctionPackage pkg) => pkg.id == id && !pkg.enabled,
+      );
+      return installed
+          ? FunctionPackageInstallResult(
+              installed: <String>[id],
+              message: '已安装 $id。可先在设置中填写配置，再启用。',
+            )
+          : _failedBeforeStart('宿主未确认安装');
     }
     return _installDirectories(<String>[directory]);
   }
