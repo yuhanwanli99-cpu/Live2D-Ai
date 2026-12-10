@@ -320,6 +320,7 @@ def transcribe_cmd(command: str, audio_path: str, timeout: float) -> str:
             text=True,
             timeout=timeout,
             check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
     except FileNotFoundError as exc:
         # 可执行文件不存在 = 依赖错（不是转写错）。

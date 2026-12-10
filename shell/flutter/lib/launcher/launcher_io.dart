@@ -27,9 +27,10 @@ LauncherController buildDesktopController({
   final locator = SiblingHostLocator(findExe);
   final String? exe = locator.findExeSync();
   final int? configuredPort =
-      requestedPort ?? int.tryParse(Platform.environment['LIVE2D_AI_PORT'] ?? '');
-  final int port = configuredPort != null &&
-          configuredPort > 0 && configuredPort <= 65535
+      requestedPort ??
+      int.tryParse(Platform.environment['LIVE2D_AI_PORT'] ?? '');
+  final int port =
+      configuredPort != null && configuredPort > 0 && configuredPort <= 65535
       ? configuredPort
       : defaultHostPort;
   final bool injected = probe != null || processes != null;
@@ -40,16 +41,22 @@ LauncherController buildDesktopController({
           env: Platform.environment,
           writable: directoryIsWritable,
         );
-  final File? instanceFile = dir == null
+  final key = exe == null ? null : installationInstanceKey(exe, port);
+  final File? instanceFile = dir == null || key == null
       ? null
-      : File(port == defaultHostPort
-          ? instanceFilePath(dir)
-          : '$dir/launcher-host-$port.json');
+      : File('$dir/launcher-host-$key.json');
   final InstanceStore store = injected
       ? MemoryInstanceStore()
       : instanceFile == null
-          ? UnavailableInstanceStore()
-          : FileInstanceStore(instanceFile);
+      ? UnavailableInstanceStore()
+      : FileInstanceStore(
+          instanceFile,
+          legacy: File(
+            port == defaultHostPort
+                ? instanceFilePath(dir!)
+                : '$dir/launcher-host-$port.json',
+          ),
+        );
   FunctionPackageInstaller? createInstaller(int port) {
     final String? directory = FunctionPackageInstaller.exeDir();
     return directory == null
@@ -64,8 +71,11 @@ LauncherController buildDesktopController({
     pause: () => Future<void>.delayed(pollGap),
     withStartupLock: instanceFile == null || exe == null
         ? null
-        : (action) => _withStartupLock(instanceFile.parent, exe, port, action),
+        : (action) =>
+              _withStartupLock(File("${instanceFile.path}.lock"), action),
     findListeningHost: injected ? null : _findListeningHost,
+    processBirth: injected || !Platform.isWindows ? null : WindowsProcess.birth,
+    readLaunchId: injected ? null : _readLaunchId,
     processes: processes ?? DesktopHostProcess(),
     ready: probe ?? HttpReadyProbe(),
     occupants: LoopbackOccupantLookup(),
@@ -108,7 +118,8 @@ Future<int?> ensureHostListening(
     requestedPort: port,
     probe: probe,
     processes: processes,
-    findExe: findExe ??
+    findExe:
+        findExe ??
         (Platform.environment['LIVE2D_AI_HOST'] == null
             ? null
             : () => Platform.environment['LIVE2D_AI_HOST']),
@@ -130,19 +141,35 @@ Future<int?> _findListeningHost(int port, String exe) async {
   return path != null && sameProcessPath(path, exe) ? hit.pid : null;
 }
 
-Future<void> _withStartupLock(
-  Directory config,
-  String exe,
-  int port,
-  Future<void> Function() action,
-) async {
-  final executable = await File(exe).resolveSymbolicLinks();
-  final normalized = executable.replaceAll('\\', '/').toLowerCase();
-  var key = 0x811c9dc5;
-  for (final unit in normalized.codeUnits) {
-    key = ((key ^ unit) * 0x01000193) & 0xffffffff;
+Future<String?> _readLaunchId(int port, int pid) async {
+  final client = http.Client();
+  try {
+    final response = await client
+        .get(Uri.http('127.0.0.1:$port', '/api/v1/app/status'))
+        .timeout(const Duration(seconds: 2));
+    final body = jsonDecode(response.body);
+    if (response.statusCode == 200 && body is Map && body['pid'] == pid) {
+      final id = body['launch_id'];
+      if (id is String && id.isNotEmpty) return id;
+    }
+  } catch (_) {
+    // 旧宿主没有启动标识。仍可通过进程时间和监听者核验。
+  } finally {
+    client.close();
   }
-  final file = File('${config.path}/launcher-start-$key-$port.lock');
+  return null;
+}
+
+String installationInstanceKey(String exe, int port) {
+  final normalized = normalizedProcessPath(exe);
+  var key = 0xcbf29ce484222325;
+  for (final unit in normalized.codeUnits) {
+    key = (key ^ unit) * 0x100000001b3;
+  }
+  return '${key.toRadixString(16)}-$port';
+}
+
+Future<void> _withStartupLock(File file, Future<void> Function() action) async {
   final handle = await file.open(mode: FileMode.append);
   try {
     await handle.lock(FileLock.blockingExclusive, 0, 1);
@@ -195,40 +222,45 @@ class SiblingHostLocator implements HostLocator {
 
   String? findExeSync() {
     final find = findOverride;
-    if (find != null) return find();
+    if (find != null) {
+      final path = find();
+      return path == null ? null : _canonicalExe(path);
+    }
     final String? dir = parentDir(Platform.resolvedExecutable);
     if (dir == null) return null;
     final String name = Platform.isWindows
         ? 'live2d-ai-desktop.exe'
         : 'live2d-ai-desktop';
     final String candidate = _join(dir, name);
-    if (File(candidate).existsSync()) return candidate;
+    if (File(candidate).existsSync()) return _canonicalExe(candidate);
     return null;
   }
 }
 
-class FileInstanceStore implements InstanceStore {
-  FileInstanceStore(this.file);
+String _canonicalExe(String path) {
+  final file = File(path);
+  return file.existsSync() ? file.resolveSymbolicLinksSync() : path;
+}
+
+class FileInstanceStore extends InstanceStore {
+  FileInstanceStore(this.file, {this.legacy});
 
   final File file;
+  final File? legacy;
 
   @override
-  Future<void> clear() async {
-    if (await file.exists()) {
-      await file.delete();
-    }
+  Future<void> delete() async {
+    if (await file.exists()) await file.delete();
   }
 
   @override
   Future<InstanceRecord?> read() async {
-    if (!await file.exists()) return null;
     try {
-      final InstanceRecord? record = InstanceRecord.tryParse(
-        await file.readAsString(),
-      );
-      if (record == null) await clear();
-      return record;
-    } catch (_) {
+      final source = await file.exists() ? file : legacy;
+      return source == null
+          ? null
+          : InstanceRecord.tryParse(await source.readAsString());
+    } on FileSystemException {
       return null;
     }
   }
@@ -236,7 +268,13 @@ class FileInstanceStore implements InstanceStore {
   @override
   Future<void> write(InstanceRecord record) async {
     await file.parent.create(recursive: true);
-    await file.writeAsString(record.encode(), flush: true);
+    final temporary = File('${file.path}.$pid.tmp');
+    try {
+      await temporary.writeAsString(record.encode(), flush: true);
+      await temporary.rename(file.path);
+    } finally {
+      if (await temporary.exists()) await temporary.delete();
+    }
   }
 }
 
@@ -262,15 +300,17 @@ class HttpReadyProbe implements ReadyProbe {
 /// 父进程退出后宿主还在，stderr 仍能读到绑定失败。
 class DesktopHostProcess implements HostProcessPort, OwnedHostStop {
   @override
-  Future<bool> requestStop(int port, int pid) async {
+  Future<bool> requestStop(int port, int pid, String? launchId) async {
     final origin = 'http://127.0.0.1:$port';
     final client = http.Client();
     try {
-      final response = await client.post(
-        Uri.parse('$origin/api/v1/app/stop'),
-        headers: {'Origin': origin, 'Content-Type': 'application/json'},
-        body: jsonEncode({'pid': pid}),
-      ).timeout(const Duration(seconds: 2));
+      final response = await client
+          .post(
+            Uri.parse('$origin/api/v1/app/stop'),
+            headers: {'Origin': origin, 'Content-Type': 'application/json'},
+            body: jsonEncode({'pid': pid, 'launch_id': launchId}),
+          )
+          .timeout(const Duration(seconds: 2));
       return response.statusCode == 200;
     } catch (_) {
       return false;
@@ -278,20 +318,27 @@ class DesktopHostProcess implements HostProcessPort, OwnedHostStop {
       client.close();
     }
   }
+
   @override
   Future<bool> isAlive(int pid) async =>
       Platform.isWindows && WindowsProcess.isAlive(pid);
 
   @override
   Future<bool> owns(int pid, String exePath) async {
-    final String? actual = Platform.isWindows ? WindowsProcess.imagePath(pid) : null;
+    final String? actual = Platform.isWindows
+        ? WindowsProcess.imagePath(pid)
+        : null;
     return actual != null && sameProcessPath(actual, exePath);
   }
 
   @override
-  Future<void> stopOwned(int pid, String exePath) async {
+  Future<void> stopOwned(int pid, String exePath, int? birth) async {
     if (!Platform.isWindows ||
-        !WindowsProcess.stopOwned(pid, (actual) => sameProcessPath(actual, exePath))) {
+        !WindowsProcess.stopOwned(
+          pid,
+          birth,
+          (actual) => sameProcessPath(actual, exePath),
+        )) {
       throw StateError('无法核对并结束宿主进程 $pid');
     }
   }
@@ -304,10 +351,11 @@ class DesktopHostProcess implements HostProcessPort, OwnedHostStop {
     final String? work = parentDir(exePath);
     // 桌面产品没有浏览器播放器：宿主必须自己用 cpal 出声，口型 RMS 才来自
     // 同一路播放时钟（web 端由浏览器播放 + 浏览器 RMS，这条不适用）。
+    final launchId = '$pid-${DateTime.now().microsecondsSinceEpoch}';
     final Map<String, String> environment = <String, String>{
       ...Platform.environment,
       'LIVE2D_AI_WEB_AUDIO': 'server',
-      'LIVE2D_AI_LAUNCH_ID': '$pid-${DateTime.now().microsecondsSinceEpoch}',
+      'LIVE2D_AI_LAUNCH_ID': launchId,
     };
     final Process process = await Process.start(
       exePath,
@@ -316,13 +364,17 @@ class DesktopHostProcess implements HostProcessPort, OwnedHostStop {
       environment: environment,
       mode: ProcessStartMode.detachedWithStdio,
     );
-    await process.stdin.close();
+    process.stdin.close().ignore();
     final _OutputTail buffer = _OutputTail();
     _collect(process.stdout, buffer);
     _collect(process.stderr, buffer);
-    final handle = Platform.isWindows ? WindowsProcess.openForExitCode(process.pid) : 0;
+    final handle = Platform.isWindows
+        ? WindowsProcess.openForExitCode(process.pid)
+        : 0;
     return StartedHost(
       pid: process.pid,
+      birth: Platform.isWindows ? WindowsProcess.birth(process.pid) : null,
+      launchId: launchId,
       exePath: exePath,
       output: () {
         final code = WindowsProcess.exitCode(handle);
@@ -409,7 +461,9 @@ bool directoryIsWritable(String dir) {
     if (!directory.existsSync()) {
       directory.createSync(recursive: true);
     }
-    final File probe = File(_join(dir, '.live2d-ai-write-probe-$pid-${_probeSequence++}'));
+    final File probe = File(
+      _join(dir, '.live2d-ai-write-probe-$pid-${_probeSequence++}'),
+    );
     probe.writeAsStringSync('ok', flush: true);
     probe.deleteSync();
     return true;

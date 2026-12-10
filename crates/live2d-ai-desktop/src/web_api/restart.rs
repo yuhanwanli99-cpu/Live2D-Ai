@@ -21,6 +21,7 @@
 //! - 替身拿端口：父进程要等自己 `exit` 才释放，所以给替身带上
 //!   [`RESTART_WAIT_ENV`]，`start_server` 据此在启动时**重试绑定**。
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -32,6 +33,29 @@ use std::time::Duration;
 /// 无限自我复制。这不是假想：第一版就踩了，跑 `cargo test --workspace` 时
 /// 看见同一个测试二进制被反复拉起。
 static ARMED: AtomicBool = AtomicBool::new(false);
+
+#[derive(PartialEq)]
+enum ExitIntent {
+    Running,
+    Stopping,
+    Replacing,
+}
+
+static EXIT_INTENT: Mutex<ExitIntent> = Mutex::new(ExitIntent::Running);
+
+/// 关闭先到时阻止排队的重启；替身已创建时让启动器等替身接过端口。
+pub(super) fn request_stop() -> bool {
+    !is_armed() || claim_stop(&EXIT_INTENT)
+}
+
+fn claim_stop(intent: &Mutex<ExitIntent>) -> bool {
+    let mut intent = intent.lock().unwrap_or_else(|error| error.into_inner());
+    if *intent == ExitIntent::Replacing {
+        return false;
+    }
+    *intent = ExitIntent::Stopping;
+    true
+}
 
 /// 打开自重启（只在真服务进程启动路径上调一次）。
 pub fn arm() {
@@ -83,8 +107,16 @@ pub fn spawn_replacement_after(delay: Duration, before_exit: impl FnOnce() + Sen
                 cmd.current_dir(dir);
             }
             cmd.env(RESTART_WAIT_ENV, RESTART_WAIT_MS.to_string());
+            let mut intent = EXIT_INTENT
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if *intent != ExitIntent::Running {
+                return;
+            }
             match cmd.spawn() {
                 Ok(child) => {
+                    *intent = ExitIntent::Replacing;
+                    drop(intent);
                     tracing::info!(pid = child.id(), "自重启：替身已起，本进程退出");
                     // 先停干净 Mod 子进程（不留孤儿、不让新进程抢端口），
                     // 再退出——`exit` 不跑析构，这一步不能省。
@@ -98,5 +130,22 @@ pub fn spawn_replacement_after(delay: Duration, before_exit: impl FnOnce() + Sen
         });
     if spawned.is_err() {
         tracing::error!("自重启放弃：起不了后台线程，旧进程继续服务");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_blocks_pending_restart_but_defers_to_an_existing_replacement() {
+        let running = Mutex::new(ExitIntent::Running);
+        assert!(claim_stop(&running));
+        assert!(*running.lock().unwrap() == ExitIntent::Stopping);
+        assert!(claim_stop(&running));
+
+        let replacing = Mutex::new(ExitIntent::Replacing);
+        assert!(!claim_stop(&replacing));
+        assert!(*replacing.lock().unwrap() == ExitIntent::Replacing);
     }
 }

@@ -2489,7 +2489,7 @@ localStorage（常见配额 5 MB / 源）。所以：
 | `POST /api/v1/settings/test/tts` | 同上（`voice` 回显） | |
 | `POST /api/v1/chat` | `{accepted, epoch, pending_cleared}` | 400 `invalid_payload` / 429 `busy` / 503 `no_supervisor` |
 | `POST /api/v1/chat/stop` | `{accepted:true}` | 幂等 |
-| `GET /api/v1/app/status` | `{started_at, uptime_s, config_path, active_model_id, audio:{backend,available,sample_rate,channels}, llm:{...}, tts:{...}, dev_mode, current_epoch}` | `audio` 是**占位常量**，不要展示 |
+| `GET /api/v1/app/status` | `{started_at, uptime_s, config_path, log_dir, launch_id, active_model_id, audio:{backend,available,sample_rate,channels}, llm:{...}, tts:{...}, dev_mode, current_epoch}` | `audio` 是**占位常量**，不要展示 |
 | `GET /api/v1/app/capabilities` | `{app, version, schema_version, actions[6], action_sources[3], strength_levels[1,2,3], model_upload_supported, script_invoke_supported, runtime_ws, state_ws, ws_protocol_version}` | 按钮由它驱动显隐 |
 | `GET /api/v1/commands` | `{commands:[{id,name,description,params_schema,allowed_sources,kind,target_action,step_count}]}` | `kind` 恒 `single` |
 | `POST /api/v1/commands/{id}/invoke` | `{accepted, epoch, command_id, kind, steps, action}` | body `{"strength":1\|2\|3}`；恒 `user_command`（优先级 100） |

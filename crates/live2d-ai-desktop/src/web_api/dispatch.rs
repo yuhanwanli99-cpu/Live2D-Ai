@@ -95,13 +95,22 @@ pub fn dispatch_with_security(
             handle_status(&ctx.status_ctx, active.id, active.url, ctx.security.port)
         }
         RouteId::AppStop => {
-            let expected = serde_json::from_str::<serde_json::Value>(body_str)
-                .ok()
-                .and_then(|request| request["pid"].as_u64());
-            if expected != Some(u64::from(std::process::id())) {
+            let request = serde_json::from_str::<serde_json::Value>(body_str).unwrap_or_default();
+            let launch_id = std::env::var("LIVE2D_AI_LAUNCH_ID").ok();
+            if request["pid"].as_u64() != Some(u64::from(std::process::id()))
+                || request["launch_id"]
+                    .as_str()
+                    .is_some_and(|expected| launch_id.as_deref() != Some(expected))
+            {
                 return super::app_routes::json_response(
                     tiny_http::StatusCode(409),
                     &serde_json::json!({"error": "宿主 PID 已变化"}),
+                );
+            }
+            if !super::restart::request_stop() {
+                return super::app_routes::json_response(
+                    tiny_http::StatusCode(409),
+                    &serde_json::json!({"error": "替身宿主正在接管端口"}),
                 );
             }
             ctx.begin_shutdown();

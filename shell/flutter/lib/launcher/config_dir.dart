@@ -71,8 +71,9 @@ bool isAbsoluteAnchor(String path) {
 String? parentDir(String path) {
   final String text = path.replaceAll('\\', '/');
   final int slash = text.lastIndexOf('/');
-  if (slash <= 0) return null;
-  return text.substring(0, slash);
+  if (slash < 0) return null;
+  final root = slash == 0 || (slash == 2 && text[1] == ':');
+  return text.substring(0, root ? slash + 1 : slash);
 }
 
 String? _envDir(Map<String, String> env, String key) {
@@ -81,4 +82,23 @@ String? _envDir(Map<String, String> env, String key) {
   final String path = value.replaceAll('\\', '/');
   if (!isAbsoluteAnchor(path)) return null;
   return path;
+}
+
+/// 与宿主离线选日志目录的顺序一致。
+String? chooseLogDir({
+  required String? exePath,
+  required Map<String, String> env,
+}) {
+  final xdg = _envDir(env, 'XDG_DATA_HOME');
+  if (xdg != null) return '$xdg/live2d-ai/logs';
+  final home = _envDir(env, 'HOME');
+  if (home != null) return '$home/.local/share/live2d-ai/logs';
+  if (exePath != null && !isWslNetworkPath(exePath)) {
+    final dir = parentDir(exePath);
+    if (dir != null && isAbsoluteAnchor(dir)) {
+      return dir.endsWith('/') ? '${dir}logs' : '$dir/logs';
+    }
+  }
+  final local = _envDir(env, 'LOCALAPPDATA');
+  return local == null ? null : '$local/live2d-ai/logs';
 }

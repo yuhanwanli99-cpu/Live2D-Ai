@@ -29,6 +29,8 @@ class LauncherController {
     this.functionPackageInstaller,
     this.withStartupLock,
     this.findListeningHost,
+    this.processBirth,
+    this.readLaunchId,
     DateTime Function()? now,
   }) : now = now ?? DateTime.now;
 
@@ -43,7 +45,13 @@ class LauncherController {
   final Future<void> Function()? openSession;
   final Future<void> Function(Future<void> Function())? withStartupLock;
   final Future<int?> Function(int port, String exe)? findListeningHost;
-  int? startedPid;
+  final int? Function(int pid)? processBirth;
+  final Future<String?> Function(int port, int pid)? readLaunchId;
+  Future<void>? _startingTask;
+  InstanceRecord? _created;
+  InstanceRecord? _selected;
+
+  int? get startedPid => _created?.pid;
 
   /// M5：安装发布包自带的功能包（启动器「安装功能包」按钮）。
   final Future<String> Function()? installPackages;
@@ -137,7 +145,27 @@ class LauncherController {
     if (_op) return;
     _op = true;
     try {
-      await _refreshBody();
+      await _locked(() async {
+        final exe = await locator.findExe();
+        final record = exe == null ? null : await _currentRecord(exe);
+        if (record != null && await _isReady(record)) {
+          _emit(_readyFrom(record, '已接回正在运行的宿主'));
+          return;
+        }
+        final occupant = await occupants.describe(port);
+        _emit(
+          occupant == null
+              ? const LauncherSnapshot.notRunning()
+              : record != null
+              ? LauncherSnapshot(
+                  phase: LauncherPhase.failed,
+                  port: port,
+                  exePath: exe,
+                  message: '宿主未响应。请重试连接。',
+                )
+              : _busy(occupant),
+        );
+      });
     } finally {
       _op = false;
       _emit(snapshot);
@@ -146,155 +174,137 @@ class LauncherController {
 
   Future<void> start() async {
     if (_op || snapshot.phase == LauncherPhase.starting) return;
-    if (snapshot.phase == LauncherPhase.ready) return;
     _op = true;
-    final int generation = _generation;
     try {
-      await _startBody(generation);
+      await _startBody(_generation);
     } finally {
       _op = false;
+      _emit(snapshot);
     }
   }
 
-  /// 只结束记录里的那一份，并且先核对 pid 现在还是不是同一个 exe。
-  ///
-  /// 过期记录里的 pid 可能已经被别的程序复用；这时清掉记录，不结束别人。
-  Future<void> stop() async {
-    _generation += 1;
-    final int generation = _generation;
-    final InstanceRecord? record = await store.read();
-    final String? exePath = snapshot.exePath ?? record?.exePath;
-    final int watchedPort = snapshot.port ?? record?.port ?? port;
-    final int? replacement = exePath == null
-        ? null
-        : await findListeningHost?.call(watchedPort, exePath);
-    final int? pid = replacement ?? snapshot.pid ?? record?.pid;
-    if (pid == null) {
-      await store.clear();
-      _emit(const LauncherSnapshot.notRunning());
-      return;
-    }
-    if (exePath == null || !await processes.owns(pid, exePath)) {
-      await store.clear();
-      if (_generation != generation) return;
-      _emit(
-        const LauncherSnapshot(
-          phase: LauncherPhase.idle,
-          message: '记录的宿主已不在，未结束其他进程',
-        ),
-      );
-      return;
-    }
+  Future<void> close() => _stop(onlyCreated: true);
+
+  Future<void> stop() => _stop(onlyCreated: false);
+
+  Future<void> _stop({required bool onlyCreated}) async {
+    ++_generation;
+    final requested = _selected;
     try {
-      final process = processes;
-      if (process is OwnedHostStop &&
-          await (process as OwnedHostStop).requestStop(watchedPort, pid)) {
-        final deadline = now().add(const Duration(seconds: 5));
-        while (await processes.owns(pid, exePath) && now().isBefore(deadline)) {
-          await pause();
+      await _startingTask;
+    } catch (_) {
+      // 启动错误已经由启动界面显示；退出仍需回收已经创建的进程。
+    }
+    await _locked(() async {
+      final exe = await locator.findExe();
+      final target = onlyCreated ? _created : requested;
+      if (exe == null || (onlyCreated && target == null)) return;
+      try {
+        final current = await _currentRecord(exe);
+        final record = target == null
+            ? current
+            : current != null && _sameLaunch(target, current)
+            ? current
+            : await _owns(target)
+            ? target
+            : await _successor(exe, target) ?? target;
+        if (record == null ||
+            !await _owns(record) ||
+            (target == null && !await _listenerMatches(record))) {
+          if (record != null && !await _owns(record)) {
+            await store.clearIf(record);
+          }
+          if (onlyCreated) _created = null;
+          _selected = null;
+          _emit(
+            const LauncherSnapshot(
+              phase: LauncherPhase.idle,
+              message: '记录的宿主已不在，未结束其他进程',
+            ),
+          );
+          return;
         }
+        final process = processes;
+        final graceful =
+            process is OwnedHostStop &&
+            await _listenerMatches(record) &&
+            await (process as OwnedHostStop).requestStop(
+              port,
+              record.pid,
+              record.launchId,
+            );
+        if (graceful) {
+          await _waitForExit(record);
+        }
+        await _terminate(record);
+        await store.clearIf(record);
+        if (!graceful) {
+          final successor = await _successor(exe, record);
+          if (successor != null) {
+            await _terminate(successor);
+            await store.clearIf(successor);
+          }
+        }
+        if (_created != null && _sameLaunch(_created!, record)) _created = null;
+        _selected = null;
+        final occupant = await occupants.describe(port);
+        _emit(
+          occupant == null
+              ? const LauncherSnapshot.notRunning()
+              : _busy(occupant),
+        );
+      } catch (error) {
+        _emit(
+          LauncherSnapshot(
+            phase: LauncherPhase.failed,
+            pid: target?.pid,
+            port: port,
+            exePath: exe,
+            message: '停止失败：$error',
+          ),
+        );
       }
-      await _stopOwned(pid, exePath);
-    } catch (error) {
-      if (_generation != generation) return;
-      _emit(
-        LauncherSnapshot(
-          phase: LauncherPhase.failed,
-          pid: pid,
-          port: snapshot.port ?? port,
-          exePath: snapshot.exePath,
-          message: '停止失败：$error',
-        ),
-      );
-      return;
-    }
-    final DateTime deadline = now().add(const Duration(seconds: 5));
-    while (await processes.isAlive(pid) && now().isBefore(deadline)) {
-      await pause();
-    }
-    if (_generation != generation) return;
-    if (await processes.isAlive(pid)) {
-      _emit(
-        LauncherSnapshot(
-          phase: LauncherPhase.failed,
-          pid: pid,
-          port: snapshot.port ?? port,
-          exePath: snapshot.exePath,
-          message: '停止失败，进程仍在',
-        ),
-      );
-      return;
-    }
-    await store.clear();
-    final int watched = snapshot.port ?? port;
-    final String? occupant = await occupants.describe(watched);
-    if (_generation != generation) return;
-    if (occupant != null) {
-      _emit(
-        LauncherSnapshot(
-          phase: LauncherPhase.portBusy,
-          port: watched,
-          message: '进程已退出，但端口仍被占用。$occupant',
-        ),
-      );
-    } else {
-      _emit(const LauncherSnapshot.notRunning());
-    }
+    });
   }
 
-  Future<void> _refreshBody() async {
-    final int generation = _generation;
-    final InstanceRecord? record = await _liveRecord();
-    if (_generation != generation) return;
-    if (record == null) {
-      _emit(const LauncherSnapshot.notRunning());
-      return;
-    }
-    if (await ready.isReady(record.port)) {
-      if (_generation != generation) return;
-      _emit(_readyFrom(record, '已接回正在运行的宿主'));
-      return;
-    }
-    _emit(_startingFrom(record, '正在接回已有宿主'));
-    final LauncherSnapshot next = await _waitReady(
-      StartedHost.fromRecord(record),
-      record.port,
-      generation: generation,
-      stopOnTimeout: false,
-    );
-    if (_generation == generation) _emit(next);
+  bool _sameLaunch(InstanceRecord first, InstanceRecord second) =>
+      first.sameInstance(second) ||
+      first.launchId != null && first.launchId == second.launchId;
+
+  Future<InstanceRecord?> _successor(
+    String exe,
+    InstanceRecord previous,
+  ) async {
+    if (previous.launchId == null) return null;
+    final deadline = now().add(const Duration(seconds: 4));
+    do {
+      final candidate = await _listeningRecord(exe);
+      if (candidate != null && candidate.launchId != null) {
+        return _sameLaunch(previous, candidate) ? candidate : null;
+      }
+      if (candidate == null && await occupants.describe(port) != null) {
+        return null;
+      }
+      await pause();
+    } while (now().isBefore(deadline));
+    return null;
   }
+
+  Future<void> _locked(Future<void> Function() action) =>
+      withStartupLock?.call(action) ?? action();
 
   Future<void> _startBody(int generation) async {
-    startedPid = null;
-    final lock = withStartupLock;
-    if (lock == null) {
-      await _startLocked(generation);
-    } else {
-      await lock(() => _startLocked(generation));
+    final task = _locked(() => _startLocked(generation));
+    _startingTask = task;
+    try {
+      await task;
+    } finally {
+      _startingTask = null;
     }
   }
 
   Future<void> _startLocked(int generation) async {
     if (_generation != generation) return;
-    final InstanceRecord? record = await _liveRecord();
-    if (record != null) {
-      if (await ready.isReady(record.port)) {
-        if (_generation != generation) return;
-        _emit(_readyFrom(record, '已接回正在运行的宿主'));
-        return;
-      }
-      _emit(_startingFrom(record, '正在接回已有宿主'));
-      final LauncherSnapshot next = await _waitReady(
-        StartedHost.fromRecord(record),
-        record.port,
-        generation: generation,
-        stopOnTimeout: false,
-      );
-      if (_generation == generation) _emit(next);
-      return;
-    }
-
     final String? exe = await locator.findExe();
     if (_generation != generation) return;
     if (exe == null) {
@@ -306,26 +316,39 @@ class LauncherController {
       );
       return;
     }
-
-    final String? occupant = await occupants.describe(port);
+    final previous = await store.read();
+    var record = await _currentRecord(exe);
+    if (record == null &&
+        previous != null &&
+        previous.port == port &&
+        sameProcessPath(previous.exePath, exe)) {
+      record = await _successor(exe, previous);
+      if (record != null && _generation == generation) {
+        await store.write(record);
+      }
+    }
+    if (_generation != generation) return;
+    if (record != null) {
+      _emit(_startingFrom(record, '正在接回已有宿主'));
+      final next = await _waitReady(
+        StartedHost.fromRecord(record),
+        record,
+        generation: generation,
+        stopOnTimeout: false,
+      );
+      if (_generation == generation) {
+        _emit(
+          next.phase == LauncherPhase.ready
+              ? _readyFrom(record, '已接回正在运行的宿主')
+              : next,
+        );
+      }
+      return;
+    }
+    final occupant = await occupants.describe(port);
     if (_generation != generation) return;
     if (occupant != null) {
-      final int? listener = await findListeningHost?.call(port, exe);
-      if (_generation != generation) return;
-      if (listener != null && await ready.isReady(port)) {
-        if (_generation != generation) return;
-        final adopted = InstanceRecord(pid: listener, port: port, exePath: exe);
-        await store.write(adopted);
-        _emit(_readyFrom(adopted, '已接回正在运行的宿主'));
-        return;
-      }
-      _emit(
-        LauncherSnapshot(
-          phase: LauncherPhase.portBusy,
-          port: port,
-          message: '$occupant。请释放端口，或用 --port 指定其他端口。',
-        ),
-      );
+      _emit(_busy(occupant));
       return;
     }
 
@@ -352,21 +375,20 @@ class LauncherController {
       );
       return;
     }
+    final started = InstanceRecord(
+      pid: host.pid,
+      port: port,
+      exePath: exe,
+      birth: host.birth,
+      launchId: host.launchId,
+    );
+    _created = started;
     try {
-      if (_generation != generation) {
-        await _stopQuiet(host);
-        await store.clear();
-        return;
-      }
-      final InstanceRecord started = InstanceRecord(
-        pid: host.pid,
-        port: port,
-        exePath: exe,
-      );
+      if (_generation != generation) return;
       try {
         await store.write(started);
       } catch (error) {
-        await _stopQuiet(host);
+        await _terminate(started);
         if (_generation != generation) return;
         _emit(
           LauncherSnapshot(
@@ -378,37 +400,48 @@ class LauncherController {
         );
         return;
       }
+      if (_generation != generation) return;
       _emit(_startingFrom(started, '正在启动宿主'));
-      final LauncherSnapshot next = await _waitReady(
+      final next = await _waitReady(
         host,
-        port,
+        started,
         generation: generation,
         stopOnTimeout: true,
       );
       if (_generation == generation) {
-        if (next.phase == LauncherPhase.ready) startedPid = host.pid;
+        if (next.phase == LauncherPhase.ready) {
+          _selected = started;
+        } else {
+          _created = null;
+        }
         _emit(next);
       }
     } finally {
-      host.release?.call();
+      try {
+        if (_generation != generation) {
+          await _terminate(started);
+          await store.clearIf(started);
+          _created = null;
+        }
+      } finally {
+        host.release?.call();
+      }
     }
   }
 
   Future<LauncherSnapshot> _waitReady(
     StartedHost host,
-    int watchedPort, {
+    InstanceRecord record, {
     required int generation,
     required bool stopOnTimeout,
   }) async {
+    final watchedPort = record.port;
     final DateTime deadline = now().add(readyTimeout);
     while (true) {
       if (_generation != generation) {
         return const LauncherSnapshot.notRunning();
       }
-      if (await processes.owns(host.pid, host.exePath) &&
-          await ready.isReady(watchedPort) &&
-          (findListeningHost == null ||
-            await findListeningHost!(watchedPort, host.exePath) == host.pid)) {
+      if (await _isReady(record)) {
         if (_generation != generation) {
           return const LauncherSnapshot.notRunning();
         }
@@ -420,16 +453,16 @@ class LauncherController {
           message: '宿主已就绪',
         );
       }
-      if (!await processes.isAlive(host.pid)) {
+      if (!await _owns(record)) {
         if (_generation != generation) {
           return const LauncherSnapshot.notRunning();
         }
-        return _deadSnapshot(host, watchedPort);
+        return _deadSnapshot(host, record);
       }
       if (!now().isBefore(deadline)) {
         if (stopOnTimeout) {
-          await _stopQuiet(host);
-          await store.clear();
+          await _terminate(record);
+          await store.clearIf(record);
           return LauncherSnapshot(
             phase: LauncherPhase.failed,
             port: watchedPort,
@@ -451,9 +484,10 @@ class LauncherController {
 
   Future<LauncherSnapshot> _deadSnapshot(
     StartedHost host,
-    int watchedPort,
+    InstanceRecord record,
   ) async {
-    await store.clear();
+    final watchedPort = record.port;
+    await store.clearIf(record);
     final String tail = outputTail(host.output());
     final String? occupant = await occupants.describe(watchedPort);
     if (looksLikeBindFailure(tail) || occupant != null) {
@@ -474,16 +508,78 @@ class LauncherController {
     );
   }
 
-  /// 记录还在、进程还在、而且确实还是那个 exe 才返回。否则清记录。
-  Future<InstanceRecord?> _liveRecord() async {
-    final InstanceRecord? record = await store.read();
-    if (record == null) return null;
-    if (await processes.owns(record.pid, record.exePath)) return record;
-    await store.clear();
+  Future<bool> _owns(InstanceRecord record) async =>
+      await processes.owns(record.pid, record.exePath) &&
+      (record.birth == null || processBirth?.call(record.pid) == record.birth);
+
+  Future<bool> _listenerMatches(InstanceRecord record) async =>
+      findListeningHost == null ||
+      await findListeningHost!(record.port, record.exePath) == record.pid;
+
+  Future<bool> _isReady(InstanceRecord record) async =>
+      await _owns(record) &&
+      await _listenerMatches(record) &&
+      await ready.isReady(record.port) &&
+      await _listenerMatches(record) &&
+      await _owns(record);
+
+  Future<InstanceRecord?> _listeningRecord(String exe) async {
+    final pid = await findListeningHost?.call(port, exe);
+    if (pid == null) return null;
+    final birth = processBirth?.call(pid);
+    if (processBirth != null && birth == null) return null;
+    final record = InstanceRecord(
+      pid: pid,
+      port: port,
+      exePath: exe,
+      birth: birth,
+      launchId: await readLaunchId?.call(port, pid),
+    );
+    return await _owns(record) && await _listenerMatches(record)
+        ? record
+        : null;
+  }
+
+  /// 旧记录只参与身份核对；迁移时保留共享文件，由各安装分别写新记录。
+  Future<InstanceRecord?> _currentRecord(String exe) async {
+    final record = await store.read();
+    final matches =
+        record != null &&
+        record.port == port &&
+        sameProcessPath(record.exePath, exe);
+    final listener = await _listeningRecord(exe);
+    if (listener != null) {
+      if (matches &&
+          record.pid == listener.pid &&
+          record.birth == listener.birth &&
+          listener.launchId == null) {
+        return record;
+      }
+      if (record == null || !record.sameInstance(listener)) {
+        await store.write(listener);
+      }
+      return listener;
+    }
+    if (!matches) return null;
+    if (await _owns(record)) {
+      if (findListeningHost == null ||
+          record.birth != null && await occupants.describe(port) == null) {
+        return record;
+      }
+    } else {
+      await store.clearIf(record);
+    }
     return null;
   }
 
+  LauncherSnapshot _busy(String occupant) => LauncherSnapshot(
+    phase: LauncherPhase.portBusy,
+    port: port,
+    message: '$occupant。请释放端口，或用 --port 指定其他端口。',
+  );
+
   LauncherSnapshot _readyFrom(InstanceRecord record, String message) {
+    _selected = record;
     return LauncherSnapshot(
       phase: LauncherPhase.ready,
       pid: record.pid,
@@ -503,19 +599,27 @@ class LauncherController {
     );
   }
 
-  Future<void> _stopQuiet(StartedHost host) async {
-    try {
-      await _stopOwned(host.pid, host.exePath);
-    } catch (_) {}
+  Future<void> _waitForExit(InstanceRecord record) async {
+    final deadline = now().add(const Duration(seconds: 5));
+    while (await _owns(record) && now().isBefore(deadline)) {
+      await pause();
+    }
   }
 
-  Future<void> _stopOwned(int pid, String exePath) async {
-    final port = processes;
-    if (port is OwnedHostStop) {
-      await (port as OwnedHostStop).stopOwned(pid, exePath);
-    } else if (await port.owns(pid, exePath)) {
-      await port.stop(pid);
+  Future<void> _terminate(InstanceRecord record) async {
+    if (!await _owns(record)) return;
+    final process = processes;
+    if (process is OwnedHostStop) {
+      await (process as OwnedHostStop).stopOwned(
+        record.pid,
+        record.exePath,
+        record.birth,
+      );
+    } else {
+      await process.stop(record.pid);
     }
+    await _waitForExit(record);
+    if (await _owns(record)) throw StateError('宿主进程仍在运行');
   }
 
   void _emit(LauncherSnapshot next) {

@@ -10,9 +10,13 @@ class StartedHost {
     required this.exePath,
     required this.output,
     this.release,
+    this.birth,
+    this.launchId,
   });
 
   final int pid;
+  final int? birth;
+  final String? launchId;
   final String exePath;
   final String Function() output;
   final void Function()? release;
@@ -21,6 +25,8 @@ class StartedHost {
     return StartedHost(
       pid: record.pid,
       exePath: record.exePath,
+      birth: record.birth,
+      launchId: record.launchId,
       output: () => '',
     );
   }
@@ -39,8 +45,8 @@ abstract class HostProcessPort {
 }
 
 abstract interface class OwnedHostStop {
-  Future<void> stopOwned(int pid, String exePath);
-  Future<bool> requestStop(int port, int pid);
+  Future<void> stopOwned(int pid, String exePath, int? birth);
+  Future<bool> requestStop(int port, int pid, String? launchId);
 }
 
 /// 就绪：现有 `GET /api/v1/app/status` 成功。
@@ -59,7 +65,12 @@ abstract class InstanceStore {
 
   Future<void> write(InstanceRecord record);
 
-  Future<void> clear();
+  Future<void> delete();
+
+  Future<void> clearIf(InstanceRecord expected) async {
+    final current = await read();
+    if (current != null && current.sameInstance(expected)) await delete();
+  }
 }
 
 /// 宿主可执行文件放哪。产品路径是启动器旁边。
@@ -68,11 +79,11 @@ abstract class HostLocator {
 }
 
 /// 内存记录，测试和「配置目录不存在」之外的单测用。
-class MemoryInstanceStore implements InstanceStore {
+class MemoryInstanceStore extends InstanceStore {
   InstanceRecord? record;
 
   @override
-  Future<void> clear() async {
+  Future<void> delete() async {
     record = null;
   }
 
@@ -87,24 +98,27 @@ class MemoryInstanceStore implements InstanceStore {
 
 /// Windows 路径比较：大小写不敏感，分隔符统一，去掉 `\\?\\` 长路径前缀。
 bool sameProcessPath(String actual, String expected) {
-  String fix(String text) {
-    String path = text.trim().replaceAll('\\', '/');
-    if (path.startsWith('//?/')) path = path.substring(4);
-    while (path.contains('//')) {
-      path = path.replaceAll('//', '/');
-    }
-    return path.toLowerCase();
-  }
+  final String left = normalizedProcessPath(actual);
+  return left.isNotEmpty && left == normalizedProcessPath(expected);
+}
 
-  final String left = fix(actual);
-  final String right = fix(expected);
-  return left.isNotEmpty && left == right;
+String normalizedProcessPath(String text) {
+  String path = text.trim().replaceAll('\\', '/');
+  if (path.toLowerCase().startsWith('//?/unc/')) {
+    path = '//${path.substring(8)}';
+  } else if (path.startsWith('//?/')) {
+    path = path.substring(4);
+  }
+  while (path.contains('//')) {
+    path = path.replaceAll('//', '/');
+  }
+  return path.toLowerCase();
 }
 
 /// 配置目录选不出来时，不许把记录写到相对路径。
-class UnavailableInstanceStore implements InstanceStore {
+class UnavailableInstanceStore extends InstanceStore {
   @override
-  Future<void> clear() async {}
+  Future<void> delete() async {}
 
   @override
   Future<InstanceRecord?> read() async => null;

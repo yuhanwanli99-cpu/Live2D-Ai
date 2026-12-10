@@ -6,6 +6,7 @@ import 'package:live2d_ai_shell/launcher/config_dir.dart';
 import 'package:live2d_ai_shell/launcher/controller.dart';
 import 'package:live2d_ai_shell/launcher/host_port.dart';
 import 'package:live2d_ai_shell/launcher/instance_record.dart';
+import 'package:live2d_ai_shell/launcher/launcher_io.dart';
 import 'package:live2d_ai_shell/launcher/phase.dart';
 import 'package:live2d_ai_shell/launcher/port_listen.dart';
 
@@ -54,6 +55,101 @@ void main() {
       expect(rig.processes.startCount, 0);
       expect(rig.opened, 1);
     });
+
+    test('另一安装的旧记录和监听者不会被接回或停止', () async {
+      final other = const InstanceRecord(
+        pid: 9,
+        port: 18080,
+        exePath: 'D:/other/host.exe',
+      );
+      final rig = _Rig(listener: (_) => null);
+      rig.store.record = other;
+      rig.processes.aliveWith(other.pid, other.exePath);
+      rig.occupants.text = '端口由另一安装占用';
+      rig.ready.ok = true;
+      await rig.controller.start();
+      expect(rig.controller.snapshot.phase, LauncherPhase.portBusy);
+      await rig.controller.stop();
+      await rig.controller.close();
+      expect(rig.processes.alive, contains(other.pid));
+      expect(rig.store.record, same(other));
+      expect(rig.processes.startCount, 0);
+    });
+
+    test('旧记录与实际监听 PID 不一致时不显示就绪', () async {
+      final rig = _Rig(listener: (_) => null);
+      rig.store.record = const InstanceRecord(
+        pid: 3,
+        port: 18080,
+        exePath: 'D:/app/live2d-ai-desktop.exe',
+      );
+      rig.processes.aliveWith(3, rig.locator.exe!);
+      rig.occupants.text = '另一个进程正在监听';
+      rig.ready.ok = true;
+      await rig.controller.refresh();
+      expect(rig.controller.snapshot.phase, LauncherPhase.portBusy);
+      await rig.controller.stop();
+      expect(rig.processes.stopped, isEmpty);
+    });
+
+    test('重启后刷新接回替身，原窗口可以关闭同一启动的替身', () async {
+      int? listener = 40;
+      final rig = _Rig(listener: (_) => listener);
+      rig.ready.ok = true;
+      await rig.controller.start();
+      expect(rig.controller.startedPid, 40);
+      await rig.processes.stop(40);
+      listener = 41;
+      rig.processes.aliveWith(41, rig.locator.exe!);
+      await rig.controller.refresh();
+      expect(rig.controller.snapshot.pid, 41);
+      await rig.controller.close();
+      expect(rig.processes.stopped, [40, 41]);
+      expect(rig.store.record, isNull);
+    });
+
+    test('关闭接回窗口保留其他窗口创建的宿主', () async {
+      final rig = _Rig(listener: (_) => 41);
+      rig.ready.ok = true;
+      rig.processes.aliveWith(41, rig.locator.exe!);
+      await rig.controller.start();
+      expect(rig.controller.snapshot.pid, 41);
+      await rig.controller.close();
+      expect(rig.processes.alive, contains(41));
+    });
+
+    test('创建调用未完成时关窗，等待返回并回收新进程', () async {
+      final gate = Completer<StartedHost>();
+      rig.processes.gate = gate;
+      final pending = rig.controller.start();
+      await _untilPhase(rig.controller, LauncherPhase.starting);
+      final close = rig.controller.close();
+      final exe = rig.locator.exe!;
+      rig.processes.aliveWith(42, exe);
+      gate.complete(StartedHost(pid: 42, exePath: exe, output: _emptyOutput));
+      await Future.wait([pending, close]);
+      expect(rig.processes.stopped, [42]);
+      expect(rig.store.record, isNull);
+    });
+
+    for (final listening in [false, true]) {
+      test('有 PID、监听=$listening、尚未就绪时关窗回收', () async {
+        final probe = Completer<void>();
+        final rig = _Rig(
+          listener: (_) => listening ? 40 : null,
+          pause: () => probe.future,
+        );
+        final pending = rig.controller.start();
+        while (rig.controller.startedPid == null) {
+          await Future<void>.delayed(Duration.zero);
+        }
+        final close = rig.controller.close();
+        probe.complete();
+        await Future.wait([pending, close]);
+        expect(rig.processes.stopped, [40]);
+        expect(rig.store.record, isNull);
+      });
+    }
 
     test('宿主启动失败时保留提示，可重试且不会打开会话', () async {
       rig.occupants.text = '端口已被占用';
@@ -297,6 +393,70 @@ void main() {
       );
     });
 
+    test('同一 PID 新启动代次替换后，旧窗口不能删掉新记录', () async {
+      final dir = await Directory.systemTemp.createTemp('launcher-record-');
+      addTearDown(() => dir.delete(recursive: true));
+      final file = File('${dir.path}/host.json');
+      final store = FileInstanceStore(file);
+      const old = InstanceRecord(
+        pid: 4,
+        port: 18080,
+        exePath: 'D:/A/host.exe',
+        birth: 1,
+      );
+      const next = InstanceRecord(
+        pid: 4,
+        port: 18080,
+        exePath: 'D:/A/host.exe',
+        birth: 2,
+      );
+      await store.write(old);
+      final expected = (await store.read())!;
+      await store.write(next);
+      await store.clearIf(expected);
+      expect((await store.read())!.birth, 2);
+      await file.writeAsString('{');
+      expect(await store.read(), isNull);
+      expect(await file.exists(), isTrue);
+    });
+
+    test('安装记录与锁的键统一路径格式并区分副本与端口', () {
+      final a = installationInstanceKey('D:/App/host.exe', 18080);
+      expect(installationInstanceKey(r'D:\APP\host.exe', 18080), a);
+      expect(installationInstanceKey('D:/App/host.exe', 18081), isNot(a));
+      expect(installationInstanceKey('D:/Other/host.exe', 18080), isNot(a));
+    });
+
+    test('日志回退的优先顺序和宿主一致', () {
+      const exe = 'D:/App/host.exe';
+      expect(
+        chooseLogDir(
+          exePath: exe,
+          env: {
+            'XDG_DATA_HOME': 'D:/new',
+            'HOME': 'D:/home',
+            'LOCALAPPDATA': 'D:/local',
+          },
+        ),
+        'D:/new/live2d-ai/logs',
+      );
+      expect(
+        chooseLogDir(
+          exePath: exe,
+          env: {'XDG_DATA_HOME': 'relative', 'HOME': 'D:/home'},
+        ),
+        'D:/home/.local/share/live2d-ai/logs',
+      );
+      expect(
+        chooseLogDir(exePath: exe, env: {'LOCALAPPDATA': 'D:/local'}),
+        'D:/App/logs',
+      );
+      expect(
+        chooseLogDir(exePath: null, env: {'LOCALAPPDATA': 'D:/local'}),
+        'D:/local/live2d-ai/logs',
+      );
+    });
+
     test('netstat 点出占用者和进程名', () {
       const String netstat = '''
   TCP    127.0.0.1:18080    0.0.0.0:0    LISTENING    9
@@ -381,21 +541,27 @@ Future<void> _untilPhase(LauncherController controller, LauncherPhase phase) {
 class _Rig {
   int opened = 0;
 
-  _Rig() {
+  _Rig({int? Function(int)? listener, Future<void> Function()? pause}) {
     controller = LauncherController(
       processes: processes,
       ready: ready,
       occupants: occupants,
       store: store,
       locator: locator,
+      findListeningHost: listener == null
+          ? null
+          : (port, _) async => listener(port),
+      readLaunchId: (port, pid) async => 'launch-A',
       openSession: () async {
         opened += 1;
       },
       readyTimeout: const Duration(seconds: 3),
       now: clock.call,
-      pause: () async {
-        clock.advance(const Duration(seconds: 1));
-      },
+      pause:
+          pause ??
+          () async {
+            clock.advance(const Duration(seconds: 1));
+          },
     );
   }
 
@@ -454,7 +620,12 @@ class FakeProcesses implements HostProcessPort {
     nextPid += 1;
     if (!dieOnStart) aliveWith(pid, exePath);
     final String text = output;
-    return StartedHost(pid: pid, exePath: exePath, output: () => text);
+    return StartedHost(
+      pid: pid,
+      exePath: exePath,
+      output: () => text,
+      launchId: 'launch-A',
+    );
   }
 
   @override

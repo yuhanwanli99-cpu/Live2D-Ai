@@ -55,6 +55,10 @@ pub struct AppStatus {
     pub uptime_s: u64,
     /// 当前生效的配置文件路径（`live2d-ai.toml` 解析路径；v1 = 启动时确定）。
     pub config_path: String,
+    /// 日志写入器本次使用的目录。未启用文件日志时为空。
+    pub log_dir: Option<String>,
+    /// 启动器产生的标识，自重启时由替身继承。
+    pub launch_id: Option<String>,
     pub model_root: String,
     pub pid: u32,
     /// 当前激活的模型 id（读真实 registry；未激活过时为内置默认模型的 id，

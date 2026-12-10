@@ -25,25 +25,29 @@ class ScriptedProbe implements ReadyProbe {
 class RecordingHostProcess implements HostProcessPort {
   final List<String> startedExe = <String>[];
   final List<int> startedPorts = <int>[];
+  bool alive = false;
 
   @override
   Future<StartedHost> start({
     required String exePath,
     required int port,
   }) async {
+    alive = true;
     startedExe.add(exePath);
     startedPorts.add(port);
     return StartedHost(pid: 4242, exePath: exePath, output: () => '');
   }
 
   @override
-  Future<bool> isAlive(int pid) async => true;
+  Future<bool> isAlive(int pid) async => alive;
 
   @override
-  Future<bool> owns(int pid, String exePath) async => true;
+  Future<bool> owns(int pid, String exePath) async => alive;
 
   @override
-  Future<void> stop(int pid) async {}
+  Future<void> stop(int pid) async {
+    alive = false;
+  }
 }
 
 void main() {

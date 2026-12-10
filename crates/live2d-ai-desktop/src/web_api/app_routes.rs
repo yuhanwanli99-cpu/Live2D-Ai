@@ -292,6 +292,8 @@ pub fn build_status(
         started_at: system_time_iso8601(ctx.started_at),
         uptime_s,
         config_path: ctx.config_path.clone(),
+        log_dir: crate::logging::current_log_dir().map(|dir| dir.display().to_string()),
+        launch_id: std::env::var("LIVE2D_AI_LAUNCH_ID").ok(),
         model_root: super::model_root::model_root().display().to_string(),
         pid: std::process::id(),
         active_model_id,
