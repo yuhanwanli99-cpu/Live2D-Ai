@@ -108,6 +108,31 @@ fn function_ready_requires_hello_and_records_window() {
 }
 
 #[test]
+fn function_start_requires_ready_and_preserves_reported_failure() {
+    let runtime = RuntimeRegistry::new();
+    let lease = lease(&runtime, "engine");
+    runtime.mark_ready(&lease.token, None);
+    assert!(
+        runtime
+            .wait_function_ready(&lease.token, Duration::ZERO, || true)
+            .is_err()
+    );
+    assert!(runtime.mark_function_ready(&lease.token, WindowInfo::default()));
+    assert_eq!(
+        runtime.wait_function_ready(&lease.token, Duration::ZERO, || true),
+        Ok(())
+    );
+
+    let failed = runtime.begin_spawn("engine", live2d_ai_mod_protocol::PROTOCOL_V2);
+    runtime.mark_ready(&failed.token, None);
+    runtime.record_error(&failed.token, "dependency_unavailable", "引擎未安装");
+    assert_eq!(
+        runtime.wait_function_ready(&failed.token, Duration::ZERO, || false),
+        Err("dependency_unavailable: 引擎未安装".to_string())
+    );
+}
+
+#[test]
 fn hello_is_idempotent_and_keeps_function_ready() {
     let runtime = RuntimeRegistry::new();
     let lease = lease(&runtime, "desk-pet");
@@ -200,7 +225,10 @@ fn dead_process_is_reported_as_exited_instead_of_ready() {
     runtime.mark_exited_if_dead(|_| Some(false));
     let row = &runtime.status_json()["mods"][0];
     assert_eq!(row["handshake"], "exited");
-    assert_eq!(row["function_ready"], true, "历史就绪事实保留（不是假的 ready）");
+    assert_eq!(
+        row["function_ready"], true,
+        "历史就绪事实保留（不是假的 ready）"
+    );
     assert!(
         row["last_error"]
             .as_str()

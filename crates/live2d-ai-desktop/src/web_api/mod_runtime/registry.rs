@@ -212,7 +212,47 @@ impl RuntimeRegistry {
         }
         inst.function_ready = true;
         inst.window = Some(window);
+        drop(inner);
+        self.changed.notify_all();
         true
+    }
+
+    /// 握手成功后还要等 Mod 确认功能可用。
+    pub(crate) fn wait_function_ready(
+        &self,
+        token: &str,
+        timeout: Duration,
+        mut is_alive: impl FnMut() -> bool,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let mut inner = self.lock();
+        loop {
+            let instance = inner
+                .by_token
+                .get(token)
+                .and_then(|id| inner.instances.get(id));
+            let Some(inst) = instance else {
+                return Err("实例已回收".to_string());
+            };
+            if let Some(reason) = inst.last_error.as_ref() {
+                return Err(reason.clone());
+            }
+            if inst.closed || !is_alive() {
+                return Err("功能就绪前进程已退出".to_string());
+            }
+            if inst.function_ready {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("等待功能就绪超时".to_string());
+            }
+            let (guard, _) = self
+                .changed
+                .wait_timeout(inner, remaining.min(Duration::from_millis(100)))
+                .unwrap_or_else(|e| e.into_inner());
+            inner = guard;
+        }
     }
 
     /// 错误上报（不杀进程；只记可见的最后错误）。
@@ -222,6 +262,8 @@ impl RuntimeRegistry {
             return false;
         };
         inst.last_error = Some(format!("{code}: {message}"));
+        drop(inner);
+        self.changed.notify_all();
         true
     }
 
@@ -233,6 +275,8 @@ impl RuntimeRegistry {
         };
         inst.closed = true;
         tracing::info!(target: "mod", mod_id = %inst.id, reason, "协议 2 Mod 正常关窗");
+        drop(inner);
+        self.changed.notify_all();
         true
     }
 

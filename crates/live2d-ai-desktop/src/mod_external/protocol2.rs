@@ -48,16 +48,18 @@ pub struct Protocol2Host {
     pub ready_timeout: Duration,
     /// hello 门限（生产 5s；单测可缩短以验失败路径）。
     pub hello_timeout: Duration,
+    pub function_timeout: Duration,
 }
 
 impl Protocol2Host {
-    /// 装配：两个门限默认都是协议 §3 的 5s（生产唯一入口）。
+    /// READY 与 hello 各等 5s，随后单独等功能就绪。
     pub fn new(runtime: Arc<RuntimeRegistry>, port: u16) -> Self {
         Self {
             runtime,
             port,
             ready_timeout: DEFAULT_READY_TIMEOUT,
             hello_timeout: DEFAULT_HELLO_TIMEOUT,
+            function_timeout: Duration::from_secs(32),
         }
     }
 }
@@ -79,7 +81,7 @@ const DEFAULT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// 勾选里的 schema 2 包：创建进程后要见到 READY 才记入已启动。
 ///
 /// 协议 1：只等 stdout READY（pull 路径逐字不变）。
-/// 协议 2：READY 之后还要等 hello 握手（两者都过才进 started[]，否则 kill、
+/// 协议 2：READY 之后还要等 hello 和功能就绪（全部通过才进 started[]，否则 kill、
 /// 清理实例、进 failed[].reason）。不支持的协议串在 spawn **之前**拒绝，
 /// 原因用协议 crate 的 incompatible_message。
 ///
@@ -216,10 +218,10 @@ fn start_ready_v1(id: &str, program: &Path, dir: &Path) -> Result<(), String> {
     }
 }
 
-/// 协议 2：注入启动上下文 → spawn → READY(5s) 与 hello(5s) 双门。
+/// 协议 2：注入启动上下文，依次等待 READY、hello 和功能就绪。
 ///
 /// 失败路径统一 **kill + 清理实例**：不把半启动的进程或令牌留在运行表里
-///（否则下次勾选会被「已在运行」挡住，或者旧令牌还能打端点）。
+/// （否则下次勾选会被「已在运行」挡住，或者旧令牌还能打端点）。
 fn start_ready_v2(
     id: &str,
     version: &str,
@@ -265,6 +267,14 @@ fn start_ready_v2(
         proc.stop();
         host.runtime.abort(&lease.token);
         return Err(format!("handshake_timeout：hello 门未通过（{reason}）"));
+    }
+    if let Err(reason) =
+        host.runtime
+            .wait_function_ready(&lease.token, host.function_timeout, || proc.is_alive())
+    {
+        proc.stop();
+        host.runtime.abort(&lease.token);
+        return Err(reason);
     }
     if let Ok(mut guard) = running_table().lock() {
         guard.insert(
