@@ -387,3 +387,17 @@ fn long_digit_masking_is_idempotent() {
     assert_eq!(once, format!("请记住{LONG_DIGIT_PLACEHOLDER}。"));
     assert_eq!(speech_for_tts(&once), once, "占位句里没有长数字段");
 }
+
+#[test]
+fn director_keeps_wave_as_a_body_cue() {
+    let cleaned = parse_cleaned(
+        r#"{"display":"你好！","speech":"你好！","cues":[{"field":"body","id":"wave","intensity":1},{"field":"expression","id":"smile","intensity":1}]}"#,
+        "你好！",
+        true,
+        &["smile".to_owned()],
+    ).unwrap();
+    let cues = cleaned.field_cues.unwrap();
+    assert_eq!(cues[0].to_json()["field"], "body");
+    assert_eq!(cues[0].to_json()["id"], "wave");
+    assert_eq!(cues[1].to_json()["id"], "smile");
+}

@@ -575,7 +575,7 @@ fn frame_loop(
     // 动作预设（M2）：桌面渲染与 wasm 渲染面共用同一份 l2d-preset 状态机。
     renderer.core().enable_desktop_blink();
     let mut presets = DesktopPresetDriver::new();
-    presets.set_model(&selection.id);
+    presets.set_model(&selection.id, renderer.core());
     match std::fs::read_to_string(PRESETS_REL) {
         Ok(text) => match presets.load_table_json(&text) {
             Ok(()) => tracing::info!(target: "mod", path = PRESETS_REL, "桌面动作预设表已加载"),
@@ -677,6 +677,9 @@ fn frame_loop(
             }
             presets.frame(dt_ms, &mut sink);
         }
+        renderer
+            .core()
+            .set_authored_frames(presets.authored_frames());
         // 事件级回执（与 web 渲染面同名的 preset-applied / preset-expired）：
         // 会话窗口的预设状态与验收日志都靠它，不新增帧型。
         for event in presets.take_events() {

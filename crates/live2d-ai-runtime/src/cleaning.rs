@@ -129,7 +129,7 @@ display：这一句原文里要显示给用户看的连续片段，必须能在�
 （通常就是整句原文，emoji、颜文字、括号里的动作描写都留着）。\
 speech：拿去语音合成的文本——删掉 emoji、颜文字与括号里的动作描写，\
 但**不要改写**剩下的台词。\
-cues：{clause}。可同时给身体、头、表情各一条。body 用 x/y，head 用 x/y/z，轴值在 -1 到 1；expression 只给 id，强度 1 到 3。\
+cues：{clause}。可同时给身体、头、表情各一条。body 用 x/y，或在明确挥手时给 id=wave；head 用 x/y/z，轴值在 -1 到 1；expression 只给 id，强度 1 到 3。\
 不要在 display 或 speech 里写任何表情标签。\
 不要新增、删改或翻译台词内容，不要输出 Markdown 代码块。"
     )

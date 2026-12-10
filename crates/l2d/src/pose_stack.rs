@@ -28,6 +28,10 @@ use crate::asset::ParamBinder;
 use crate::model::{LoadedModel, ModelHandle};
 use crate::pose_parts::PartLayer;
 
+mod authored_pose;
+use authored_pose::AuthoredPose;
+pub use authored_pose::{Clip, ClipFrame};
+
 /// 呼吸参数 ID（上游 demo 同款 idle 驱动；模型没有该参数时自动跳过）。
 pub const BREATH_PARAM: &str = "ParamBreath";
 /// 头部摆动参数 ID（给物理一个可见输入；缺失时跳过）。
@@ -93,6 +97,7 @@ pub struct PoseStack {
     director: BTreeMap<String, DirectorParam>,
     director_inputs: BTreeMap<String, String>,
     director_pose: pose::Pose,
+    authored: AuthoredPose,
     lips: pose::Pose,
     blink_ids: Vec<String>,
     /// 最近一次 update 重算出的 idle 层（finalize 用；初始为空 = 全默认）。
@@ -136,6 +141,7 @@ impl PoseStack {
             director: BTreeMap::new(),
             director_inputs: BTreeMap::new(),
             director_pose: empty.clone(),
+            authored: AuthoredPose::default(),
             lips: empty.clone(),
             blink_ids: Vec::new(),
             latest_idle: empty,
@@ -317,6 +323,23 @@ impl PoseStack {
         had
     }
 
+    pub(crate) fn bind_authored_groups(&mut self, eyes: &[String], mouths: &[String]) {
+        self.authored.bind(eyes, mouths);
+    }
+
+    pub(crate) fn set_authored_frames(&mut self, frames: Vec<ClipFrame>) {
+        self.authored.set_frames(frames);
+    }
+
+    pub(crate) fn has_authored_target(&self, part: bool, id: &str) -> bool {
+        let key = if part {
+            pose::Key::part(id)
+        } else {
+            pose::Key::param(id)
+        };
+        self.map.has_key(&key)
+    }
+
     pub fn enable_blink(&mut self, ids: &[String]) {
         self.blink_ids = ids.to_vec();
     }
@@ -370,6 +393,7 @@ impl PoseStack {
         if !(dt.is_finite() && dt > 0.0) {
             return Err(InvalidDt(dt));
         }
+        self.authored.advance(dt);
         let time = self.elapsed;
         self.elapsed += dt;
 
@@ -453,6 +477,7 @@ impl PoseStack {
         });
         if let Some(engine) = self.engine.as_mut() {
             signal.update(&self.director_pose);
+            self.authored.apply(&mut signal);
             signal.update(&self.final_override);
             signal.update(&self.lips);
             for key in engine.output_key_set() {
@@ -475,6 +500,7 @@ impl PoseStack {
         out.update(&self.latest_idle); // idle
         out.update(&self.input); // input
         out.update(&self.director_pose);
+        self.authored.apply(&mut out);
         if let Some(engine) = &self.engine {
             for key in engine.output_key_set() {
                 if let Some(value) = self.physics_work.get(key) {

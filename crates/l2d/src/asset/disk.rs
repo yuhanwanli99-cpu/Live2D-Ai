@@ -127,6 +127,8 @@ fn is_cubism_resource(path: &Path) -> bool {
         ".physics3.json",
         ".cdi3.json",
         ".pose3.json",
+        ".exp3.json",
+        ".motion3.json",
     ]
     .iter()
     .any(|suffix| name.ends_with(suffix) || name == suffix.trim_start_matches('.'))

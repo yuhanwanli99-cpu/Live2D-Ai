@@ -31,6 +31,10 @@ pub(super) struct FileReferences {
     pub(super) pose: Option<String>,
 }
 
+pub(super) fn file_references(json: &Value) -> &Value {
+    &json["FileReferences"]
+}
+
 /// 从 model3.json 的 `Groups` 里取某个参数组的 `Ids`（0.4.1 LipSync / 0.5.0
 /// EyeBlink 共用这一段解析）。
 ///

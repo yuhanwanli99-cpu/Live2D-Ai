@@ -474,3 +474,41 @@ fn ack_wire_names_and_payload_match_the_frozen_contract() {
     assert_eq!(dropped.reason.as_deref(), Some("ParamAngleZ"));
     assert!(dropped.degraded);
 }
+
+#[test]
+fn authored_field_uses_same_clock_and_each_trigger_has_its_own_serial() {
+    let mut runtime = FieldRuntime::default();
+    let mut bindings = std::array::from_fn(|_| std::collections::BTreeMap::new());
+    bindings[Field::Expression.index()].insert(
+        "smile".into(),
+        AuthoredBinding {
+            index: 0,
+            natural_ms: None,
+        },
+    );
+    runtime.set_authored_bindings(bindings);
+    let mut sink = FieldSink::default();
+    let mut smile = cue(Field::Expression, 1, 1);
+    smile.id = Some("smile".into());
+    let mut wave = cue(Field::Body, 1, 2);
+    wave.id = Some("wave".into());
+    runtime.accept_cue(smile.clone(), 0.0);
+    runtime.accept_cue(wave, 0.0);
+    let first = runtime.frame(125.0, &mut sink);
+    assert_eq!(first.authored.len(), 1);
+    assert_eq!(first.authored[0].elapsed_ms, 125.0);
+    assert!(first.writes.iter().any(|write| write.field == Field::Body));
+    assert!(
+        first
+            .writes
+            .iter()
+            .all(|write| write.field != Field::Expression)
+    );
+    smile.epoch = 2;
+    runtime.accept_cue(smile, 130.0);
+    let repeated = runtime.frame(155.0, &mut sink);
+    assert_ne!(repeated.authored[0].serial, first.authored[0].serial);
+    assert_eq!(repeated.authored[0].elapsed_ms, 25.0);
+    runtime.revoke_all(&mut sink);
+    assert!(runtime.frame(160.0, &mut sink).authored.is_empty());
+}

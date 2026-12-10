@@ -129,6 +129,7 @@ pub use scales::{
 mod field_clock;
 mod field_map;
 mod field_map_expressions;
+pub use field_map_expressions::{AUTHORED_EXPRESSIONS, AUTHORED_MOTIONS};
 mod field_reload;
 mod field_runtime;
 #[allow(unused_imports)]
@@ -141,8 +142,8 @@ pub use field_reload::{
 };
 #[allow(unused_imports)]
 pub use field_runtime::{
-    AckEvent, AckKind, Anchor, DEFAULT_TTL_EXPRESSION_MS, FieldCue, FieldRuntime, FrameOutcome,
-    FrameWrite, default_ttl_ms, dropped_for_bad_cue,
+    AckEvent, AckKind, Anchor, AuthoredBinding, AuthoredFrame, DEFAULT_TTL_EXPRESSION_MS, FieldCue,
+    FieldRuntime, FrameOutcome, FrameWrite, default_ttl_ms, dropped_for_bad_cue,
 };
 
 /// `preset` 帧的**模型代号门控**（0.3.6 T2）。

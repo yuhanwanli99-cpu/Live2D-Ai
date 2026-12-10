@@ -389,6 +389,23 @@ pub struct FrameWrite {
 pub struct FrameOutcome {
     pub events: Vec<AckEvent>,
     pub writes: Vec<FrameWrite>,
+    pub authored: Vec<AuthoredFrame>,
+}
+
+/// 当前模型为一条导演语义绑定的资源。
+#[derive(Debug, Clone, Copy)]
+pub struct AuthoredBinding {
+    pub index: usize,
+    pub natural_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthoredFrame {
+    pub index: usize,
+    pub serial: u64,
+    pub elapsed_ms: f64,
+    pub remaining_ms: f64,
+    pub strength: f32,
 }
 
 /// 一条正在生效的贡献（同字段的多条贡献相加）。
@@ -403,6 +420,7 @@ struct Contribution {
     /// param → `amount × 轴值 × intensity`（未乘倍率、未钳位）。
     targets: Vec<(String, f32)>,
     legacy: Option<&'static PresetSpec>,
+    authored: Option<(AuthoredBinding, u64)>,
     elapsed_ms: f64,
     ttl_ms: f64,
     hold: bool,
@@ -445,6 +463,8 @@ pub struct FieldRuntime {
     last_now_ms: Option<f64>,
     last_domain: ClockDomain,
     relative_eyes: bool,
+    authored: [BTreeMap<String, AuthoredBinding>; 3],
+    serial: u64,
 }
 
 impl Default for FieldRuntime {
@@ -467,6 +487,8 @@ impl FieldRuntime {
             last_now_ms: None,
             last_domain: ClockDomain::Wall,
             relative_eyes: false,
+            authored: std::array::from_fn(|_| BTreeMap::new()),
+            serial: 0,
         }
     }
 
@@ -475,9 +497,47 @@ impl FieldRuntime {
         self.relative_eyes = true;
     }
 
+    pub fn set_authored_bindings(&mut self, bindings: [BTreeMap<String, AuthoredBinding>; 3]) {
+        self.authored = bindings;
+    }
+
+    fn authored_binding(&self, field: Field, id: Option<&str>) -> Option<AuthoredBinding> {
+        self.authored[field.index()].get(id?).copied()
+    }
+
+    fn trigger_authored(&mut self, binding: AuthoredBinding) -> (AuthoredBinding, u64) {
+        self.serial += 1;
+        (binding, self.serial)
+    }
+
     /// 旧预设在入口拆成三个字段，沿用预设的波形，并交给同一个时长与参数混合逻辑。
     pub fn accept_preset(&mut self, spec: &'static PresetSpec, intensity: f32, ttl_ms: f64, now: f64) {
         self.sync(now);
+        let authored_field = match spec.kind {
+            super::PresetKind::Expression => Field::Expression,
+            super::PresetKind::Motion => Field::Body,
+        };
+        if let Some(binding) = self.authored_binding(authored_field, Some(spec.id)) {
+            let authored = self.trigger_authored(binding);
+            self.states[authored_field.index()]
+                .contributions
+                .push(Contribution {
+                    seq: 0,
+                    field: authored_field,
+                    id: Some(spec.id.to_string()),
+                    intensity,
+                    axes: [0.0; 3],
+                    provided: [false; 3],
+                    targets: Vec::new(),
+                    legacy: None,
+                    authored: Some(authored),
+                    elapsed_ms: 0.0,
+                    ttl_ms: binding.natural_ms.unwrap_or(ttl_ms),
+                    hold: false,
+                    ack_pending: true,
+                });
+            return;
+        }
         let values = base_params_for_intensity(spec, intensity);
         for field in Field::ALL {
             let targets: Vec<_> = values.iter().filter(|(id, _)| field_allows(field, id))
@@ -485,9 +545,19 @@ impl FieldRuntime {
                 .collect();
             if targets.is_empty() { continue; }
             self.states[field.index()].contributions.push(Contribution {
-                seq: 0, field, id: Some(spec.id.to_string()), intensity,
-                axes: [0.0; 3], provided: [false; 3], targets, legacy: Some(spec),
-                elapsed_ms: 0.0, ttl_ms, hold: false, ack_pending: true,
+                seq: 0,
+                field,
+                id: Some(spec.id.to_string()),
+                intensity,
+                axes: [0.0; 3],
+                provided: [false; 3],
+                targets,
+                legacy: Some(spec),
+                authored: None,
+                elapsed_ms: 0.0,
+                ttl_ms,
+                hold: false,
+                ack_pending: true,
             });
         }
     }
@@ -717,6 +787,20 @@ impl FieldRuntime {
             let idx = field.index();
             let mut sums: Vec<(String, f32)> = Vec::new();
             for c in &self.states[idx].contributions {
+                if let Some((binding, serial)) = c.authored {
+                    let strength = c.intensity;
+                    out.authored.push(AuthoredFrame {
+                        index: binding.index,
+                        serial,
+                        elapsed_ms: c.elapsed_ms,
+                        remaining_ms: if c.hold {
+                            f64::INFINITY
+                        } else {
+                            (c.ttl_ms - c.elapsed_ms).max(0.0)
+                        },
+                        strength: strength.clamp(0.0, 1.0),
+                    });
+                }
                 for (p, v) in &c.targets {
                     let gain = c.legacy.map_or(1.0, |spec| pack_gain(spec.kind, spec.wave, progress_at(c.elapsed_ms, c.ttl_ms), p));
                     let scaled = v * gain * self.scales.for_param(p);
@@ -769,10 +853,10 @@ impl FieldRuntime {
                     .filter(|(p, _)| accepted.get(p) == Some(&false))
                     .map(|(p, _)| p.as_str())
                     .collect();
-                let any_ok = c
-                    .targets
-                    .iter()
-                    .any(|(p, _)| accepted.get(p) == Some(&true));
+                let any_ok = c.authored.is_some()
+                    || c.targets
+                        .iter()
+                        .any(|(p, _)| accepted.get(p) == Some(&true));
                 let clamped = c
                     .targets
                     .iter()
@@ -891,8 +975,14 @@ impl FieldRuntime {
     }
 
     fn activate(&mut self, cue: FieldCue, now: f64, events: &mut Vec<AckEvent>) {
-        let targets = self.materialize(&cue);
-        if targets.is_empty() {
+        let binding = self.authored_binding(cue.field, cue.id.as_deref());
+        let authored = binding.map(|binding| self.trigger_authored(binding));
+        let targets = if authored.is_some() {
+            Vec::new()
+        } else {
+            self.materialize(&cue)
+        };
+        if targets.is_empty() && authored.is_none() {
             events.push(AckEvent::dropped_from_cue(
                 self.epoch,
                 now,
@@ -922,9 +1012,18 @@ impl FieldRuntime {
                 provided,
                 targets,
                 legacy: None,
+                authored,
                 elapsed_ms: 0.0,
-                ttl_ms: cue.ttl_ms,
-                hold: cue.hold,
+                ttl_ms: binding
+                    .and_then(|b| b.natural_ms)
+                    .map_or(cue.ttl_ms, |natural| {
+                        if cue.ttl_ms == default_ttl_ms(cue.field) || cue.hold {
+                            natural
+                        } else {
+                            natural.min(cue.ttl_ms)
+                        }
+                    }),
+                hold: cue.hold && binding.is_none_or(|b| b.natural_ms.is_none()),
                 ack_pending: true,
             });
     }
@@ -933,7 +1032,13 @@ impl FieldRuntime {
         let mut out: Vec<(String, f32)> = Vec::new();
         match cue.field {
             Field::Body | Field::Head => {
-                for (axis, value) in [(0, cue.x), (1, cue.y), (2, cue.z)] {
+                let x = cue.x.or_else(|| {
+                    (cue.field == Field::Body
+                        && cue.id.as_deref() == Some("wave")
+                        && cue.y.is_none())
+                    .then_some(0.55)
+                });
+                for (axis, value) in [(0, x), (1, cue.y), (2, cue.z)] {
                     let Some(value) = value else { continue };
                     for t in self.map.axis_targets(cue.field, axis) {
                         if !field_allows(cue.field, &t.param) {

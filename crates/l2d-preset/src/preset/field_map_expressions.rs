@@ -12,6 +12,10 @@
 
 use super::field_map::{ExpressionEntry, target};
 
+/// 仅绑定含义明确的清单名称，并由桌面确认当前模型上只有一个匹配项。
+pub const AUTHORED_EXPRESSIONS: &[(&str, &str)] = &[("smile", "Smile")];
+pub const AUTHORED_MOTIONS: &[(&str, &str)] = &[("wave", "Wave"), ("shake", "Shake")];
+
 /// 内建表情映射（顺序与 `assets/actions/presets.json` 的表情出现顺序一致）。
 pub(super) fn builtin_expressions() -> Vec<ExpressionEntry> {
     vec![

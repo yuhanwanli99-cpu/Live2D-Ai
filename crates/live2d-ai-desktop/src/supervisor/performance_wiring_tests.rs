@@ -425,3 +425,70 @@ fn performance_uses_the_injected_lookup_not_the_global_snapshot() {
     let _ = live2d_ai_runtime::secrets::refresh_from_disk();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn authored_binding_rejects_ambiguous_numbered_and_stale_entries() {
+    use l2d::asset::{ModelPackage, authored::Target};
+    let manifest = serde_json::json!({
+        "Version":3,
+        "FileReferences": {
+            "Moc":"dummy.moc3",
+            "Expressions":[
+                {"Name":"Smile","File":"one.exp3.json"},
+                {"Name":"SMILE","File":"broken.exp3.json"},
+                {"Name":"Expression02","File":"one.exp3.json"}
+            ],
+            "Motions":{"Tap":[{"File":"Motion01.motion3.json"}],"Wave":[
+                {"File":"missing.motion3.json"},{"File":"Motion01.motion3.json"}
+            ]}
+        }
+    });
+    let resources = std::collections::BTreeMap::from([
+        ("dummy.moc3".into(), b"MOC3".to_vec()),
+        (
+            "one.exp3.json".into(),
+            br#"{"Parameters":[{"Id":"Custom","Value":1}]}"#.to_vec(),
+        ),
+        (
+            "Motion01.motion3.json".into(),
+            br#"{"Version":3,"Meta":{"Duration":2.5},
+            "Curves":[{"Target":"Parameter","Id":"Custom","Segments":[0,0]}]}"#
+                .to_vec(),
+        ),
+    ]);
+    let load = |value: &serde_json::Value| {
+        ModelPackage::from_memory_map(value.to_string().as_bytes(), &resources).unwrap()
+    };
+    let supported = |target, id: &str| target == Target::Parameter && id == "Custom";
+    assert!(
+        bind_model_performance(load(&manifest).authored(), supported)
+            .clips
+            .is_empty()
+    );
+    let mut mapped = manifest;
+    mapped["DirectorPerformance"] = serde_json::json!({
+        "Expressions":{"smile":{"Name":"Smile","File":"one.exp3.json"}},
+        "Motions":{
+            "wave":{"Group":"Wave","Index":1,"File":"Motion01.motion3.json"},
+            "shake":{"Group":"Tap","Index":0,"File":"Motion01.motion3.json"}
+        }
+    });
+    assert_eq!(
+        bind_model_performance(load(&mapped).authored(), supported)
+            .clips
+            .len(),
+        3
+    );
+    mapped["DirectorPerformance"]["Motions"]["wave"]["Index"] = serde_json::json!(0);
+    assert_eq!(
+        bind_model_performance(load(&mapped).authored(), supported)
+            .clips
+            .len(),
+        2
+    );
+    assert!(
+        bind_model_performance(load(&mapped).authored(), |_, _| false)
+            .clips
+            .is_empty()
+    );
+}

@@ -273,6 +273,117 @@ pub fn build_performance_runtime_with(
     setup.runtime
 }
 
+/// 将每条语义绑定到当前模型的清单条目。手工映射必须同时核对名称和文件。
+#[derive(Default)]
+pub(crate) struct ModelPerformance {
+    pub bindings: [std::collections::BTreeMap<String, l2d_preset::preset::AuthoredBinding>; 3],
+    pub clips: Vec<(String, l2d::pose_stack::Clip)>,
+}
+
+pub(crate) fn bind_model_performance(
+    catalog: &l2d::asset::authored::Catalog,
+    supports: impl Fn(l2d::asset::authored::Target, &str) -> bool,
+) -> ModelPerformance {
+    use l2d::{asset::authored::Target, pose_stack::Clip};
+    use l2d_preset::preset::{AUTHORED_EXPRESSIONS, AUTHORED_MOTIONS, Field};
+    let mut result = ModelPerformance::default();
+    for &(id, name) in AUTHORED_EXPRESSIONS {
+        let entry = match catalog.director["Expressions"].get(id) {
+            Some(selector) => unique(catalog.expressions.iter().filter(|entry| {
+                selector["Name"].as_str() == Some(&entry.name)
+                    && selector["File"].as_str() == Some(&entry.file)
+            })),
+            None => unique(
+                catalog
+                    .expressions
+                    .iter()
+                    .filter(|entry| entry.name.eq_ignore_ascii_case(name)),
+            ),
+        };
+        if let Some((entry, clip)) = entry.and_then(|entry| Some((entry, entry.clip.as_ref()?)))
+            && clip
+                .parameters
+                .iter()
+                .any(|param| supports(Target::Parameter, &param.id))
+        {
+            result.push(
+                Field::Expression,
+                id,
+                &entry.file,
+                Clip::Expression(Arc::clone(clip)),
+                None,
+            );
+        }
+    }
+    for &(id, name) in AUTHORED_MOTIONS {
+        let entry = match catalog.director["Motions"].get(id) {
+            Some(selector) => selector["Group"]
+                .as_str()
+                .and_then(|group| catalog.motions.get(group))
+                .zip(
+                    selector["Index"]
+                        .as_u64()
+                        .and_then(|index| usize::try_from(index).ok()),
+                )
+                .and_then(|(entries, index)| entries.get(index))
+                .and_then(Option::as_ref)
+                .filter(|entry| selector["File"].as_str() == Some(&entry.file)),
+            None => unique(
+                catalog
+                    .motions
+                    .iter()
+                    .filter(|(group, _)| group.eq_ignore_ascii_case(name)),
+            )
+            .and_then(|(_, entries)| match entries.as_slice() {
+                [Some(entry)] => Some(entry),
+                _ => None,
+            }),
+        };
+        if let Some(entry) = entry
+            && entry
+                .clip
+                .curves
+                .iter()
+                .any(|curve| supports(curve.target, &curve.id))
+        {
+            let clip = &entry.clip;
+            let natural_ms = (!clip.looping).then(|| f64::from(clip.duration) * 1000.0);
+            result.push(
+                Field::Body,
+                id,
+                &entry.file,
+                Clip::Motion(Arc::clone(clip)),
+                natural_ms,
+            );
+        }
+    }
+    result
+}
+
+fn unique<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+impl ModelPerformance {
+    fn push(
+        &mut self,
+        field: l2d_preset::preset::Field,
+        id: &str,
+        file: &str,
+        clip: l2d::pose_stack::Clip,
+        natural_ms: Option<f64>,
+    ) {
+        let index = self.clips.len();
+        self.bindings[field.index()].insert(
+            id.to_owned(),
+            l2d_preset::preset::AuthoredBinding { index, natural_ms },
+        );
+        self.clips.push((file.to_owned(), clip));
+        tracing::info!(id, file, "当前模型已绑定作者资源");
+    }
+}
+
 #[cfg(test)]
 #[path = "performance_wiring_tests.rs"]
 mod tests;

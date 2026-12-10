@@ -188,8 +188,8 @@ fn schema_expression_enum_is_the_face_slot_intersection() {
         .collect();
     assert_eq!(
         ids,
-        vec!["smile", "unhappy", "surprised", "thinking", "none"],
-        "只留表情槽 id + 撤销哨兵 none"
+        vec!["smile", "unhappy", "surprised", "thinking", "none", "wave"],
+        "词表包括表情槽 id、撤销哨兵和 body 挥手"
     );
     for gesture in ["nod", "look_up", "tilt_left"] {
         assert!(!ids.iter().any(|id| id == gesture), "{gesture} 不是表情");

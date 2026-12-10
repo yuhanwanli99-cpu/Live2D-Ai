@@ -26,6 +26,7 @@
 //! 不做任何推断或降级。
 
 mod adapter;
+pub mod authored;
 mod bind_report;
 mod disk;
 pub(crate) mod lip_sync;
@@ -158,6 +159,7 @@ pub struct PackageManifest {
 /// [`crate::renderer::OffscreenRenderer`]（纹理上传、物理构建）消费。
 #[derive(Debug, Clone)]
 pub struct ModelPackage {
+    authored: std::sync::Arc<authored::Catalog>,
     manifest: PackageManifest,
     base_dir: path::PathBuf,
     moc3_bytes: Vec<u8>,
@@ -265,10 +267,12 @@ impl ModelPackage {
         })
     }
 
-    /// 统一组装逻辑（私有）：解析清单 → 逐个校验/规范化引用 → 经 `read` 取字节。
-    ///
-    /// 磁盘入口把 `read` 实现为「base_dir 拼接 + fs 读」，内存入口实现为
-    /// 「映射查找」；两条入口在此汇合，行为必然一致。
+    /// 当前包中可选的作者表情和动作资源。
+    pub fn authored(&self) -> &std::sync::Arc<authored::Catalog> {
+        &self.authored
+    }
+
+    /// 磁盘和内存包共用清单解析、路径校验与资源组装。
     fn assemble<R>(
         raw_model3: &[u8],
         base_dir: path::PathBuf,
@@ -311,7 +315,10 @@ impl ModelPackage {
             None => None,
         };
 
+        let authored =
+            authored::Catalog::load(&json, manifest::file_references(&json), &base_dir, read);
         Ok(Self {
+            authored: std::sync::Arc::new(authored),
             manifest: PackageManifest {
                 version: info.version,
                 moc3_file: refs.moc.clone(),

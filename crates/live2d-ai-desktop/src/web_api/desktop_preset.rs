@@ -3,6 +3,9 @@
 use std::collections::BTreeSet;
 use std::sync::{Mutex, OnceLock};
 
+use crate::supervisor::performance_wiring::{ModelPerformance, bind_model_performance};
+use l2d::pose_stack::{Clip, ClipFrame};
+
 use l2d_preset::preset::{Anchor, Field, FieldCue, FieldMap, FieldRuntime, PlaybackClock, PresetSink, PresetTable};
 use serde_json::{Value, json};
 
@@ -40,6 +43,8 @@ pub struct DesktopPresetDriver {
     runtime: FieldRuntime,
     presets: PresetTable,
     writes: Vec<l2d_preset::preset::FrameWrite>,
+    clips: Vec<(String, Clip)>,
+    authored: Vec<l2d_preset::preset::AuthoredFrame>,
     clock: PlaybackClock,
     silent_sentences: BTreeSet<u64>,
     drained: bool,
@@ -100,6 +105,8 @@ impl DesktopPresetDriver {
             runtime,
             presets: PresetTable::builtin(),
             writes: Vec::new(),
+            clips: Vec::new(),
+            authored: Vec::new(),
             clock: PlaybackClock::default(),
             silent_sentences: BTreeSet::new(),
             drained: false,
@@ -230,8 +237,15 @@ impl DesktopPresetDriver {
         self.runtime.set_scales(scales);
     }
 
-    pub(super) fn set_model(&mut self, id: &str) {
+    pub(super) fn set_model(&mut self, id: &str, core: &l2d::renderer::ModelRendererCore) {
         self.runtime.set_map(FieldMap::for_model(id));
+        let ModelPerformance { bindings, clips } =
+            bind_model_performance(core.authored_catalog(), |target, param| {
+                core.supports_authored_target(target, param)
+            });
+        self.runtime.set_authored_bindings(bindings);
+        self.clips = clips;
+        self.authored.clear();
     }
 
     pub(super) fn preview(
@@ -243,8 +257,16 @@ impl DesktopPresetDriver {
             let mut seen = [false; 3];
             for cue in &cues {
                 let has_params = match cue.field {
-                    Field::Expression => cue.id.as_deref().is_some_and(|id| self.runtime.map().expression_targets(id).is_some()),
-                    _ => cue.x.is_some() || cue.y.is_some() || cue.z.is_some(),
+                    Field::Expression => cue
+                        .id
+                        .as_deref()
+                        .is_some_and(|id| self.runtime.map().expression_targets(id).is_some()),
+                    _ => {
+                        cue.x.is_some()
+                            || cue.y.is_some()
+                            || cue.z.is_some()
+                            || (cue.field == Field::Body && cue.id.as_deref() == Some("wave"))
+                    }
                 };
                 if !has_params || std::mem::replace(&mut seen[cue.field.index()], true) {
                     return false;
@@ -368,7 +390,9 @@ impl DesktopPresetDriver {
             }
         }
         let before = (self.face_id(), self.gesture_id());
-        self.writes = self.runtime.frame(self.clock.now_ms(), sink).writes;
+        let frame = self.runtime.frame(self.clock.now_ms(), sink);
+        self.writes = frame.writes;
+        self.authored = frame.authored;
         let after = (self.face_id(), self.gesture_id());
         if let (Some(id), None) = (before.0, &after.0) {
             self.released += 1;
@@ -378,6 +402,22 @@ impl DesktopPresetDriver {
             self.released += 1;
             self.events.push(PresetEvent::Expired { id });
         }
+    }
+
+    pub(super) fn authored_frames(&self) -> Vec<ClipFrame> {
+        self.authored
+            .iter()
+            .filter_map(|frame| {
+                let (_, clip) = self.clips.get(frame.index)?;
+                Some(ClipFrame {
+                    serial: frame.serial,
+                    clip: clip.clone(),
+                    elapsed: (frame.elapsed_ms / 1000.0) as f32,
+                    remaining: (frame.remaining_ms / 1000.0) as f32,
+                    strength: frame.strength,
+                })
+            })
+            .collect()
     }
 
     fn face_id(&self) -> Option<String> {
@@ -424,6 +464,13 @@ impl DesktopPresetDriver {
                 "queued_ms": cue.queued_at_wall_ms,
             })).collect::<Vec<_>>(),
             "values": self.writes.iter().map(|w| (w.param.clone(), w.value)).collect::<std::collections::BTreeMap<_,_>>(),
+            "authored": self.authored.iter().filter_map(|frame| {
+                self.clips.get(frame.index).map(|(file, _)| json!({
+                    "file": file,
+                    "serial": frame.serial,
+                    "elapsed_ms": frame.elapsed_ms,
+                }))
+            }).collect::<Vec<_>>(),
             "active_face": self.face_id(),
             "active_gesture": self.gesture_id(),
             "remaining_ms": self.remaining_ms(),

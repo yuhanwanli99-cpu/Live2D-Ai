@@ -45,6 +45,10 @@ pub(crate) fn mouth_write_ids(lip_sync: &[String], fallback: Option<&str>) -> Ve
     fallback.map(str::to_owned).into_iter().collect()
 }
 
+pub(crate) fn writes_mouth(ids: &[String], id: &str) -> bool {
+    ids.iter().any(|mouth| mouth == id)
+}
+
 /// 合成装载时真正要写眨眼的 id 名单（0.5.0 rc.2 优先级）。
 ///
 /// - `eye_blink` 非空：原样用组名单（bai 的组就是两个标准名，与回落路径逐值等价）；

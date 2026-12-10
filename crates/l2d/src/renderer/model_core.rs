@@ -18,7 +18,11 @@ use super::{
     GpuContext, InnerRenderer, RenderError, RenderTier, aspect_fit_transform, layout_transform,
     validate_size,
 };
-use crate::asset::ParamBinder;
+use crate::asset::{
+    ParamBinder,
+    authored::{Catalog, Target},
+    lip_sync,
+};
 use crate::model::LoadedModel;
 use crate::pose_stack::{DirectorBlend, PoseStack};
 
@@ -32,6 +36,7 @@ pub struct ModelRendererCore {
     binder: ParamBinder,
     /// 嘴张开的写入名单（装载时按 `Groups[LipSync]` / binder 回落定，见 [`Self::load_model`]）。
     mouth_ids: Vec<String>,
+    authored: Arc<Catalog>,
     /// 眨眼的写入名单（装载时按 `Groups[EyeBlink]` / binder 回落定，见 [`Self::load_model`]）。
     eye_ids: Vec<String>,
     /// 逻辑变换（Layout × 整画布；不含视口 aspect 修正）。
@@ -52,6 +57,7 @@ impl ModelRendererCore {
             stack: PoseStack::from_pose_map(Arc::new(ayagami::pose::PoseMap::new())),
             binder: ParamBinder::default(),
             mouth_ids: Vec::new(),
+            authored: Arc::default(),
             eye_ids: Vec::new(),
             transform: Affine2::IDENTITY,
             viewport: (1, 1),
@@ -91,6 +97,31 @@ impl ModelRendererCore {
     /// 当前嘴张开的写入名单（诊断 / 测试用；空 = 该模型没有可写的嘴通道）。
     pub fn mouth_write_ids(&self) -> &[String] {
         &self.mouth_ids
+    }
+
+    pub fn authored_catalog(&self) -> &Catalog {
+        &self.authored
+    }
+
+    pub fn set_authored_frames(&mut self, frames: Vec<crate::pose_stack::ClipFrame>) {
+        self.stack.set_authored_frames(frames);
+    }
+
+    pub fn supports_authored_target(&self, target: Target, id: &str) -> bool {
+        match target {
+            Target::Parameter => {
+                !lip_sync::writes_mouth(&self.mouth_ids, id)
+                    && self.stack.has_authored_target(false, id)
+            }
+            Target::PartOpacity => self.stack.has_authored_target(true, id),
+            Target::Model => {
+                id == "EyeBlink"
+                    && self
+                        .eye_ids
+                        .iter()
+                        .any(|id| self.supports_authored_target(Target::Parameter, id))
+            }
+        }
     }
 
     /// 当前眨眼的写入名单（诊断 / 测试用；空 = 该模型没有可写的眼通道）。
@@ -136,7 +167,9 @@ impl ModelRendererCore {
         };
         if self.binder.is_disabled(id) { return false; }
         let id = self.binder.resolve(id).unwrap_or(id);
-        if self.mouth_ids.iter().any(|mouth| mouth == id) { return false; }
+        if lip_sync::writes_mouth(&self.mouth_ids, id) {
+            return false;
+        }
         self.stack.set_director_parameter(id, blend, value)
     }
 
@@ -256,6 +289,9 @@ impl ModelRendererCore {
             binder.resolve(crate::asset::lip_sync::EYE_L_OPEN_PARAM),
             binder.resolve(crate::asset::lip_sync::EYE_R_OPEN_PARAM),
         );
+        self.stack
+            .bind_authored_groups(&self.eye_ids, &self.mouth_ids);
+        self.authored = Arc::clone(loaded.package().authored());
         self.binder = binder;
         Ok(())
     }

@@ -200,7 +200,7 @@ fn parse_v1(
             }
         }
         let [x, y, z] = axes.map(|(_, value)| value);
-        // id：expression 必填且必须在能力集（none 恒合法）；其余字段给 id 丢键。
+        // expression 使用能力集中的表情；body 可选挥手语义。
         let id = match cue.get("id") {
             Some(Value::String(s)) => Some(s.clone()),
             Some(_) => {
@@ -217,6 +217,8 @@ fn parse_v1(
                 continue;
             }
             Some(id)
+        } else if field == CueField::Body && id.as_deref() == Some("wave") {
+            id
         } else {
             if id.is_some() {
                 warnings.push(PlanWarning::IdNotAllowed { index });
@@ -309,14 +311,13 @@ fn parse_anchor(raw: &str, seg_count: u64) -> Option<CueAnchor> {
 ///
 /// 由本文件的常量拼出——边界就是校验器认的那一份（单一真源）。
 pub fn json_schema_strict(allow: &[String]) -> Value {
-    // T9：schema 的 expression enum **只留表情槽的 id**（能力集 ∩ 表情槽）+ none。
-    // 手势 id 不进 enum——它进了 enum 就等于邀请模型把它填到 id 上。
+    // 共享 id 词表包含能力集中的表情及 body 专用的 wave。
     let mut expression_ids: Vec<Value> = allow
         .iter()
         .filter(|id| is_expression_preset(id))
         .map(|id| json!(id))
         .collect();
-    expression_ids.push(json!("none"));
+    expression_ids.extend([json!("none"), json!("wave")]);
     json!({
         "type": "object",
         "additionalProperties": false,
@@ -345,7 +346,7 @@ pub fn json_schema_strict(allow: &[String]) -> Value {
                     "properties": {
                         "field": {
                             "type": "string",
-                            "description": "只演头与表情；body 已停用（交上来会被丢掉）。",
+                            "description": "body 控制身体或挥手，head 控制头部，expression 控制表情。",
                             "enum": ["body", "head", "expression"]
                         },
                         "x": { "type": "number", "minimum": AXIS_MIN, "maximum": AXIS_MAX },
@@ -354,7 +355,7 @@ pub fn json_schema_strict(allow: &[String]) -> Value {
                         "id": {
                             "type": "string",
                             "enum": expression_ids,
-                            "description": "expression 专用；none = 撤销哨兵。"
+                            "description": "expression 使用表情 id 或 none；body 可用 wave；head 省略 id。"
                         },
                         "intensity": {
                             "type": "integer",
