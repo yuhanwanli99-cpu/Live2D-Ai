@@ -14,6 +14,18 @@ const Duration hostPollGap = Duration(microseconds: 200000);
 
 const Duration hostReadyTimeout = Duration(seconds: 20);
 
+typedef StartupLock = Future<void> Function(
+  Future<void> Function() action, {
+  bool Function()? isCancelled,
+});
+
+class StartupLockTimeout implements Exception {
+  const StartupLockTimeout();
+
+  @override
+  String toString() => '另一启动器正在操作同一安装的宿主，请稍后重试。';
+}
+
 class LauncherController {
   LauncherController({
     required this.processes,
@@ -43,7 +55,7 @@ class LauncherController {
   final Duration readyTimeout;
   final Future<void> Function() pause;
   final Future<void> Function()? openSession;
-  final Future<void> Function(Future<void> Function())? withStartupLock;
+  final StartupLock? withStartupLock;
   final Future<int?> Function(int port, String exe)? findListeningHost;
   final int? Function(int pid)? processBirth;
   final Future<String?> Function(int port, int pid)? readLaunchId;
@@ -166,6 +178,14 @@ class LauncherController {
               : _busy(occupant),
         );
       });
+    } on StartupLockTimeout catch (error) {
+      _emit(
+        LauncherSnapshot(
+          phase: LauncherPhase.failed,
+          port: port,
+          message: error.toString(),
+        ),
+      );
     } finally {
       _op = false;
       _emit(snapshot);
@@ -195,6 +215,7 @@ class LauncherController {
     } catch (_) {
       // 启动错误已经由启动界面显示；退出仍需回收已经创建的进程。
     }
+    if (onlyCreated && _created == null) return;
     await _locked(() async {
       final exe = await locator.findExe();
       final target = onlyCreated ? _created : requested;
@@ -290,21 +311,38 @@ class LauncherController {
     return null;
   }
 
-  Future<void> _locked(Future<void> Function() action) =>
-      withStartupLock?.call(action) ?? action();
+  Future<void> _locked(
+    Future<void> Function() action, {
+    bool Function()? isCancelled,
+  }) => withStartupLock?.call(action, isCancelled: isCancelled) ?? action();
 
   Future<void> _startBody(int generation) async {
-    final task = _locked(() => _startLocked(generation));
-    _startingTask = task;
+    bool isCancelled() => _generation != generation;
     try {
-      await task;
-    } finally {
-      _startingTask = null;
+      await _locked(() async {
+        if (isCancelled()) return;
+        // 关窗只等待已经拿到锁的启动流程，以便接住尚未返回的进程。
+        final task = _startLocked(generation);
+        _startingTask = task;
+        try {
+          await task;
+        } finally {
+          _startingTask = null;
+        }
+      }, isCancelled: isCancelled);
+    } on StartupLockTimeout catch (error) {
+      if (isCancelled()) return;
+      _emit(
+        LauncherSnapshot(
+          phase: LauncherPhase.failed,
+          port: port,
+          message: error.toString(),
+        ),
+      );
     }
   }
 
   Future<void> _startLocked(int generation) async {
-    if (_generation != generation) return;
     final String? exe = await locator.findExe();
     if (_generation != generation) return;
     if (exe == null) {
@@ -360,6 +398,7 @@ class LauncherController {
         message: '正在启动宿主',
       ),
     );
+    if (_generation != generation) return;
     final StartedHost host;
     try {
       host = await processes.start(exePath: exe, port: port);

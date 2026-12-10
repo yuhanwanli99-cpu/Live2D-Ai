@@ -71,8 +71,11 @@ LauncherController buildDesktopController({
     pause: () => Future<void>.delayed(pollGap),
     withStartupLock: instanceFile == null || exe == null
         ? null
-        : (action) =>
-              _withStartupLock(File("${instanceFile.path}.lock"), action),
+        : (action, {isCancelled}) => _withStartupLock(
+            File('${instanceFile.path}.lock'),
+            action,
+            isCancelled: isCancelled,
+          ),
     findListeningHost: injected ? null : _findListeningHost,
     processBirth: injected || !Platform.isWindows ? null : WindowsProcess.birth,
     readLaunchId: injected ? null : _readLaunchId,
@@ -169,14 +172,36 @@ String installationInstanceKey(String exe, int port) {
   return '${key.toRadixString(16)}-$port';
 }
 
-Future<void> _withStartupLock(File file, Future<void> Function() action) async {
+Future<void> _withStartupLock(
+  File file,
+  Future<void> Function() action, {
+  bool Function()? isCancelled,
+}) async {
+  const timeout = Duration(seconds: 25);
+  const retryGap = Duration(microseconds: 100000);
+  final elapsed = Stopwatch()..start();
   final handle = await file.open(mode: FileMode.append);
   try {
-    await handle.lock(FileLock.blockingExclusive, 0, 1);
-    try {
-      await action();
-    } finally {
-      await handle.unlock(0, 1);
+    while (isCancelled?.call() != true) {
+      if (elapsed.elapsed >= timeout) throw const StartupLockTimeout();
+      try {
+        await handle.lock(FileLock.exclusive, 0, 1);
+      } on FileSystemException catch (error) {
+        final code = error.osError?.errorCode;
+        // Windows LockFileEx 与 POSIX fcntl 的锁冲突错误码。
+        final busy = Platform.isWindows
+            ? code == 33
+            : code == 13 || code == (Platform.isMacOS ? 35 : 11);
+        if (!busy) rethrow;
+        await Future<void>.delayed(retryGap);
+        continue;
+      }
+      try {
+        if (isCancelled?.call() != true) await action();
+      } finally {
+        await handle.unlock(0, 1);
+      }
+      return;
     }
   } finally {
     await handle.close();

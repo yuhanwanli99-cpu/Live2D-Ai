@@ -81,6 +81,45 @@ void main() {
     expect(processes.startCount, 2);
   });
 
+  testWidgets('等实例锁时关窗可直接退出，释放锁后也不创建宿主', (tester) async {
+    final release = Completer<void>();
+    bool Function()? cancelled;
+    var lockCalls = 0;
+    controller = LauncherController(
+      processes: processes,
+      ready: FakeReady()..ok = true,
+      occupants: FakeOccupant(),
+      store: MemoryInstanceStore(),
+      locator: FakeLocator(),
+      withStartupLock: (action, {isCancelled}) async {
+        lockCalls++;
+        cancelled = isCancelled;
+        await release.future;
+        await action(); // 模拟关闭与成功拿锁同时发生。
+      },
+    );
+    await tester.pumpWidget(
+      DesktopStartup(port: 18080, controller: controller),
+    );
+    expect(cancelled!(), isFalse);
+    expect(processes.startCount, 0);
+
+    AppExitResponse? response;
+    final exit = tester.binding.handleRequestAppExit().then((value) {
+      response = value;
+    });
+    await tester.pump();
+    expect(response, AppExitResponse.exit);
+    expect(cancelled!(), isTrue);
+    expect(lockCalls, 1);
+
+    release.complete();
+    await exit;
+    await tester.pumpAndSettle();
+    expect(processes.startCount, 0);
+    expect(processes.stopped, isEmpty);
+  });
+
   for (final throws in [true, false]) {
     testWidgets('取消退出后继续轮询（关闭抛错=$throws）', (tester) async {
       final child = _CloseProcesses();
@@ -99,7 +138,7 @@ void main() {
             _Packages(port, () => false, isReady: () => petReady),
         now: clock.call,
         pause: () async => clock.advance(const Duration(seconds: 1)),
-        withStartupLock: (action) async {
+        withStartupLock: (action, {isCancelled}) async {
           await closeGate?.future;
           if (lockFails) throw StateError('测试：文件锁被占用');
           await action();

@@ -123,13 +123,37 @@ void main() {
       rig.processes.gate = gate;
       final pending = rig.controller.start();
       await _untilPhase(rig.controller, LauncherPhase.starting);
-      final close = rig.controller.close();
+      expect(rig.processes.startCount, 1);
+      var closed = false;
+      final close = rig.controller.close().then((_) => closed = true);
+      await Future<void>.delayed(Duration.zero);
+      expect(closed, isFalse);
       final exe = rig.locator.exe!;
       rig.processes.aliveWith(42, exe);
       gate.complete(StartedHost(pid: 42, exePath: exe, output: _emptyOutput));
       await Future.wait([pending, close]);
       expect(rig.processes.stopped, [42]);
       expect(rig.store.record, isNull);
+    });
+
+    test('等实例锁超时显示占用提示，释放后重试可正常启动', () async {
+      var locked = true;
+      final rig = _Rig(
+        lock: (action, {isCancelled}) async {
+          if (locked) throw const StartupLockTimeout();
+          await action();
+        },
+      );
+      rig.ready.ok = true;
+      await rig.controller.start();
+      expect(rig.controller.snapshot.phase, LauncherPhase.failed);
+      expect(rig.controller.snapshot.message, contains('请稍后重试'));
+      expect(rig.processes.startCount, 0);
+
+      locked = false;
+      await rig.controller.start();
+      expect(rig.controller.snapshot.phase, LauncherPhase.ready);
+      expect(rig.processes.startCount, 1);
     });
 
     for (final listening in [false, true]) {
@@ -541,13 +565,18 @@ Future<void> _untilPhase(LauncherController controller, LauncherPhase phase) {
 class _Rig {
   int opened = 0;
 
-  _Rig({int? Function(int)? listener, Future<void> Function()? pause}) {
+  _Rig({
+    int? Function(int)? listener,
+    Future<void> Function()? pause,
+    StartupLock? lock,
+  }) {
     controller = LauncherController(
       processes: processes,
       ready: ready,
       occupants: occupants,
       store: store,
       locator: locator,
+      withStartupLock: lock,
       findListeningHost: listener == null
           ? null
           : (port, _) async => listener(port),
