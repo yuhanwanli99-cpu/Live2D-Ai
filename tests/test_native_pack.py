@@ -89,7 +89,8 @@ def test_pack_writes_manifest_zip_and_external_sums(tmp_path: Path) -> None:
     assert manifest["product"] == "Live2D-Ai"
     assert manifest["version"] == "0.8.0-rc.5"
     assert manifest["variant"] == "noskin"
-    assert manifest["sources"] == {"host": "68a14cae", "launcher": "68a14cae"}
+    assert manifest["sources"] == {"host": "68a14cae", "launcher": "68a14cae", "desk_pet": "none"}
+    assert manifest["function_packages"] == []
     assert manifest["toolchain"]["rustc"] == "1.98.1"
     assert manifest["hosted_protocols"] == ["1", "2"]
     assert "flutter_windows.dll" in manifest["runtime_components"]
@@ -160,29 +161,77 @@ def test_payload_requires_docs_and_programs(tmp_path: Path) -> None:
         pack.pack(payload=docs_only, out_dir=tmp_path / "out2", version="0.8.0", variant="x")
 
 
-def test_function_package_manifest_and_files(tmp_path: Path) -> None:
-    payload = make_payload(
-        tmp_path,
-        {
-            "mods-packages/desk-pet/desk-pet.exe": b"MZ pet",
-            "mods-packages/desk-pet/mod.toml": b"[package]",
-        },
-    )
-    summary = pack_once(
-        payload,
-        tmp_path / "out",
-        desk_pet=("mods-packages/desk-pet", "desk-pet", "2.0.0"),
-    )
-    assert summary["function_packages"] == ["desk-pet"]
-    manifest = json.loads((payload / pack.MANIFEST_NAME).read_text(encoding="utf-8"))
-    package = manifest["function_packages"][0]
-    assert package["id"] == "desk-pet"
-    assert package["version"] == "2.0.0"
-    assert package["protocol"] == "2"
-    paths = {entry["path"] for entry in package["files"]}
-    assert "mods-packages/desk-pet/desk-pet.exe" in paths
-    # 功能包独立版本打进去，但基础文件仍然逐条有哈希。
-    assert "mods-packages/desk-pet/mod.toml" in paths
+def _make_desk_pet(folder: Path) -> tuple[str, str]:
+    binary = b"MZ pet"
+    commit = "c" * 40
+    digest = hashlib.sha256(binary).hexdigest()
+    _write(folder, "desk-pet.exe", binary)
+    _write(folder, "mod.toml", (
+        'id = "desk-pet"\nname = "桌宠"\nversion = "2.0.0"\n'
+        'schema = 2\napi_version = 1\nkind = "process"\nprotocol = "2"\n'
+        'entry = "desk-pet.exe"\n'
+    ).encode("utf-8"))
+    _write(folder, pack.DESK_PET_BUILD_SOURCE, json.dumps({
+        "source_commit": commit, "entry": "desk-pet.exe", "sha256": digest,
+    }).encode())
+    return commit, digest
+
+
+@pytest.mark.parametrize("standalone", [True, False])
+def test_desk_pet_build_source_and_digest_in_zip(tmp_path: Path, standalone: bool) -> None:
+    payload = make_payload(tmp_path)
+    packages = tmp_path / "packages"
+    folder = packages / "desk-pet-artifact"
+    commit, digest = _make_desk_pet(folder)
+    if standalone:
+        options = {"desk_pet": (folder, "desk-pet", "2.0.0")}
+    else:
+        ids = ["a2a", "external-input", "memory", "persona", "voice-input"]
+        for package_id in ids:
+            _make_function_package(packages, package_id, package_id)
+        options = {"function_packages_dir": packages,
+                   "function_package_sources": {package_id: "b" * 40 for package_id in ids}}
+    summary = pack_once(payload, tmp_path / "out", **options)
+    assert len(summary["function_packages"]) == (1 if standalone else 6)
+    with zipfile.ZipFile(summary["zip"]) as archive:
+        manifest = json.loads(archive.read(pack.MANIFEST_NAME))
+        assert manifest["sources"]["desk_pet"] == commit
+        package = next(item for item in manifest["function_packages"] if item["id"] == "desk-pet")
+        assert package["version"] == "2.0.0"
+        assert package["protocol"] == "2"
+        assert package["source_commit"] == commit
+        assert package["entry_sha256"] == digest
+        path = "mods-packages/desk-pet/desk-pet.exe"
+        for records in [package["files"], manifest["files"]]:
+            assert next(item for item in records if item["path"] == path)["sha256"] == digest
+        assert hashlib.sha256(archive.read(path)).hexdigest() == digest
+        assert f"mods-packages/desk-pet/{pack.DESK_PET_BUILD_SOURCE}" not in archive.namelist()
+
+
+@pytest.mark.parametrize("problem", ["missing-source", "changed-binary", "conflicting-source"])
+def test_desk_pet_rejects_inconsistent_build_source(tmp_path: Path, problem: str) -> None:
+    payload = make_payload(tmp_path)
+    packages = tmp_path / "packages"
+    folder = packages / "desk-pet"
+    _make_desk_pet(folder)
+    sources = {}
+    if problem == "missing-source":
+        (folder / pack.DESK_PET_BUILD_SOURCE).unlink()
+        sources["desk-pet"] = "c" * 40
+    elif problem == "changed-binary":
+        _write(folder, "desk-pet.exe", b"changed")
+    else:
+        sources["desk-pet"] = "d" * 40
+    with pytest.raises(pack.PackError, match="桌宠构建|桌宠源码"):
+        pack_once(payload, tmp_path / "out", function_packages_dir=packages,
+                  function_package_sources=sources)
+    assert not (payload / "mods-packages").exists()
+
+
+def test_pre_staged_desk_pet_cannot_bypass_provenance(tmp_path: Path) -> None:
+    payload = make_payload(tmp_path, {"mods-packages/desk-pet/desk-pet.exe": b"MZ pet"})
+    with pytest.raises(pack.PackError, match="缺少桌宠构建来源"):
+        pack_once(payload, tmp_path / "out")
 
 
 def _make_function_package(root: Path, folder: str, package_id: str) -> Path:

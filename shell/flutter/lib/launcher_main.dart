@@ -128,24 +128,37 @@ class _DesktopStartupState extends State<DesktopStartup> {
     _lifecycle = AppLifecycleListener(
       onExitRequested: () async {
         _closing = true;
-        _poll?.cancel();
         try {
           await _controller.close();
         } catch (error) {
-          _closing = false;
-          if (mounted) setState(() => _error = '关闭宿主失败：$error');
-          return AppExitResponse.cancel;
+          return _cancelExit('关闭宿主失败：$error');
         }
         if (_controller.startedPid != null &&
             _controller.snapshot.phase == LauncherPhase.failed) {
-          _closing = false;
-          if (mounted) setState(() => _error = _controller.snapshot.message);
-          return AppExitResponse.cancel;
+          return _cancelExit(_controller.snapshot.message);
         }
         return AppExitResponse.exit;
       },
     );
     unawaited(_start());
+  }
+
+  AppExitResponse _cancelExit(String message) {
+    _closing = false;
+    if (mounted) {
+      setState(() {
+        _error = message;
+        _recovering = _controller.snapshot.phase != LauncherPhase.ready;
+      });
+      if (!widget.directSession && _app == null) _ensurePolling();
+    }
+    return AppExitResponse.cancel;
+  }
+
+  void _ensurePolling() {
+    _poll ??= Timer.periodic(const Duration(seconds: 1), (_) {
+      unawaited(_readStatus());
+    });
   }
 
   @override
@@ -174,10 +187,8 @@ class _DesktopStartupState extends State<DesktopStartup> {
       if (widget.directSession) {
         await _openSession();
       } else {
+        _ensurePolling();
         await _readStatus();
-        _poll ??= Timer.periodic(const Duration(seconds: 1), (_) {
-          unawaited(_readStatus());
-        });
       }
     } catch (error) {
       if (mounted) setState(() => _error = '$error');

@@ -23,8 +23,12 @@ scripts/pack-native-windows.ps1 编排；本模块不调用任何编译器。
         --toolchain rustc=1.98.1 --toolchain flutter=3.50.1 \
         --protocol 1 --protocol 2 \
         --docs README.txt RELEASE_NOTES.md VERSION-COMPAT.md \
-        --desk-pet-dir mods-packages/desk-pet --desk-pet-id desk-pet \
+        --desk-pet-dir build/desk-pet --desk-pet-id desk-pet \
         --desk-pet-version 2.0.0
+
+桌宠构建完成时，在同一产物目录保存 UTF-8 `build-source.json`，字段为
+`source_commit`（完整构建提交）、`entry`（相对入口，如 `desk-pet.exe`）
+及 `sha256`（构建入口的 SHA-256）。打包会用实际入包的入口复核摘要。
 """
 
 from __future__ import annotations
@@ -43,6 +47,8 @@ from pathlib import Path, PureWindowsPath
 
 MANIFEST_NAME = "pack-manifest.json"
 SUMS_NAME = "SHA256SUMS.txt"
+DESK_PET_BUILD_SOURCE = "build-source.json"
+FULL_COMMIT = r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}"
 # 确定性 ZIP 时间戳（1980-01-01 是 ZIP/DOS 能表示的最早时间；不随打包机时钟变）。
 ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
 
@@ -219,6 +225,23 @@ def build_manifest(
             raise PackError(
                 f"功能包 {package.get('id')} 的文件不在 payload 清单里：" + "、".join(missing)
             )
+    desk_pet = next((package for package in function_packages if package["id"] == "desk-pet"), None)
+    pet_executables = {path for path in package_files if Path(path).name.lower() == "desk-pet.exe"}
+    if desk_pet is None:
+        if pet_executables:
+            raise PackError("发现 desk-pet.exe，缺少桌宠构建来源")
+        pet_commit = "none"
+    else:
+        pet_entry = f"{desk_pet['dir']}/{desk_pet['entry']}"
+        pet_commit = desk_pet["source_commit"]
+        pet_digest = next((item for item in digests if item.path == pet_entry), None)
+        if (pet_executables != {pet_entry} or not isinstance(pet_commit, str)
+                or not re.fullmatch(FULL_COMMIT, pet_commit)
+                or pet_digest is None or pet_digest.sha256 != desk_pet.get("entry_sha256")):
+            raise PackError("桌宠入口的源码提交或 SHA-256 与构建来源不匹配")
+    if "desk_pet" in sources and sources["desk_pet"].lower() != pet_commit:
+        raise PackError("指定的桌宠源码提交与构建来源不匹配")
+    sources = {**sources, "desk_pet": pet_commit}
     runtime = [name for name in RUNTIME_COMPONENTS if name in package_files]
     return {
         "product": product,
@@ -286,6 +309,7 @@ def _collect_function_package(
     protocol: str,
     source_commit: str | None,
     dependencies: list[str],
+    entry_sha256: str | None = None,
 ) -> dict:
     prefix = dir_rel.rstrip("/") + "/"
     files = [digest for digest in digests if digest.path.startswith(prefix)]
@@ -302,31 +326,58 @@ def _collect_function_package(
         "protocol": protocol,
         "entry": entry,
         "source_commit": source_commit,
+        **({"entry_sha256": entry_sha256} if entry_sha256 is not None else {}),
         "dependencies": dependencies,
         "files": [digest.to_json() for digest in files],
     }
 
 
+def _desk_pet_build_source(folder: Path, entry: str) -> tuple[str, str]:
+    source = folder / DESK_PET_BUILD_SOURCE
+    try:
+        metadata = json.loads(source.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as exc:
+        raise PackError(f"读取桌宠构建来源失败：{source}：{exc}") from exc
+    if not isinstance(metadata, dict):
+        raise PackError(f"桌宠构建来源格式无效：{source}")
+    commit, digest = metadata.get("source_commit"), metadata.get("sha256")
+    if (not isinstance(commit, str) or not re.fullmatch(FULL_COMMIT, commit)
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)
+            or metadata.get("entry") != entry):
+        raise PackError(f"桌宠构建来源缺少有效的提交、入口或 SHA-256：{source}")
+    if sha256_file(folder / entry) != digest.lower():
+        raise PackError(f"桌宠构建产物的 SHA-256 与构建来源不匹配：{folder / entry}")
+    return commit.lower(), digest.lower()
+
+
 def _stage_function_packages(
-    root: Path, payload: Path, sources: dict[str, str], protocols: list[str]
+    root: Path | None, payload: Path, sources: dict[str, str], protocols: list[str],
+    desk_pet: tuple[Path, str, str] | None,
 ) -> list[dict]:
     try:
         import tomllib
     except ImportError as exc:
-        raise PackError("多个可选功能包需要 Python 3.11 或更新版本") from exc
+        raise PackError("打包功能包需要 Python 3.11 或更新版本") from exc
 
-    if not root.is_dir() or _is_link(root):
-        raise PackError(f"功能包来源必须是普通目录：{root}")
     distribution = payload / "mods-packages"
-    if root.resolve() == distribution.resolve() or distribution.resolve().is_relative_to(root.resolve()):
-        raise PackError("功能包来源不能包含输出的 mods-packages 目录")
+    folders = []
+    if root is not None:
+        if not root.is_dir() or _is_link(root):
+            raise PackError(f"功能包来源必须是普通目录：{root}")
+        if distribution.resolve().is_relative_to(root.resolve()):
+            raise PackError("功能包来源不能包含输出的 mods-packages 目录")
+        folders.extend(sorted(root.iterdir()))
+    if desk_pet is not None:
+        folders.append(desk_pet[0])
     if distribution.exists() and _is_link(distribution):
         raise PackError(f"功能包输出不能是链接：{distribution}")
     packages = []
     seen = set()
-    for folder in sorted(root.iterdir()):
-        if _is_link(folder) or not folder.is_dir():
+    for folder in folders:
+        if not folder.is_dir() or _is_link(folder):
             raise PackError(f"功能包来源下只能有普通包目录：{folder}")
+        if distribution.resolve().is_relative_to(folder.resolve()):
+            raise PackError(f"功能包来源不能包含输出的 mods-packages 目录：{folder}")
         files = _iter_payload_files(folder, skip_generated=False)
         entries = {_rel_posix(folder, path) for path in files}
         if "mod.toml" not in entries:
@@ -364,8 +415,20 @@ def _stage_function_packages(
         if any(not re.fullmatch(r"[a-z][a-z0-9-]{0,63}(?:@[a-zA-Z0-9.+-]+)?", dep)
                for dep in dependencies):
             raise PackError(f"功能包依赖无效：{package_id}")
+        if (desk_pet is not None and folder == desk_pet[0]
+                and ((package_id, version) != desk_pet[1:] or package_id != "desk-pet")):
+            raise PackError("单独提供的桌宠目录必须匹配指定的 id 与版本")
         commit = sources.get(package_id, "")
-        if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", commit):
+        entry_sha256 = None
+        if package_id == "desk-pet":
+            if DESK_PET_BUILD_SOURCE not in entries:
+                raise PackError(f"缺少桌宠构建来源：{folder / DESK_PET_BUILD_SOURCE}")
+            actual_commit, entry_sha256 = _desk_pet_build_source(folder, entry)
+            if commit and commit.lower() != actual_commit:
+                raise PackError("指定的桌宠源码提交与构建来源不匹配")
+            commit = actual_commit
+            files = [path for path in files if path != folder / DESK_PET_BUILD_SOURCE]
+        if not re.fullmatch(FULL_COMMIT, commit):
             raise PackError(f"功能包需要完整源码提交：{package_id}")
         for relative in entries:
             _check_forbidden(payload, f"mods-packages/{package_id}/{relative}")
@@ -373,8 +436,9 @@ def _stage_function_packages(
             "dir_rel": f"mods-packages/{package_id}", "package_id": package_id,
             "version": version, "entry": entry, "protocol": protocol,
             "source_commit": commit.lower(), "dependencies": dependencies,
+            "entry_sha256": entry_sha256,
         }))
-    if set(sources) != seen:
+    if set(sources) - seen:
         raise PackError("功能包源码提交列表含未打包的 id：" + "、".join(sorted(set(sources) - seen)))
     for destination, files, folder, _ in packages:
         for path in files:
@@ -400,7 +464,7 @@ def pack(
     licenses: list[str] | None = None,
     zip_name: str | None = None,
     setup_path: Path | None = None,
-    desk_pet: tuple[str, str, str] | None = None,
+    desk_pet: tuple[Path, str, str] | None = None,
     function_packages_dir: Path | None = None,
     function_package_sources: dict[str, str] | None = None,
 ) -> dict:
@@ -413,24 +477,13 @@ def pack(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     metadata = []
-    if function_package_sources and function_packages_dir is None:
-        raise PackError("功能包源码提交列表需要同时指定功能包来源目录")
-    if function_packages_dir is not None:
+    if function_packages_dir is not None or desk_pet is not None or function_package_sources:
         metadata = _stage_function_packages(
-            function_packages_dir, payload, function_package_sources or {}, protocols
+            function_packages_dir, payload, function_package_sources or {}, protocols, desk_pet
         )
     files = validate_payload(payload, docs)
     digests = collect_digests(payload, files)
     function_packages = [_collect_function_package(digests=digests, **item) for item in metadata]
-    if desk_pet is not None:
-        dir_rel, package_id, package_version = desk_pet
-        function_packages.append(
-            _collect_function_package(
-                dir_rel, package_id, package_version, digests,
-                entry=package_id + ".exe", protocol="2",
-                source_commit=(sources or {}).get("desk_pet"), dependencies=[],
-            )
-        )
     manifest = build_manifest(
         version=version,
         variant=variant,
@@ -478,7 +531,7 @@ def _cmd_pack(args: argparse.Namespace) -> int:
     if args.desk_pet_dir:
         if not args.desk_pet_id or not args.desk_pet_version:
             raise PackError("--desk-pet-dir 需要同时给 --desk-pet-id 与 --desk-pet-version")
-        desk_pet = (args.desk_pet_dir, args.desk_pet_id, args.desk_pet_version)
+        desk_pet = (Path(args.desk_pet_dir), args.desk_pet_id, args.desk_pet_version)
     summary = pack(
         payload=Path(args.payload),
         out_dir=Path(args.out),
@@ -520,7 +573,7 @@ def build_parser() -> argparse.ArgumentParser:
     pack_cmd.add_argument("--license", action="append", default=[], help="许可证文件相对路径")
     pack_cmd.add_argument("--zip-name", default=None)
     pack_cmd.add_argument("--setup", default=None, help="可选安装程序路径（只进外部 SHA256SUMS）")
-    pack_cmd.add_argument("--desk-pet-dir", default=None, help="功能包相对目录，如 mods-packages/desk-pet")
+    pack_cmd.add_argument("--desk-pet-dir", default=None, help="桌宠构建产物目录（包含 build-source.json）")
     pack_cmd.add_argument("--desk-pet-id", default=None)
     pack_cmd.add_argument("--desk-pet-version", default=None)
     pack_cmd.add_argument("--function-packages-dir", default=None, help="已构建功能包的父目录")

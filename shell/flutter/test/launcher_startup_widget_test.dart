@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:ui' show AppExitResponse;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:live2d_ai_shell/launcher/controller.dart';
@@ -6,7 +9,7 @@ import 'package:live2d_ai_shell/launcher/host_port.dart';
 import 'package:live2d_ai_shell/launcher_main.dart';
 
 import 'launcher_state_test.dart'
-    show FakeLocator, FakeOccupant, FakeProcesses, FakeReady;
+    show FakeLocator, FakeOccupant, FakeProcesses, FakeReady, ManualClock;
 
 void main() {
   late FakeProcesses processes;
@@ -78,6 +81,72 @@ void main() {
     expect(processes.startCount, 2);
   });
 
+  for (final throws in [true, false]) {
+    testWidgets('取消退出后继续轮询（关闭抛错=$throws）', (tester) async {
+      final child = _CloseProcesses();
+      final clock = ManualClock();
+      Completer<void>? closeGate;
+      var lockFails = false;
+      var reads = 0;
+      var petReady = false;
+      controller = LauncherController(
+        processes: child,
+        ready: FakeReady()..ok = true,
+        occupants: FakeOccupant(),
+        store: MemoryInstanceStore(),
+        locator: FakeLocator(),
+        functionPackageInstaller: (port) =>
+            _Packages(port, () => false, isReady: () => petReady),
+        now: clock.call,
+        pause: () async => clock.advance(const Duration(seconds: 1)),
+        withStartupLock: (action) async {
+          await closeGate?.future;
+          if (lockFails) throw StateError('测试：文件锁被占用');
+          await action();
+        },
+      );
+      await tester.pumpWidget(
+        DesktopStartup(
+          port: 18080,
+          controller: controller,
+          readHostStatus: (_) async {
+            reads++;
+            return {'pid': child.alive.single};
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(reads, 1);
+      expect(find.text('功能包 0 / 1 已就绪'), findsOneWidget);
+
+      final gate = closeGate = Completer<void>();
+      lockFails = throws;
+      child.stopFails = !throws;
+      final firstExit = tester.binding.handleRequestAppExit();
+      await tester.pump(const Duration(seconds: 1));
+      expect(reads, 1);
+      gate.complete();
+      expect(await firstExit, AppExitResponse.cancel);
+      await tester.pump();
+      expect(find.textContaining('测试：'), findsOneWidget);
+      expect(child.alive, hasLength(1));
+
+      closeGate = null;
+      lockFails = child.stopFails = false;
+      petReady = true;
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 1));
+      expect(reads, 3);
+      expect(find.text('功能包 1 / 1 已就绪'), findsOneWidget);
+
+      expect(await tester.binding.handleRequestAppExit(), AppExitResponse.exit);
+      expect(child.alive, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 2));
+      expect(reads, 3);
+    });
+  }
+
   testWidgets('桌宠操作错误在刷新成功后仍显示，直到重试成功', (tester) async {
     await open(tester);
     final action = find.widgetWithText(OutlinedButton, '重试桌宠');
@@ -96,9 +165,11 @@ void main() {
 }
 
 class _Packages extends FunctionPackageInstaller {
-  _Packages(int port, this.fails) : super(port: port, baseDir: 'test');
+  _Packages(int port, this.fails, {this.isReady})
+    : super(port: port, baseDir: 'test');
 
   final bool Function() fails;
+  final bool Function()? isReady;
 
   @override
   Future<List<InstalledFunctionPackage>> listInstalled() async => const [
@@ -113,11 +184,21 @@ class _Packages extends FunctionPackageInstaller {
 
   @override
   Future<Map<String, ({bool ready, String? issue})>> runtimeStatus() async => {
-    'desk-pet': (ready: false, issue: null),
+    'desk-pet': (ready: isReady?.call() ?? false, issue: null),
   };
 
   @override
   Future<void> retry(String id, {String? model}) async {
     if (fails()) throw StateError('测试：模型文件缺失');
+  }
+}
+
+class _CloseProcesses extends FakeProcesses {
+  bool stopFails = false;
+
+  @override
+  Future<void> stop(int pid) async {
+    if (stopFails) throw StateError('测试：进程暂时无法停止');
+    await super.stop(pid);
   }
 }

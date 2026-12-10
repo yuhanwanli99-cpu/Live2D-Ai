@@ -21,13 +21,13 @@
   Flutter Windows release 产物目录（含 live2d-ai-launcher.exe、flutter_windows.dll、data\）。
 
 .PARAMETER DeskPetDir
-  可选：桌宠功能包目录（含 mod.toml 与 desk-pet.exe）。给出时打进 mods-packages\desk-pet。
+  可选：桌宠构建产物目录（含 mod.toml、desk-pet.exe 和 build-source.json）。
 
 .PARAMETER FunctionPackagesDir
-  可选：已构建的功能包的父目录。每个子目录包含 mod.toml 和入口程序。需要 Python 3.11 或更新版本。
+  可选：已构建的功能包的父目录。每个子目录包含 mod.toml 和入口程序，桌宠还需 build-source.json。需要 Python 3.11 或更新版本。
 
 .PARAMETER FunctionPackageSources
-  可选：随包 Mod 的源码提交，以 @{ '包ID' = '完整提交哈希' } 传入。
+  随包 Mod 的源码提交，以 @{ '包ID' = '完整提交哈希' } 传入。桌宠可省略此项，由构建产物提供。
 
 .PARAMETER VCRuntimeDir
   可选：VC++ 运行库 DLL 目录；缺省自动在 Visual Studio BuildTools Redist 里找。
@@ -36,7 +36,7 @@
   输出目录；缺省 <repo>\build\native\out。
 
 .PARAMETER SourceHost / SourceLauncher / SourceDeskPet
-  源码提交身份（进包内 manifest）。缺省尝试从各自 git 仓库读取。
+  宿主和启动器缺省从 Git 读取。SourceDeskPet 仅用于核对桌宠产物内的构建来源。
 
 .PARAMETER RustcVersion / FlutterVersion
   构建工具链版本（进包内 manifest）。缺省为 unknown（并打印警告）。
@@ -210,8 +210,6 @@ if (-not (Test-Path (Join-Path $LauncherDir 'data'))) {
 if ($DeskPetDir) {
   if (-not (Test-Path $DeskPetDir)) { Fail "DeskPetDir 不存在：$DeskPetDir" }
   $DeskPetDir = (Resolve-Path $DeskPetDir).Path
-  if (-not (Test-Path (Join-Path $DeskPetDir 'mod.toml'))) { Fail "DeskPetDir 缺 mod.toml：$DeskPetDir" }
-  if (-not (Test-Path (Join-Path $DeskPetDir 'desk-pet.exe'))) { Fail "DeskPetDir 缺 desk-pet.exe：$DeskPetDir" }
   if (-not $DeskPetVersion) { Fail '给了 DeskPetDir 就必须给 DeskPetVersion（功能包独立版本）' }
 }
 if ($FunctionPackagesDir) {
@@ -297,20 +295,9 @@ foreach ($name in @('install-common.ps1', 'uninstall.ps1', 'uninstall.cmd')) {
   Copy-Relative (Join-Path $repo ('packaging/windows/install/' + $name)) $payload $name
 }
 
-# 5) 可选功能包：独立版本目录
-if ($DeskPetDir) {
-  $deskPetDst = Join-Path $payload 'mods-packages\desk-pet'
-  New-Item -ItemType Directory -Path $deskPetDst -Force | Out-Null
-  Copy-Item -Path (Join-Path $DeskPetDir '*') -Destination $deskPetDst -Recurse -Force
-  Write-Step "功能包 desk-pet $DeskPetVersion -> mods-packages\desk-pet"
-}
-
-# 6) 身份：源码/工具链缺省值
+# 源码与工具链身份。桌宠构建来源由打包器从产物目录读取。
 $hostCommit = Resolve-GitCommit $repo $SourceHost
 $launcherCommit = Resolve-GitCommit $repo $SourceLauncher
-if ($DeskPetDir -and -not $SourceDeskPet) {
-  $SourceDeskPet = Resolve-GitCommit (Split-Path -Parent $DeskPetDir) ''
-}
 if (-not $hostCommit) { Fail '缺宿主源码提交：`-SourceHost <commit>`，或确保当前目录的 Git 能解析该工作树（Windows Git 不能解析 WSL worktree，需显式传）' }
 if (-not $launcherCommit) { Fail '缺启动器源码提交：`-SourceLauncher <commit>`（原因同上）' }
 # 工作树是否干净进 manifest：发布物必须能区分「从提交构建」与「带未提交改动构建」。
@@ -351,14 +338,12 @@ $pyArgs = @(
 ) + $licenseArgs
 if ($DeskPetDir) {
   $pyArgs += @(
-    '--desk-pet-dir', 'mods-packages/desk-pet',
+    '--desk-pet-dir', $DeskPetDir,
     '--desk-pet-id', 'desk-pet',
     '--desk-pet-version', $DeskPetVersion
   )
-  if ($SourceDeskPet) { $pyArgs += @('--source', "desk_pet=$SourceDeskPet") }
-} else {
-  $pyArgs += @('--source', 'desk_pet=none')
 }
+if ($SourceDeskPet) { $pyArgs += @('--source', "desk_pet=$SourceDeskPet") }
 if ($FunctionPackagesDir) {
   $pyArgs += @('--function-packages-dir', $FunctionPackagesDir)
   foreach ($id in ($FunctionPackageSources.Keys | Sort-Object)) {
