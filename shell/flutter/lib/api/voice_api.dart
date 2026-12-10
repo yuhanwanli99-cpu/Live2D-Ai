@@ -57,7 +57,10 @@ class VoiceApi {
       final Map<String, Object?> error = body['error'] is Map
           ? _stringKeys(body['error']! as Map<Object?, Object?>)
           : const <String, Object?>{};
-      final String code = _str(error['code']);
+      final Object? details = error['details'];
+      final String code = details is Map && details['code'] is String
+          ? details['code'] as String
+          : _str(error['code']);
       throw ApiException(
         code.isEmpty ? 'http_${response.statusCode}' : code,
         _str(error['message']),

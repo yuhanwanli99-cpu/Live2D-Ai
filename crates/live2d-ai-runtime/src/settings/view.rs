@@ -242,7 +242,7 @@ pub fn settings_to_view(s: &AppSettings) -> SettingsView {
         tts: (&s.tts).into(),
         persona: (&s.persona).into(),
         action: (&s.action).into(),
-        performance: (&s.performance).into(),
+        performance: (&s.effective_performance()).into(),
         dev_mode: s.dev_mode,
         // 纯展示口径没有 registry：没有「当前模型」可言 → 空串。
         active_model_id: String::new(),
@@ -281,7 +281,8 @@ pub fn settings_to_view_with_keys(
     let mut view = settings_to_view(s);
     view.llm.has_api_key = key_is_ready(s.llm.api_key_env.as_deref(), lookup);
     view.tts.has_api_key = key_is_ready(s.tts.api_key_env.as_deref(), lookup);
-    view.performance.has_api_key = key_is_ready(s.performance.api_key_env.as_deref(), lookup);
+    view.performance.has_api_key =
+        key_is_ready(s.effective_performance().api_key_env.as_deref(), lookup);
     view
 }
 

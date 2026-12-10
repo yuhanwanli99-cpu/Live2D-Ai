@@ -117,10 +117,12 @@ pub(crate) fn install_web_capabilities(
         session_prompts: Some(ctx.supervisor_slot.mod_session_prompts()),
         text_generate: {
             let status = Arc::clone(&ctx.status_ctx);
-            Some(Arc::new(move |text| {
-                text_service::generate_with_settings(
+            Some(Arc::new(move |system, text, timeout_ms| {
+                text_service::generate_messages_with_settings(
                     &status.settings_snapshot(),
+                    system,
                     text,
+                    timeout_ms,
                     &live2d_ai_runtime::secrets::lookup,
                 )
             }))

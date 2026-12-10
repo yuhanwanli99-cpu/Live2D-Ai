@@ -35,6 +35,16 @@ pub(super) fn generate_with_settings(
     text: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<String, String> {
+    generate_messages_with_settings(settings, None, text, None, lookup)
+}
+
+pub(super) fn generate_messages_with_settings(
+    settings: &live2d_ai_runtime::AppSettings,
+    system: Option<&str>,
+    text: &str,
+    timeout_ms: Option<u64>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<String, String> {
     let llm = llm_config_for(settings, lookup)?;
     let client = OpenAiClient::new(llm, TtsConfig::new("", "unused"))
         .map_err(|_| "构建 LLM 客户端失败（错误码 llm_client_build）".to_string())?;
@@ -42,16 +52,31 @@ pub(super) fn generate_with_settings(
         .enable_all()
         .build()
         .map_err(|_| "构建异步运行时失败（错误码 llm_runtime_build）".to_string())?;
-    let text = text.to_string();
-    runtime.block_on(async move {
-        let stream = client
-            .chat_stream(&[ChatMessage::user(text)])
+    let mut messages = Vec::with_capacity(2);
+    if let Some(system) = system.filter(|prompt| !prompt.is_empty()) {
+        messages.push(ChatMessage::system(system));
+    }
+    messages.push(ChatMessage::user(text));
+    runtime.block_on(async {
+        let generate = async {
+            let stream = client
+                .chat_stream(&messages)
+                .await
+                .map_err(|e| sanitize_llm_error(&e))?;
+            // 思考（ReasoningDelta）在收集器里被丢弃，不进 A2A 正文。
+            live2d_ai_runtime::collect_chat_text(stream)
+                .await
+                .map_err(|e| sanitize_llm_error(&e))
+        };
+        match timeout_ms {
+            Some(ms) => tokio::time::timeout(
+                std::time::Duration::from_millis(ms.clamp(100, 30_000)),
+                generate,
+            )
             .await
-            .map_err(|e| sanitize_llm_error(&e))?;
-        // 思考（ReasoningDelta）在收集器里被丢弃，不进 A2A 正文。
-        live2d_ai_runtime::collect_chat_text(stream)
-            .await
-            .map_err(|e| sanitize_llm_error(&e))
+            .map_err(|_| "上游对话超时（llm_timeout）".to_string())?,
+            None => generate.await,
+        }
     })
 }
 

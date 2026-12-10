@@ -168,7 +168,10 @@ pub(crate) async fn synthesize(
         url: endpoint.to_string(),
     })?;
     let body = TtsRequestBody::from_config(input, tts);
-    let mut request = http.post(url).timeout(std::time::Duration::from_secs(30)).json(&body);
+    let mut request = http
+        .post(url)
+        .timeout(std::time::Duration::from_secs(30))
+        .json(&body);
     if let Some(key) = &tts.api_key {
         request = request.bearer_auth(key.expose_secret());
     }
@@ -176,8 +179,7 @@ pub(crate) async fn synthesize(
     let mut response = request.send().await?;
     let status = response.status();
     if !status.is_success() {
-        let text = response.text().await.unwrap_or_default();
-        return Err(Error::status(status, &text));
+        return Err(Error::status(status, ""));
     }
 
     // 整句缓冲：**中途断开不交出任何字节**——这里 `Err` 返回，已经收到的块
@@ -198,6 +200,11 @@ pub(crate) async fn synthesize(
             Ok(None) => break,
             Err(e) => return Err(Error::Http(e)),
         }
+    }
+    if collected.is_empty() || !collected.len().is_multiple_of(2) {
+        return Err(Error::InvalidAudioConfig {
+            message: "DeepSeek TTS 返回了空音频或不完整的 PCM 样本".to_string(),
+        });
     }
     Ok(Box::pin(stream::once(async move { Ok(collected) })))
 }

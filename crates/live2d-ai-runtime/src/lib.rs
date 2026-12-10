@@ -126,6 +126,27 @@ pub use settings::view::SettingsView;
 pub use settings::{AppSettings, DEFAULT_MAX_TOKENS, ResolvedSettings, SettingsError};
 pub use sse::{SseDecoder, SseEvent};
 
+/// 让 Windows 集成验收将语音请求发到回环服务，仅接受专用的测试凭据。
+pub fn deepseek_voice_endpoint(official: &str, key: &str) -> String {
+    if key.starts_with("live2d-ai-test-")
+        && let Ok(origin) = std::env::var("LIVE2D_AI_DEEPSEEK_TEST_ORIGIN")
+        && let Ok(origin) = Url::parse(&origin)
+        && origin.scheme() == "http"
+        && origin.host_str() == Some("127.0.0.1")
+        && origin.port().is_some()
+        && origin.username().is_empty()
+        && origin.password().is_none()
+        && origin.path() == "/"
+        && origin.query().is_none()
+        && origin.fragment().is_none()
+        && let Ok(official) = Url::parse(official)
+        && let Ok(url) = origin.join(official.path())
+    {
+        return url.to_string();
+    }
+    official.to_string()
+}
+
 /// 统一 OpenAI-compatible 客户端：持有 HTTP 连接池与两份端点配置。
 ///
 /// 构造成本低（内部是 `Arc` 化的连接池），可按需 clone 复用连接。

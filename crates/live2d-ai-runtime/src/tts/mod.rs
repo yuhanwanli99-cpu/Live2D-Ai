@@ -85,7 +85,11 @@ impl crate::OpenAiClient {
         let url = crate::join_endpoint(&self.tts.base_url, "/audio/speech")?;
         let body = SpeechRequestBody::from_config(input, &self.tts);
 
-        let mut request = self.http.post(url).timeout(std::time::Duration::from_secs(30)).json(&body);
+        let mut request = self
+            .http
+            .post(url)
+            .timeout(std::time::Duration::from_secs(30))
+            .json(&body);
         if let Some(key) = &self.tts.api_key {
             request = request.bearer_auth(key.expose_secret());
         }
@@ -117,7 +121,11 @@ impl crate::OpenAiClient {
         &self,
         input: &str,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<Vec<u8>>> + Send>>> {
-        deepseek::synthesize(&self.http, &self.tts, input, deepseek::TTS_URL).await
+        let endpoint = self.tts.api_key.as_ref().map_or_else(
+            || deepseek::TTS_URL.to_string(),
+            |key| crate::deepseek_voice_endpoint(deepseek::TTS_URL, key.expose_secret()),
+        );
+        deepseek::synthesize(&self.http, &self.tts, input, &endpoint).await
     }
 }
 

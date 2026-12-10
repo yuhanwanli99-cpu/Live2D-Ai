@@ -319,7 +319,7 @@ pub struct PerformanceSettings {
     /// 真源），**不再发任何 cue**（rc4 单 cue 写者）。
     #[serde(default)]
     pub enabled: bool,
-    /// 表演层端点的 base_url（OpenAI 兼容；独立于 `[llm]`）。空 = 未配。
+    /// 独立表演服务地址。地址、模型和密钥名都留空时，跟随 `[llm]`。
     #[serde(default)]
     pub base_url: String,
     /// 表演层模型名（空 = 未配）。
@@ -434,6 +434,23 @@ pub struct ResolvedSettings {
 }
 
 impl AppSettings {
+    /// 表演启用后，未配置独立服务时复用对话模型和同一密钥。
+    pub fn effective_performance(&self) -> PerformanceSettings {
+        let mut performance = self.performance.clone();
+        if performance.enabled
+            && performance.base_url.trim().is_empty()
+            && performance.model.trim().is_empty()
+            && performance
+                .api_key_env
+                .as_deref()
+                .is_none_or(|name| name.trim().is_empty())
+        {
+            performance.base_url.clone_from(&self.llm.base_url);
+            performance.model.clone_from(&self.llm.model);
+            performance.api_key_env.clone_from(&self.llm.api_key_env);
+        }
+        performance
+    }
     /// 解析 TOML 文本。
     ///
     /// # 0.3.9：旧 toml 的 `vendor` / `vendors` 键**读入时忽略**
@@ -583,7 +600,7 @@ impl AppSettings {
                 max_history_pairs: self.persona.max_history_pairs,
                 ..ConversationConfig::default()
             },
-            performance: self.performance.clone(),
+            performance: self.effective_performance(),
             asr_key,
         })
     }

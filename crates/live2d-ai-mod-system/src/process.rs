@@ -37,6 +37,15 @@ impl Host {
     }
 
     fn post(&self, action: &str, value: Value) -> Result<Value, String> {
+        let timeout = if action == "call" && value["method"] == method::TEXT_GENERATE {
+            value["params"]["timeout_ms"]
+                .as_u64()
+                .map_or(Duration::from_secs(7), |ms| {
+                    Duration::from_millis(ms.clamp(100, 30_000) + 1_000)
+                })
+        } else {
+            Duration::from_secs(4)
+        };
         self.client
             .post(format!(
                 "{}/api/v1/mod-runtime/{action}",
@@ -44,13 +53,7 @@ impl Host {
             ))
             .bearer_auth(&self.context.token)
             .header("Content-Type", "application/json")
-            .timeout(Duration::from_secs(
-                if action == "call" && value["method"] == method::TEXT_GENERATE {
-                    7
-                } else {
-                    4
-                },
-            ))
+            .timeout(timeout)
             .body(value.to_string())
             .send()
             .and_then(|reply| reply.error_for_status())
@@ -69,10 +72,23 @@ impl Host {
 
 /// 使用宿主管理的文本服务，结果只含正文或脱敏失败原因。
 pub fn generate_text(text: &str) -> Result<String, String> {
+    generate_text_with_params(json!({"text":text}))
+}
+
+/// 复用宿主当前的模型和密钥，按独立的系统指令处理文本。
+pub fn generate_text_with_system(
+    system: &str,
+    text: &str,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    generate_text_with_params(json!({"system":system,"text":text,"timeout_ms":timeout_ms}))
+}
+
+fn generate_text_with_params(params: Value) -> Result<String, String> {
     let host = Host::connect()?;
     let reply = host.post(
         "call",
-        json!({"id":1,"method":method::TEXT_GENERATE,"params":{"text":text}}),
+        json!({"id":1,"method":method::TEXT_GENERATE,"params":params}),
     )?;
     match reply["result"]["text"].as_str() {
         Some(text) if reply["ok"] == true => Ok(text.to_owned()),

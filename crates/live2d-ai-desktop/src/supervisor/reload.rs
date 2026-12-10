@@ -65,7 +65,7 @@ fn rebuild_engine_from_config(
     let client = OpenAiClient::new(resolved.llm.clone(), resolved.tts.clone())
         .map_err(|e| format!("构建 LLM/TTS 客户端失败: {e}"))?;
     // 整段表演层（T8；2026-10-08 起显式 opt-in）：开关 = `[performance].enabled`，
-    // 端点只读 `[performance]` 自己（导演 Mod 的二路端点已于 rc4 删除）。
+    // 无独立服务时使用同一代对话模型和密钥。
     let performance = build_performance_runtime_with(&resolved.performance, &|name| {
         live2d_ai_runtime::secrets::lookup_with(&candidate, name)
     });

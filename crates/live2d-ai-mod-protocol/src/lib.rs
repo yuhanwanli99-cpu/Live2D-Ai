@@ -103,6 +103,8 @@ pub mod method {
     pub const APP_OPEN_SESSION: &str = "app.open_session";
     pub const SESSION_SAY: &str = "session.say";
     pub const SESSION_PROMPT: &str = "session.prompt";
+    /// `text.generate` 使用宿主当前的语言模型。参数为 `text`，可选
+    /// `system` 和 `timeout_ms`，结果为 `{"text": "..."}`。
     pub const TEXT_GENERATE: &str = "text.generate";
     pub const EVENT_SNAPSHOT: &str = "event.snapshot";
 }

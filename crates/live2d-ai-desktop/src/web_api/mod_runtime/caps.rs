@@ -38,7 +38,8 @@ pub(crate) type ConfigPatchFn = dyn Fn(&str, Value) -> ConfigPatchOutcome + Send
 pub(crate) type AppOpenFn = dyn Fn() -> Option<String> + Send + Sync;
 /// 主链 say 签名（返回是否受理）。
 pub(crate) type SayFn = dyn Fn(String) -> bool + Send + Sync;
-pub(crate) type TextGenerateFn = dyn Fn(&str) -> Result<String, String> + Send + Sync;
+pub(crate) type TextGenerateFn =
+    dyn Fn(Option<&str>, &str, Option<u64>) -> Result<String, String> + Send + Sync;
 
 /// 宿主注入的协议 2 能力集（缺省全 None = 全部 capability_unavailable）。
 ///
@@ -124,11 +125,18 @@ fn text_generate(caps: &Capabilities, params: &Value) -> Result<Value, ProtocolE
         .map(str::trim)
         .filter(|text| !text.is_empty() && text.len() <= 32 * 1024)
         .ok_or_else(|| ProtocolError::new(error_code::BAD_REQUEST, "文本为空或超出大小限制"))?;
+    let system = params["system"].as_str().map(str::trim);
+    if system.is_some_and(|prompt| prompt.len() > 8 * 1024) {
+        return Err(ProtocolError::new(
+            error_code::BAD_REQUEST,
+            "系统指令超出大小限制",
+        ));
+    }
     let generate = caps
         .text_generate
         .as_ref()
         .ok_or_else(|| unavailable("text.generate"))?;
-    generate(text)
+    generate(system, text, params["timeout_ms"].as_u64())
         .map(|text| json!({"text":text}))
         .map_err(|message| ProtocolError::new("text_failed", message))
 }

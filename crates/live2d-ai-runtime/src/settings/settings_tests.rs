@@ -14,6 +14,27 @@ use super::settings_tests_roundtrip::COMMENTED;
 use super::{AppSettings, SettingsError, view::settings_to_view};
 use crate::audio::AudioSpec;
 use crate::secret::ApiSecret;
+
+#[test]
+fn performance_uses_dialogue_credentials_only_without_an_override() {
+    let mut settings = AppSettings::default();
+    settings.llm.base_url = "https://api.deepseek.com/v1".into();
+    settings.llm.model = "deepseek-flash".into();
+    settings.llm.api_key_env = Some("DEEPSEEK_API_KEY".into());
+    assert!(!settings.effective_performance().is_wired());
+
+    settings.performance.enabled = true;
+    let inherited = settings.effective_performance();
+    assert!(inherited.is_wired());
+    assert_eq!(inherited.model, settings.llm.model);
+    assert_eq!(inherited.api_key_env, settings.llm.api_key_env);
+
+    settings.performance.base_url = "http://127.0.0.1:18300/v1".into();
+    settings.performance.model = "director".into();
+    let explicit = settings.effective_performance();
+    assert_eq!(explicit.model, "director");
+    assert_eq!(explicit.api_key_env, None);
+}
 use crate::settings::patch::{LlmPatch, PatchOutcome, SettingsPatch, apply_patch};
 
 pub(super) const FULL: &str = r#"

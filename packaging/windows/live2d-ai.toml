@@ -117,9 +117,8 @@ expression_scale = 1.0
 # 两者同开不会双投递（表演层开着时 host 不把 SentenceReady 转给 Mod），
 # 但 staging 空转没有收益；规则 cue 兜底由 host 注入，不依赖 staging。
 enabled = false
-# 独立端点（与 [llm] / [tts] 无关）：OpenAI 兼容，请求路径 <base_url>/chat/completions。
-# 留空 = 开了闸也没接上：每轮走确定性回退（speak=清洗(原文) + 规则 cue），
-# 状态面 performance.wired=false，日志有 performance_disabled 原因码。
+# 地址、模型、密钥名都留空时，启用后沿用 [llm]。
+# 配独立服务时填写地址、模型和该服务所需的密钥名。
 # base_url = "http://127.0.0.1:11434/v1"
 # model = "qwen2.5:7b"
 # 密钥**只写变量名**，值住 .env（同 [llm] / [tts] 的纪律）。
@@ -132,5 +131,5 @@ enabled = false
 # structured = "auto"
 
 [asr]
-# 语音识别（按住说话）复用 DeepSeek ASR：只声明环境变量名，密钥不写文件。
+# 点击录音后上传整段音频，每次最多 8 MiB、120 秒。识别结果可编辑后发送。
 api_key_env = "DEEPSEEK_API_KEY"

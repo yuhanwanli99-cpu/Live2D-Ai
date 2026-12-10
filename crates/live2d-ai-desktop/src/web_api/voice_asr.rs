@@ -198,6 +198,11 @@ pub(crate) fn run_blocking(
     key: &str,
     upload: &deepseek::AsrUpload<'_>,
 ) -> live2d_ai_runtime::Result<deepseek::AsrResponse> {
+    let endpoint = if endpoint == deepseek::ASR_URL {
+        live2d_ai_runtime::deepseek_voice_endpoint(endpoint, key)
+    } else {
+        endpoint.to_owned()
+    };
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -213,7 +218,7 @@ pub(crate) fn run_blocking(
         Ok(c) => c,
         Err(e) => return Err(live2d_ai_runtime::Error::Http(e)),
     };
-    rt.block_on(deepseek::transcribe(&http, key, upload, endpoint))
+    rt.block_on(deepseek::transcribe(&http, key, upload, &endpoint))
 }
 
 /// 上游失败 → 可读错误（**不把响应体里的密钥写进日志**）。

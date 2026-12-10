@@ -87,13 +87,13 @@ pub(super) async fn run_forever(
     engine.set_cleaner(cleaner);
     // ---- 整段表演层装配（T8，2026-10-07；2026-10-08 起显式 opt-in）----
     // 开关 = `[performance].enabled`（缺省 false → 主链走常驻二路按句清洗）；
-    // 打开后只读 `[performance]` 自己的 base_url/model（导演二路端点已删除），
+    // 打开后优先使用独立表演服务，否则跟随对话模型，
     // 且本轮 0 条按句 action_cue（单 cue 写者）。
     // config_path 为 None（测试 / 无配置装配）时不装配——与「从来没有表演层」逐字一致。
     if let Some(path) = config_path.as_deref()
         && let Ok(settings) = AppSettings::load_from_path(path)
     {
-        let performance = build_performance_runtime(&settings.performance);
+        let performance = build_performance_runtime(&settings.effective_performance());
         engine.set_performance(performance.clone());
         if let Ok(mut slot) = performance_stats.lock() {
             *slot = performance.map(|rt| rt.stats());

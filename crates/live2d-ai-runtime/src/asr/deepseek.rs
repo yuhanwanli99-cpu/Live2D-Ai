@@ -146,9 +146,7 @@ pub async fn transcribe(
         .await?;
     let status = response.status();
     if !status.is_success() {
-        // 只留截断片段（≤512 字符），且**不**在日志里打整段 body。
-        let text = response.text().await.unwrap_or_default();
-        return Err(Error::status(status, &text));
+        return Err(Error::status(status, ""));
     }
     let bytes = response.bytes().await?;
     parse_response(&bytes)

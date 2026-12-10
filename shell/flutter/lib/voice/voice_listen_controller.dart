@@ -182,7 +182,9 @@ class VoiceListenController extends ChangeNotifier {
     } on ApiException catch (e) {
       failure = switch (e.code) {
         'asr_unconfigured' => '还没有配置语音识别密钥，请前往设置填写。',
-        'asr_upstream_error' => '语音识别失败，请检查密钥和网络后重试。',
+        'asr_upstream_401' || 'asr_upstream_403' => '语音识别鉴权失败，请检查 DeepSeek 密钥。',
+        'asr_upstream_429' => '语音识别请求过多，请稍后重试。',
+        'asr_upstream_408' || 'asr_upstream_504' => '语音识别超时，请重试。',
         _ => e.message,
       };
     } catch (_) {

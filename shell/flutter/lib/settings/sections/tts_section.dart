@@ -208,7 +208,7 @@ class TtsSection extends StatelessWidget {
               FieldOption<String>(value: 'stella', label: 'stella'),
               FieldOption<String>(value: 'tide', label: 'tide'),
             ],
-            description: '上游只接受这两项；别的值在保存时就被拒绝。',
+            description: '每次最多 10,000 个计费字符。DeepSeek 语音合成的语速固定。',
             onChanged: (String v) => controller.edit((SettingsDraft draft) {
               draft.ttsVoice = v;
             }),
