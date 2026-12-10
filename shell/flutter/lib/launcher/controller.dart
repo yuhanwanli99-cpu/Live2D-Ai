@@ -434,7 +434,7 @@ class LauncherController {
             phase: LauncherPhase.failed,
             port: watchedPort,
             exePath: host.exePath,
-            message: '宿主在时限内没有就绪。\n${outputTail(host.output())}',
+            message: '宿主未在时限内就绪。\n${outputTail(host.output())}',
           );
         }
         return LauncherSnapshot(

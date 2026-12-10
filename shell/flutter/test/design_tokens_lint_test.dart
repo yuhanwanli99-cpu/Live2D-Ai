@@ -79,9 +79,9 @@ const Map<String, int> kTimingExemptPrefixCaps = <String, int>{
   // `chat_draft::DRAFT_DEBOUNCE_MS` 同一个数），不是 UI 过渡时长——
   // 套 `AppDurations` 那 4 档只会让协议参数看起来像动效。
   'lib/chat/draft_probe': 1,
-  // 启动器会话入口轮询播放时钟的间隔（2 处，分别等待会话周期和口型对齐）：50 ms 是
+  // 启动器会话入口轮询播放时钟的间隔：50 ms 是
   // 「等同一句的口型与句子序号」的**协议轮询粒度**，与 UI 过渡时长无关。
-   'lib/launcher/session_client': 2,
+  'lib/launcher/session_client': 1,
 };
 
 /// 一条扫描规则。

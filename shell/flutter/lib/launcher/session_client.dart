@@ -28,6 +28,8 @@ export '../data/chat_archive_file.dart' show SessionHistoryFile;
 
 part 'session_history.dart';
 
+const _sessionPollInterval = Duration(milliseconds: 50);
+
 /// 一条已完成的会话行（用户 / 助手）。
 class ChatLine {
   const ChatLine({required this.role, required this.text, this.reasoning = ''});
@@ -531,7 +533,7 @@ class SessionController {
         await _finalizeTurn();
         return !turnFailed;
       }
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await Future<void>.delayed(_sessionPollInterval);
     }
     errorText = '没有在时限内收到完整回复';
     turnFailed = true;
@@ -630,7 +632,7 @@ class SessionController {
         _notify();
         return;
       }
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await Future<void>.delayed(_sessionPollInterval);
     }
     throw HttpException('没有在时限内收到同一句的口型和句子');
   }

@@ -532,7 +532,7 @@ void main() {
         ),
       );
       await tester.pump();
-      expect(find.textContaining('只保留在本次页面里'), findsOneWidget);
+        expect(find.textContaining('本机会话存档写入失败'), findsOneWidget);
     });
 
     testWidgets('裁剪 / 读取损坏提示能显示出来', (WidgetTester tester) async {
@@ -554,7 +554,7 @@ void main() {
         harness(sessions: <ChatSession>[session('a', '甲')], activeId: 'a'),
       );
       await tester.pump();
-      expect(find.textContaining('只保留在本次页面里'), findsNothing);
+        expect(find.textContaining('本机会话存档写入失败'), findsNothing);
       expect(find.textContaining('读不出来'), findsNothing);
     });
   });

@@ -27,7 +27,7 @@ void main() {
       expect(rig.controller.canStartConversation, isFalse);
       await rig.controller.startConversation();
 
-      rig.processes.alive.add(7);
+      rig.processes.aliveWith(7, 'D:/app/live2d-ai-desktop.exe');
       gate.complete(
         const StartedHost(
           pid: 7,
@@ -152,7 +152,7 @@ void main() {
       expect(rig.controller.snapshot.phaseLabel, '启动中');
       expect(rig.controller.snapshot.canStart, isFalse);
 
-      rig.processes.alive.add(7);
+      rig.processes.aliveWith(7, 'D:/app/live2d-ai-desktop.exe');
       gate.complete(
         const StartedHost(
           pid: 7,

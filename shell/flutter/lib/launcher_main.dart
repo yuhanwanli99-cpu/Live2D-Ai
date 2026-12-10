@@ -19,6 +19,7 @@ import 'launcher/function_packages.dart';
 import 'launcher/function_packages_dialog.dart';
 import 'launcher/launcher_io.dart';
 import 'api/diagnostics_api.dart';
+import 'design/tokens.dart';
 import 'settings/settings_sections.dart';
 import 'chat/chat_session.dart';
 import 'data/chat_archive_file.dart';
@@ -272,7 +273,7 @@ class _DesktopStartupState extends State<DesktopStartup> {
         body: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 660),
-            child: ListView(shrinkWrap: true, padding: const EdgeInsets.all(24), children: [
+            child: ListView(shrinkWrap: true, padding: const EdgeInsets.all(Space.s6), children: [
               if (_starting) const LinearProgressIndicator(),
               ListTile(
                 leading: Icon(ready ? Icons.check_circle_outline : Icons.computer),
@@ -281,7 +282,7 @@ class _DesktopStartupState extends State<DesktopStartup> {
               ),
               if (_error case final error?) Card(
                 child: Padding(
-                  padding: const EdgeInsets.all(16),
+                  padding: const EdgeInsets.all(Space.s4),
                   child: SelectableText(error),
                 ),
               ),

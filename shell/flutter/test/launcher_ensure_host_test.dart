@@ -95,7 +95,7 @@ void main() {
           isA<HttpException>().having(
             (HttpException e) => e.message,
             'message',
-            contains('没有就绪'),
+            contains('未在时限内就绪'),
           ),
         ),
       );
