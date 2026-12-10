@@ -313,15 +313,16 @@ if ($DeskPetDir -and -not $SourceDeskPet) {
 if (-not $hostCommit) { Fail '缺宿主源码提交：`-SourceHost <commit>`，或确保当前目录的 Git 能解析该工作树（Windows Git 不能解析 WSL worktree，需显式传）' }
 if (-not $launcherCommit) { Fail '缺启动器源码提交：`-SourceLauncher <commit>`（原因同上）' }
 # 工作树是否干净进 manifest：发布物必须能区分「从提交构建」与「带未提交改动构建」。
-$dirty = (& git -C $repo status --porcelain 2>$null)
 if ($WorktreeDirty) {
   $dirtyText = $WorktreeDirty
-} elseif ($LASTEXITCODE -ne 0) {
-  $dirtyText = 'unknown'
-} elseif ($dirty) {
-  $dirtyText = 'true'
 } else {
-  $dirtyText = 'false'
+  $dirtyText = 'unknown'
+  try {
+    $dirty = (& git -C $repo status --porcelain 2>$null)
+    if ($LASTEXITCODE -eq 0) {
+      $dirtyText = if ($dirty) { 'true' } else { 'false' }
+    }
+  } catch { }
 }
 if (-not $RustcVersion) { Write-Warning '未给 -RustcVersion，包内 manifest 记为 unknown'; $RustcVersion = 'unknown' }
 if (-not $FlutterVersion) { Write-Warning '未给 -FlutterVersion，包内 manifest 记为 unknown'; $FlutterVersion = 'unknown' }
