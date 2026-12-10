@@ -9,11 +9,13 @@ class StartedHost {
     required this.pid,
     required this.exePath,
     required this.output,
+    this.release,
   });
 
   final int pid;
   final String exePath;
   final String Function() output;
+  final void Function()? release;
 
   static StartedHost fromRecord(InstanceRecord record) {
     return StartedHost(
@@ -34,6 +36,11 @@ abstract class HostProcessPort {
   Future<bool> owns(int pid, String exePath);
 
   Future<void> stop(int pid);
+}
+
+abstract interface class OwnedHostStop {
+  Future<void> stopOwned(int pid, String exePath);
+  Future<bool> requestStop(int port, int pid);
 }
 
 /// 就绪：现有 `GET /api/v1/app/status` 成功。

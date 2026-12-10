@@ -100,10 +100,8 @@ fn minimal_file_falls_back_to_defaults() {
         .expect("resolve");
 
     // 2026-10-09（0.2.3-rc.1）：只写 base_url 时，其余键取**出厂缺省** ——
-    // 音色 ZH、pcm、44.1 kHz 单声道（= 仓库自带 MeloTTS 垫片的
-    // melo/weights/config.json 口径），不再是 OpenAI 的 "alloy" / 24 kHz。
+    // 音色按平台选择，PCM 为 44.1 kHz 单声道。
     assert_eq!(resolved.tts.voice, crate::settings::DEFAULT_TTS_VOICE);
-    assert_eq!(resolved.tts.voice, "ZH");
     assert_eq!(
         resolved.tts.spec,
         AudioSpec::new(crate::settings::DEFAULT_TTS_SAMPLE_RATE, 1).expect("非零")

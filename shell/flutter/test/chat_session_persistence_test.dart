@@ -277,7 +277,7 @@ void main() {
     });
 
     test('落盘失败文案就是 UI 要显示的那一句（#9）', () {
-      expect(kSessionsNotPersistedNote, contains('只保留在本次页面里'));
+      expect(kSessionsNotPersistedNote, contains('本机会话存档写入失败'));
     });
   });
 

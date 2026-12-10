@@ -122,6 +122,8 @@ impl RuntimeRegistry {
             function_ready: false,
             window: None,
             last_error: None,
+            retryable: true,
+            model_preflight_failed: false,
             closed: false,
             log_tail: None,
             shutdown: ShutdownLatch::new(),
@@ -173,6 +175,11 @@ impl RuntimeRegistry {
             let Some(inst) = inner.instances.get(&id) else {
                 return Err("实例已回收".to_string());
             };
+            if !inst.retryable
+                && let Some(reason) = &inst.last_error
+            {
+                return Err(reason.clone());
+            }
             match inst.handshake {
                 Handshake::Ready => return Ok(()),
                 Handshake::Error => {
@@ -234,11 +241,16 @@ impl RuntimeRegistry {
             let Some(inst) = instance else {
                 return Err("实例已回收".to_string());
             };
-            if let Some(reason) = inst.last_error.as_ref() {
+            if !inst.retryable
+                && let Some(reason) = inst.last_error.as_ref()
+            {
                 return Err(reason.clone());
             }
             if inst.closed || !is_alive() {
-                return Err("功能就绪前进程已退出".to_string());
+                return Err(inst
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "功能就绪前进程已退出".to_string()));
             }
             if inst.function_ready {
                 return Ok(());
@@ -256,12 +268,19 @@ impl RuntimeRegistry {
     }
 
     /// 错误上报（不杀进程；只记可见的最后错误）。
-    pub(crate) fn record_error(&self, token: &str, code: &str, message: &str) -> bool {
+    pub(crate) fn record_error(
+        &self,
+        token: &str,
+        code: &str,
+        message: &str,
+        retryable: bool,
+    ) -> bool {
         let mut inner = self.lock();
         let Some(inst) = instance_mut(&mut inner, token) else {
             return false;
         };
         inst.last_error = Some(format!("{code}: {message}"));
+        inst.retryable = retryable;
         drop(inner);
         self.changed.notify_all();
         true
@@ -284,12 +303,24 @@ impl RuntimeRegistry {
     /// 「进程已死但没上报 close」（崩溃 / 被外部杀）的实例如实标成 `exited` 并补一条原因，
     /// 不让状态端点把死进程继续报成 ready。已关窗 / 已标过的不动。
     pub(crate) fn mark_exited_if_dead(&self, alive: impl Fn(&str) -> Option<bool>) {
+        let candidates: Vec<_> = self
+            .lock()
+            .instances
+            .values()
+            .filter(|inst| !inst.closed && inst.handshake == Handshake::Ready)
+            .map(|inst| (inst.id.clone(), inst.instance))
+            .collect();
+        let exited: Vec<_> = candidates
+            .into_iter()
+            .filter(|(id, _)| alive(id) == Some(false))
+            .collect();
         let mut inner = self.lock();
-        for inst in inner.instances.values_mut() {
-            if inst.closed || inst.handshake == Handshake::Exited {
-                continue;
-            }
-            if alive(&inst.id) == Some(false) {
+        for (id, instance) in exited {
+            if let Some(inst) = inner.instances.get_mut(&id)
+                && inst.instance == instance
+                && !inst.closed
+                && inst.handshake == Handshake::Ready
+            {
                 inst.handshake = Handshake::Exited;
                 if inst.last_error.is_none() {
                     inst.last_error = Some("进程已退出（未上报 close）".to_string());
@@ -314,6 +345,65 @@ impl RuntimeRegistry {
         trim_retired(&mut inner);
         drop(inner);
         self.changed.notify_all();
+    }
+
+    /// 退休失败的启动令牌，保留不可重试的原因及该次进程的日志。
+    pub(crate) fn abort_start(&self, token: &str) {
+        let mut inner = self.lock();
+        if let Some(id) = inner.by_token.remove(token) {
+            if let Some(inst) = inner.instances.get_mut(&id) {
+                if inst.retryable {
+                    inner.instances.remove(&id);
+                } else {
+                    inst.handshake = Handshake::Error;
+                    inst.function_ready = false;
+                }
+            }
+            inner.retired.insert(token.to_string(), id);
+        }
+        trim_retired(&mut inner);
+        drop(inner);
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn blocked_start(&self, id: &str) -> Option<(String, bool)> {
+        let inner = self.lock();
+        let inst = inner.instances.get(id)?;
+        if inst.handshake != Handshake::Error || inst.retryable {
+            return None;
+        }
+        Some((inst.last_error.clone()?, inst.model_preflight_failed))
+    }
+
+    pub(crate) fn allow_start_retry(&self, id: &str) {
+        let mut inner = self.lock();
+        if inner.instances.get(id).is_some_and(|inst| {
+            inst.handshake == Handshake::Error
+                && !inst.retryable
+                && !inner.by_token.contains_key(&inst.token)
+        }) {
+            inner.instances.remove(id);
+        }
+    }
+
+    pub(crate) fn record_model_preflight_failure(&self, id: &str, message: &str) {
+        let error = format!("model_unavailable: {message}");
+        if self
+            .blocked_start(id)
+            .is_some_and(|(previous, _)| previous == error)
+        {
+            return;
+        }
+        let lease = self.begin_spawn(id, live2d_ai_mod_protocol::PROTOCOL_V2);
+        self.record_error(&lease.token, "model_unavailable", message, false);
+        {
+            let mut inner = self.lock();
+            if let Some(inst) = instance_mut(&mut inner, &lease.token) {
+                inst.model_preflight_failed = true;
+            }
+        }
+        self.abort_start(&lease.token);
+        tracing::warn!(target: "mod", mod_id = id, instance = lease.instance, reason = %error, "模型预检失败");
     }
 
     /// 进程自己退出了（启动门之后 / 运行期）：标 error，last_error 说明原因。

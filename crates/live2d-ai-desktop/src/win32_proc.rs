@@ -4,17 +4,7 @@
 //!   是「spawn 之后才 AssignProcessToJobObject」，子进程在这一小段窗口里拉起的
 //!   孙进程不在 Job 里，父进程被硬杀时会逃逸。挂起启动把窗口关掉：attach 完成
 //!   前子进程一行代码都没跑（创建标志在 folder_spawn.rs 的 CHILD_CREATION_FLAGS）。
-//! - **W6**：温和终止——先给子进程的顶层窗口发 WM_CLOSE，再给它独占的控制台
-//!   进程组发 CTRL_BREAK_EVENT；调用方（folder_spawn::stop_child）宽限后才
-//!   TerminateJobObject。Linux 仍是 SIGTERM → 宽限 → SIGKILL，语义不变。
-//!
-//! 只声明 kernel32 / user32 的少量函数：本 crate 顶层依赖顶格（18/18），**不加
-//! windows crate**。工作区 unsafe_code = deny，本文件级显式豁免（与 folder_job /
-//! desk_pet/win32 同一条纪律）。
-//!
-//! **编译已验、运行时未验**：windows-gnu 目标的 cargo check 通过；类型 / 签名按
-//! mingw-w64 头文件（winbase.h / tlhelp32.h / winuser.h）核对，运行行为由 Lead
-//! 在 Windows 上验证。
+//! - 向子进程的可见顶层窗口发送 WM_CLOSE，由调用方在宽限后结束 Job。
 
 #![allow(unsafe_code)]
 
@@ -34,8 +24,6 @@ const INVALID_HANDLE_VALUE: usize = usize::MAX;
 const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
 /// THREAD_SUSPEND_RESUME：OpenThread 需要的最小权限。
 const THREAD_SUSPEND_RESUME: u32 = 0x0002;
-/// CTRL_BREAK_EVENT：控制台进程组的温和终止事件。
-const CTRL_BREAK_EVENT: u32 = 1;
 /// WM_CLOSE：顶层窗口的温和关闭消息。
 const WM_CLOSE: u32 = 0x0010;
 
@@ -59,7 +47,6 @@ unsafe extern "system" {
     fn OpenThread(desired_access: u32, inherit: Bool, thread_id: u32) -> Handle;
     fn ResumeThread(thread: Handle) -> u32;
     fn CloseHandle(object: Handle) -> Bool;
-    fn GenerateConsoleCtrlEvent(ctrl_event: u32, process_group_id: u32) -> Bool;
 }
 
 #[link(name = "user32")]
@@ -123,16 +110,10 @@ pub fn resume_primary_thread(child: &Child) -> io::Result<()> {
     }
 }
 
-/// 请求**温和终止**：给子进程的可见顶层窗口发 WM_CLOSE，再给它的控制台进程组
-/// 发 CTRL_BREAK_EVENT。
-///
-/// 两件事都只是请求（GUI 无窗口 / 子进程自己忽略 / 没有控制台），失败也无妨：
-/// 调用方宽限后仍会 TerminateJobObject。子进程必须以 CREATE_NEW_PROCESS_GROUP
-/// 创建，CTRL_BREAK 才能只打到它自己的进程组（见 folder_spawn 的创建标志）。
+/// 请求关闭可见窗口。
 pub fn request_graceful_stop(pid: u32) {
     unsafe {
         let _ = EnumWindows(Some(close_windows_of), pid as Lparam);
-        let _ = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid);
     }
 }
 

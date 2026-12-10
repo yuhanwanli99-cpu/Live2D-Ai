@@ -77,6 +77,8 @@ pub(crate) struct Instance {
     pub(crate) function_ready: bool,
     pub(crate) window: Option<WindowInfo>,
     pub(crate) last_error: Option<String>,
+    pub(crate) retryable: bool,
+    pub(crate) model_preflight_failed: bool,
     pub(crate) closed: bool,
     /// 子进程 stdout/stderr 行缓冲（与 ExternalProc 共享的 Arc）。
     pub(crate) log_tail: Option<Arc<Mutex<Vec<String>>>>,

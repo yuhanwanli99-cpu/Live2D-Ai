@@ -3,6 +3,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use super::{LoadError, ModelPackage, adapter};
+use super::{manifest::ManifestFile, normalize_resource_ref};
 
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ADAPTER_BYTES: u64 = 1024 * 1024;
@@ -42,6 +43,34 @@ impl DiskModel {
         })
     }
 
+    pub(super) fn preflight(mut self) -> Result<(), LoadError> {
+        let raw = self.read_manifest()?;
+        let manifest: ManifestFile = serde_json::from_slice(&raw).map_err(LoadError::Json)?;
+        let refs = manifest.file_references;
+        let resources = std::iter::once(refs.moc)
+            .chain(refs.textures)
+            .chain(refs.physics)
+            .chain(refs.display_info)
+            .chain(refs.pose);
+        for reference in resources {
+            let path = self.base.join(normalize_resource_ref(&reference)?);
+            let canonical = path
+                .canonicalize()
+                .map_err(|source| io_error(&path, source))?;
+            if !canonical.starts_with(&self.root) {
+                return Err(invalid_path(&path));
+            }
+            let meta = canonical
+                .metadata()
+                .map_err(|source| io_error(&path, source))?;
+            if !meta.is_file() || meta.len() > self.remaining {
+                return Err(invalid_path(&path));
+            }
+            self.remaining -= meta.len();
+        }
+        Ok(())
+    }
+
     pub(super) fn stage_import(mut self, manifest: &Path) -> Result<ModelPackage, LoadError> {
         let raw = self.read_manifest()?;
         let adapter = self.read_adapter();
@@ -68,8 +97,13 @@ impl DiskModel {
     }
 
     fn read_adapter(&self) -> Option<Vec<u8>> {
-        self.read(&adapter::adapter_path(&self.base), MAX_ADAPTER_BYTES)
-            .ok()
+        let path = adapter::adapter_path(&self.base);
+        let directory = path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let root = directory.canonicalize().ok()?;
+        Self::read_within(&root, &path, MAX_ADAPTER_BYTES).ok()
     }
 
     fn read_resource(&mut self, name: &str) -> Result<Vec<u8>, LoadError> {
@@ -79,10 +113,14 @@ impl DiskModel {
     }
 
     fn read(&self, path: &Path, limit: u64) -> Result<Vec<u8>, LoadError> {
+        Self::read_within(&self.root, path, limit)
+    }
+
+    fn read_within(root: &Path, path: &Path, limit: u64) -> Result<Vec<u8>, LoadError> {
         let canonical = path
             .canonicalize()
             .map_err(|source| io_error(path, source))?;
-        if !canonical.starts_with(&self.root) {
+        if !canonical.starts_with(root) {
             return Err(invalid_path(path));
         }
         let result = (|| -> io::Result<_> {

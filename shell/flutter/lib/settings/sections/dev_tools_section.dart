@@ -243,7 +243,7 @@ class ModelsSection extends StatelessWidget {
             title: '还没有导入模型',
             // 2026-10-08：不再写 assets/models/<id>/ 这种仓库内路径（用户看不懂，
             // 也不该背目录约定）。空态只说下一步做什么。
-            hint: '在下面填皮套的文件夹名。仓库不自带皮套。',
+            hint: '选择已解压的 .model3.json 文件，保留它引用的资源。',
           )
         else
           for (final ModelInfo m in models)

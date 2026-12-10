@@ -94,6 +94,22 @@ pub fn dispatch_with_security(
             let active = crate::web_api::models_routes::active_model(&ctx.models);
             handle_status(&ctx.status_ctx, active.id, active.url, ctx.security.port)
         }
+        RouteId::AppStop => {
+            let expected = serde_json::from_str::<serde_json::Value>(body_str)
+                .ok()
+                .and_then(|request| request["pid"].as_u64());
+            if expected != Some(u64::from(std::process::id())) {
+                return super::app_routes::json_response(
+                    tiny_http::StatusCode(409),
+                    &serde_json::json!({"error": "宿主 PID 已变化"}),
+                );
+            }
+            ctx.begin_shutdown();
+            super::app_routes::json_response(
+                tiny_http::StatusCode(200),
+                &serde_json::json!({"ok": true}),
+            )
+        }
         RouteId::Env => {
             // GET = 读键名 + 是否已设置（永不回显值）；PUT = 写 `.env` + 热重载。
             // 重载走 `ensure_supervisor_after_patch` 的同一套语义：写盘成功后让
@@ -193,13 +209,11 @@ pub fn dispatch_with_security(
                 if apply_status.get() == ApplyStatus::RestartRequired
                     && crate::web_api::restart::is_armed()
                 {
-                    let registry = ctx.mod_registry.clone();
+                    let restart_ctx = ctx.clone();
                     crate::web_api::restart::spawn_replacement_after(
                         std::time::Duration::from_millis(400),
                         move || {
-                            if let Ok(mut reg) = registry.lock() {
-                                reg.shutdown_all();
-                            }
+                            super::mod_recovery::stop_all(&restart_ctx);
                         },
                     );
                 }
@@ -250,7 +264,7 @@ pub fn dispatch_with_security(
                     0,
                 )
             }
-        },
+        }
         RouteId::ChatStop => crate::web_api::chat_routes::handle_stop_with_supervisor(
             ctx.try_get_supervisor().as_ref(),
             Some(&ctx.broadcaster),
@@ -264,7 +278,8 @@ pub fn dispatch_with_security(
         RouteId::Playback => crate::web_api::playback_gate::handle_playback(ctx, body_str),
         RouteId::NativePlayback => {
             let mut playback = crate::audio::sentence_clock::diag_json();
-            playback["performance_pending"] = super::desktop_preset::bridge().performance_pending().into();
+            playback["performance_pending"] =
+                super::desktop_preset::bridge().performance_pending().into();
             super::app_routes::json_response(tiny_http::StatusCode(200), &playback)
         }
         RouteId::RenderControl => super::render_control::patch(body_str),

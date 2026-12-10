@@ -40,7 +40,7 @@ fn wait_settled(cap: &live2d_ai_mod_system::ModOwnConfig, seq: u64) {
 fn cross_submission_late_read_is_decidable() {
     let dir = tempfile_dir();
     let ro = dir.path().join("ro");
-    std::fs::create_dir_all(&ro).unwrap();
+    std::fs::write(&ro, "fixture").unwrap();
     let manifest_path = ro.join("mods.json");
     let registry = Arc::new(Mutex::new(
         ModRegistry::new(FACTORIES, &serde_json::json!({})).with_manifest_path(&manifest_path),
@@ -49,12 +49,7 @@ fn cross_submission_late_read_is_decidable() {
     writer.attach(Arc::clone(&registry));
 
     let cap = writer.for_mod("test");
-    let perms = std::fs::metadata(&ro).unwrap().permissions();
-    let mut ro_perms = perms.clone();
-    ro_perms.set_readonly(true);
-    std::fs::set_permissions(&ro, ro_perms).unwrap();
-
-    // #1 失败（只读目录 → 原子写盘失败）。
+    // #1 失败（父路径是普通文件 → 原子写盘失败）。
     let seq1 = cap.submit(serde_json::json!({"doomed": true})).unwrap();
     assert_eq!(seq1, 1);
     wait_settled(&cap, seq1);
@@ -63,8 +58,9 @@ fn cross_submission_late_read_is_decidable() {
         Some(OwnConfigOutcome::Failed(_))
     ));
 
-    // 解除只读 → #2 成功（单在飞：#1 已落定，#2 被受理）。
-    std::fs::set_permissions(&ro, perms).unwrap();
+    // 换成目录 → #2 成功（单在飞：#1 已落定，#2 被受理）。
+    std::fs::remove_file(&ro).unwrap();
+    std::fs::create_dir(&ro).unwrap();
     let seq2 = cap.submit(serde_json::json!({"b": 2})).unwrap();
     assert_eq!(seq2, 2);
     wait_confirmed(&writer, "test", 2);

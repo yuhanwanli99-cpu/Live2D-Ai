@@ -74,6 +74,11 @@ pub fn spawn_replacement_after(delay: Duration, before_exit: impl FnOnce() + Sen
             };
             let mut cmd = std::process::Command::new(&exe);
             cmd.args(&args);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(crate::folder_job::CREATE_NO_WINDOW);
+            }
             if let Ok(dir) = cwd {
                 cmd.current_dir(dir);
             }

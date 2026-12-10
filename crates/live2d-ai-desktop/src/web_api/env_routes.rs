@@ -56,6 +56,7 @@ pub struct EnvKeyEntry {
     pub key: String,
     /// 该键**是否有非空值**（`.env` 快照或进程环境）。
     pub set: bool,
+    pub source: &'static str,
 }
 
 /// `GET /api/v1/env` 响应。
@@ -107,10 +108,14 @@ pub fn handle_get(settings: &AppSettings) -> Resp {
     let keys: Vec<EnvKeyEntry> = settings
         .declared_key_envs()
         .into_iter()
-        .map(|d| EnvKeyEntry {
-            section: d.section,
-            set: live2d_ai_runtime::secrets::is_set(&d.name),
-            key: d.name,
+        .map(|d| {
+            let source = live2d_ai_runtime::secrets::source(&d.name);
+            EnvKeyEntry {
+                section: d.section,
+                set: source != "missing",
+                key: d.name,
+                source,
+            }
         })
         .collect();
     json_response(

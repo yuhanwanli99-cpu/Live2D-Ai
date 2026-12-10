@@ -2,6 +2,7 @@ Live2D-Ai 0.8.0-rc.8 · Windows 11 x64
 
 本包未签名。运行前用包外 SHA256SUMS.txt 核对 ZIP 或 Setup。
 便携方式请先完整解压，再运行 live2d-ai-launcher.exe。
+diagnostics 目录中的脚本只用于手动排障。
 需要安装到用户程序目录时，使用 Setup。
 
 1. 从开始菜单打开 Live2D-Ai，在启动器点「开始对话」。便携版从解压目录打开启动器。

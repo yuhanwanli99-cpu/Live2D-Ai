@@ -234,6 +234,47 @@ class FunctionPackageInstaller {
   /// 调用失败由界面显示，避免将连接错误误报为空列表。
   Future<List<InstalledFunctionPackage>> listInstalled() => _discover();
 
+  Future<Map<String, ({bool ready, String? issue})>> runtimeStatus() async {
+    final response = await client
+        .get(Uri.http('127.0.0.1:$port', '/api/v1/mods/runtime'))
+        .timeout(const Duration(seconds: 3));
+    if (response.statusCode != 200) throw _apiErrorFrom(response);
+    final data = jsonDecode(utf8.decode(response.bodyBytes));
+    final rows = data['mods'] as List;
+    return {
+      for (final row in rows.whereType<Map>())
+        if (row['id'] is String)
+          row['id'] as String: (
+            ready: row['function_ready'] == true && row['handshake'] == 'ready' &&
+                row['closed'] != true,
+            issue: row['last_error'] as String?,
+          ),
+    };
+  }
+
+  Future<void> retry(String id, {String? model}) async {
+    if (model != null) {
+      final origin = 'http://127.0.0.1:$port';
+      final response = await client.post(
+        Uri.parse('$origin/api/v1/mods/${Uri.encodeComponent(id)}/config'),
+        headers: {'Origin': origin, 'Content-Type': 'application/json'},
+        body: jsonEncode({'config': {'skin': model}}),
+      ).timeout(_selectionTimeout);
+      if (response.statusCode != 200) throw _apiErrorFrom(response);
+      final result = jsonDecode(utf8.decode(response.bodyBytes));
+      if (result['enabled'] == true) {
+        if (_SelectReport.parse(response.body).failed[id] case final reason?) {
+          throw _ApiError(statusCode: 200, message: reason);
+        }
+        return;
+      }
+    }
+    final report = await _select(retry: id);
+    if (report.failed[id] case final reason?) {
+      throw _ApiError(statusCode: 200, message: reason);
+    }
+  }
+
   Future<void> uninstall(InstalledFunctionPackage package) async {
     await _select(uninstall: package.id);
     final List<InstalledFunctionPackage> packages = await _discover();
@@ -593,12 +634,16 @@ class FunctionPackageInstaller {
     List<String>? enabled,
     String? install,
     String? uninstall,
+    String? retry,
   }) async {
     final String origin = 'http://127.0.0.1:$port';
     final Map<String, Object> body = <String, Object>{};
     if (enabled != null) body['enabled'] = enabled;
     if (install != null) body['install'] = install;
     if (uninstall != null) body['uninstall'] = uninstall;
+    if (retry != null) {
+      body['toggle'] = {'id': retry, 'enabled': true, 'restart': true};
+    }
     final http.Response resp = await client
         .post(
           Uri.parse('$origin/api/v1/mods/discovered'),

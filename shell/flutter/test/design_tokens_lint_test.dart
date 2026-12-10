@@ -79,9 +79,9 @@ const Map<String, int> kTimingExemptPrefixCaps = <String, int>{
   // `chat_draft::DRAFT_DEBOUNCE_MS` 同一个数），不是 UI 过渡时长——
   // 套 `AppDurations` 那 4 档只会让协议参数看起来像动效。
   'lib/chat/draft_probe': 1,
-  // 启动器会话入口轮询播放时钟的间隔（1 处，2026-11-27 M2/B1）：50 ms 是
+  // 启动器会话入口轮询播放时钟的间隔（2 处，分别等待会话周期和口型对齐）：50 ms 是
   // 「等同一句的口型与句子序号」的**协议轮询粒度**，与 UI 过渡时长无关。
-  'lib/launcher/session_client': 1,
+   'lib/launcher/session_client': 2,
 };
 
 /// 一条扫描规则。
@@ -306,7 +306,7 @@ void main() {
       test('规则「${rule.name}」：${rule.why}', () {
         final List<String> hits = <String>[
           for (final File file in sources)
-            ...scanSource(rule, file.path, file.readAsStringSync()),
+            ...scanSource(rule, file.path.replaceAll('\\', '/'), file.readAsStringSync()),
         ];
         expect(
           hits,
@@ -320,7 +320,7 @@ void main() {
       final List<String> hits = <String>[];
       for (final File file in sources) {
         // 与「裸断点」规则同一条豁免：断点阈值表的定义处允许比较宽度。
-        if (file.path == 'lib/design/breakpoints.dart') continue;
+        if (file.path.replaceAll('\\', '/') == 'lib/design/breakpoints.dart') continue;
         for (final String hit in findWidthAliasBreakpoints(
           file.readAsStringSync(),
         )) {

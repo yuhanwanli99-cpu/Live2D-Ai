@@ -74,7 +74,7 @@ mod tests {
     fn manifest(id: &str, version: &str) -> String {
         format!(
             "schema = 1\nid = \"{id}\"\nname = \"{id}\"\nversion = \"{version}\"\n\
-             api_version = 1\nkind = \"process\"\nentry = \"run.sh\"\n"
+             api_version = 1\nkind = \"process\"\nentry = \"run.exe\"\n"
         )
     }
 
@@ -84,9 +84,9 @@ mod tests {
         let cwd_root = tree.root.join("cwd/mods");
         let exe_root = tree.root.join("exe/mods");
         tree.write("cwd/mods/demo/mod.toml", &manifest("demo", "1.0.0"));
-        tree.write("cwd/mods/demo/run.sh", "#!/bin/sh\n");
+        tree.write("cwd/mods/demo/run.exe", "#!/bin/sh\n");
         tree.write("exe/mods/demo/mod.toml", &manifest("demo", "2.0.0"));
-        tree.write("exe/mods/demo/run.sh", "#!/bin/sh\n");
+        tree.write("exe/mods/demo/run.exe", "#!/bin/sh\n");
 
         let rows = scan_across(&[cwd_root.clone(), exe_root.clone()], &[]);
         assert_eq!(rows.len(), 2, "两处各一行都要列出：{rows:?}");
@@ -106,7 +106,10 @@ mod tests {
             "{rows:?}"
         );
         // 程序路径来自 cwd 那份（启动时不会用到 exe 那份）。
-        assert_eq!(rows[0].program, Some(cwd_root.join("demo/run.sh")));
+        assert_eq!(
+            rows[0].program,
+            Some(cwd_root.join("demo/run.exe").canonicalize().unwrap())
+        );
     }
 
     #[test]
@@ -115,15 +118,15 @@ mod tests {
         let cwd_root = tree.root.join("cwd/mods");
         let exe_root = tree.root.join("exe/mods");
         tree.write("cwd/mods/from-cwd/mod.toml", &manifest("from-cwd", "1.0.0"));
-        tree.write("cwd/mods/from-cwd/run.sh", "#!/bin/sh\n");
+        tree.write("cwd/mods/from-cwd/run.exe", "#!/bin/sh\n");
         tree.write("exe/mods/from-exe/mod.toml", &manifest("from-exe", "1.0.0"));
-        tree.write("exe/mods/from-exe/run.sh", "#!/bin/sh\n");
+        tree.write("exe/mods/from-exe/run.exe", "#!/bin/sh\n");
         // 保留 id 在两处都不可选（0.3.12 的名单不变）。
         tree.write(
             "exe/mods/local-tts/mod.toml",
             &manifest("local-tts", "1.0.0"),
         );
-        tree.write("exe/mods/local-tts/run.sh", "#!/bin/sh\n");
+        tree.write("exe/mods/local-tts/run.exe", "#!/bin/sh\n");
 
         let rows = scan_across(&[cwd_root, exe_root], &[]);
         let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();

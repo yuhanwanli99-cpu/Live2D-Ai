@@ -201,6 +201,11 @@ impl ModelPackage {
         disk::DiskModel::open(model3_path.as_ref())?.load()
     }
 
+    /// 检查清单和渲染必需资源，仅读取清单内容。
+    pub fn preflight(model3_path: &path::Path) -> Result<(), LoadError> {
+        disk::DiskModel::open(model3_path)?.preflight()
+    }
+
     /// Validates and copies the files consumed by the renderer into an empty staging directory.
     /// The caller owns staging and publishes it only after the model passes runtime validation.
     pub fn stage_import(

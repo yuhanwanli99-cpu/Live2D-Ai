@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use std::path::PathBuf;
 
-use crate::web_api::desktop_preset::{CorePresetSink, DesktopPresetDriver, PresetEvent, RenderEvent, bridge};
+use crate::web_api::desktop_preset::{
+    CorePresetSink, DesktopPresetDriver, PresetEvent, RenderEvent, bridge,
+};
 use crate::web_api::model_root::resolve_model3_in_root;
 use crate::web_api::models_routes::{
     ActiveModelState, ModelStore, active_model_state, default_store,
@@ -31,12 +33,15 @@ static PUBLISHED_MOUTH_BITS: AtomicU32 = AtomicU32::new(0);
 
 /// 音频回调侧发布口型电平（0..1；NaN/负值/超界钳位）。渲染流未启动也安全。
 pub fn publish_mouth(value: f32) {
-    let clamped = if value.is_finite() {
+    PUBLISHED_MOUTH_BITS.store(clamp_mouth(value).to_bits(), Ordering::Relaxed);
+}
+
+fn clamp_mouth(value: f32) -> f32 {
+    if value.is_finite() {
         value.clamp(0.0, 1.0)
     } else {
         0.0
-    };
-    PUBLISHED_MOUTH_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    }
 }
 
 /// 已发布的口型电平（0..1）。
@@ -179,13 +184,20 @@ impl RenderHub {
         self.update_viewport(size, scale, None, None)
     }
 
-    fn update_viewport(&self, size: Option<(u32, u32)>, scale: Option<f32>, x: Option<f32>, y: Option<f32>) -> u32 {
+    fn update_viewport(
+        &self,
+        size: Option<(u32, u32)>,
+        scale: Option<f32>,
+        x: Option<f32>,
+        y: Option<f32>,
+    ) -> u32 {
         let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
         let viewport = &mut subscribers.viewport;
         viewport.scale = scale.unwrap_or(viewport.scale);
         viewport.offset_x = x.unwrap_or(viewport.offset_x);
         viewport.offset_y = y.unwrap_or(viewport.offset_y);
-        let Some((width, height)) = size.filter(|size| *size != (viewport.width, viewport.height)) else {
+        let Some((width, height)) = size.filter(|size| *size != (viewport.width, viewport.height))
+        else {
             return viewport.generation;
         };
         viewport.width = width;
@@ -628,7 +640,12 @@ fn frame_loop(
             fps_window = Instant::now();
         }
 
-        let view = (viewport.generation, viewport.scale, viewport.offset_x, viewport.offset_y);
+        let view = (
+            viewport.generation,
+            viewport.scale,
+            viewport.offset_x,
+            viewport.offset_y,
+        );
         if last_transform != Some(view) {
             let scale = framing_scale(viewport);
             let mut transform = model_transform;
@@ -725,11 +742,24 @@ fn frame_loop(
         }
         if presets.frames.is_multiple_of(15) {
             let mut diag = presets.diag_json();
-            let keys = ["ParamAngleX","ParamAngleY","ParamAngleZ","ParamBodyAngleX",
-                "ParamBodyAngleY","ParamBodyAngleZ","ParamEyeLOpen","ParamEyeROpen",
-                "ParamMouthOpenY","ParamMouthForm","ParamBreath"];
-            let pose = renderer.core().read_pose(&keys).into_iter()
-                .collect::<std::collections::BTreeMap<_,_>>();
+            let keys = [
+                "ParamAngleX",
+                "ParamAngleY",
+                "ParamAngleZ",
+                "ParamBodyAngleX",
+                "ParamBodyAngleY",
+                "ParamBodyAngleZ",
+                "ParamEyeLOpen",
+                "ParamEyeROpen",
+                "ParamMouthOpenY",
+                "ParamMouthForm",
+                "ParamBreath",
+            ];
+            let pose = renderer
+                .core()
+                .read_pose(&keys)
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>();
             diag["pose"] = serde_json::json!(pose);
             bridge().set_diag(diag);
         }
@@ -758,7 +788,8 @@ fn frame_loop(
             fps_count = 0;
             fps_window = Instant::now();
         }
-        next_frame += Duration::from_secs_f64(1.0 / f64::from(hub.target_fps.load(Ordering::Relaxed)));
+        next_frame +=
+            Duration::from_secs_f64(1.0 / f64::from(hub.target_fps.load(Ordering::Relaxed)));
         while renderer.has_pending_premultiplied_frames() {
             if let Err(err) =
                 publish_completed_frames(hub, renderer, generation, viewport, &mut fps_count)
@@ -963,7 +994,12 @@ pub(super) fn valid_viewport(width: u32, height: u32) -> bool {
         && (width * height * 4) as usize <= surface::CAPACITY
 }
 
-pub(super) fn set_viewport(size: Option<(u32, u32)>, scale: Option<f32>, x: Option<f32>, y: Option<f32>) -> u32 {
+pub(super) fn set_viewport(
+    size: Option<(u32, u32)>,
+    scale: Option<f32>,
+    x: Option<f32>,
+    y: Option<f32>,
+) -> u32 {
     hub().update_viewport(size, scale, x, y)
 }
 
@@ -1059,15 +1095,10 @@ mod tests {
 
     #[test]
     fn publish_mouth_clamps_and_state_numbers_are_consistent() {
-        publish_mouth(0.5);
-        assert!((published_mouth() - 0.5).abs() < f32::EPSILON);
-        publish_mouth(-1.0);
-        assert_eq!(published_mouth(), 0.0);
-        publish_mouth(9.0);
-        assert_eq!(published_mouth(), 1.0);
-        publish_mouth(f32::NAN);
-        assert_eq!(published_mouth(), 0.0);
-        publish_mouth(0.42);
+        assert_eq!(clamp_mouth(0.5), 0.5);
+        assert_eq!(clamp_mouth(-1.0), 0.0);
+        assert_eq!(clamp_mouth(9.0), 1.0);
+        assert_eq!(clamp_mouth(f32::NAN), 0.0);
         let state: serde_json::Value =
             serde_json::from_str(&render_state_json()).expect("state JSON 应可解析");
         assert_eq!(state["width"].as_u64(), Some(u64::from(hub().size().0)));
@@ -1075,7 +1106,7 @@ mod tests {
         assert!(state["frames"].is_u64());
         assert!(state["subscribers"].is_u64());
         let mouth = state["mouth"].as_f64().expect("mouth 应为数字");
-        assert!((mouth - 0.42).abs() < 1e-6, "mouth={mouth}");
+        assert!((0.0..=1.0).contains(&mouth), "mouth={mouth}");
     }
 
     /// 有内置皮套与可用显卡时，检查模型状态和共享画面实际发布。

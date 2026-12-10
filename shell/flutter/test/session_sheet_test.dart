@@ -523,7 +523,7 @@ void main() {
   });
 
   group('存档状态提示（#8 / #9 / #10）：只说事实', () {
-    testWidgets('落盘失败：说「会话只保留在本次页面里」', (WidgetTester tester) async {
+    testWidgets('落盘失败：说「本机会话存档写入失败，当前会话仍可继续使用。」', (WidgetTester tester) async {
       await tester.pumpWidget(
         harness(
           sessions: <ChatSession>[session('a', '甲')],

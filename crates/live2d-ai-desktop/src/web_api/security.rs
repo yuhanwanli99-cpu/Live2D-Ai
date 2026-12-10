@@ -322,7 +322,8 @@ pub fn is_mutating_route(route: crate::web_api::RouteId, method: &tiny_http::Met
         RouteId::RenderPreview => *method == Method::Post,
         RouteId::NativePlayback => false,
         // 其余 mutating 端点（method 由 dispatch 入口先做校验）。
-        RouteId::SettingsPatch
+        RouteId::AppStop
+        | RouteId::SettingsPatch
         | RouteId::SettingsTestLlm
         | RouteId::SettingsTestTts
         | RouteId::ChatPost

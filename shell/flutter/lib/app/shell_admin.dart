@@ -23,6 +23,13 @@ extension _ShellAdminWiring on _ShellRootState {
       // 否则 `_activeModelUrl` 一直是 null，iframe 重建就退回白模。
       final String? url = activeModelUrlFromStatus(status);
       bool changed = false;
+      final config = status['config_path'] as String?;
+      final modelRoot = status['model_root'] as String?;
+      if (config != _hostConfigPath || modelRoot != _hostModelRoot) {
+        _hostConfigPath = config;
+        _hostModelRoot = modelRoot;
+        changed = true;
+      }
       if (dev != _devMode) {
         _devMode = dev;
         // 2026-10-09：一级「诊断」已取消（内容收进「开发模式」页，且只在

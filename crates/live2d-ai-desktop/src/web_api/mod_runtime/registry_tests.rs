@@ -125,7 +125,7 @@ fn function_start_requires_ready_and_preserves_reported_failure() {
 
     let failed = runtime.begin_spawn("engine", live2d_ai_mod_protocol::PROTOCOL_V2);
     runtime.mark_ready(&failed.token, None);
-    runtime.record_error(&failed.token, "dependency_unavailable", "引擎未安装");
+    runtime.record_error(&failed.token, "dependency_unavailable", "引擎未安装", false);
     assert_eq!(
         runtime.wait_function_ready(&failed.token, Duration::ZERO, || false),
         Err("dependency_unavailable: 引擎未安装".to_string())
@@ -151,7 +151,8 @@ fn error_and_close_are_visible_in_status() {
     assert!(runtime.record_error(
         &lease.token,
         live2d_ai_mod_protocol::error_code::WINDOW_FAILED,
-        "创建窗口失败"
+        "创建窗口失败",
+        false
     ));
     let row = &runtime.status_json()["mods"][0];
     assert_eq!(row["last_error"], "window_failed: 创建窗口失败");

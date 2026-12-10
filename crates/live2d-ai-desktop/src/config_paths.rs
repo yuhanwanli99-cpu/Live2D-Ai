@@ -201,6 +201,7 @@ mod tests {
         assert_ne!(path, Path::new("live2d-ai"), "禁止返回相对的配置目录");
     }
 
+    #[cfg(unix)]
     #[test]
     fn xdg_config_home_wins_over_home() {
         let exe = Path::new(r"C:\pack\live2d-ai-desktop.exe");
@@ -221,6 +222,7 @@ mod tests {
     }
 
     /// Linux 既有口径不变：没有 XDG_CONFIG_HOME 时仍是 ~/.config/live2d-ai。
+    #[cfg(unix)]
     #[test]
     fn home_config_dir_is_the_linux_default_without_xdg() {
         let out = candidates(
@@ -342,7 +344,7 @@ mod tests {
     /// 空串环境变量不是锚点（旧实现会把 XDG="" 拼成相对 live2d-ai/）。
     #[test]
     fn empty_environment_values_are_ignored() {
-        let exe = Path::new("/opt/live2d-ai/live2d-ai-desktop.exe");
+        let exe = Path::new("C:/pack/live2d-ai-desktop.exe");
         let out = candidates(
             Some(exe),
             &[
@@ -352,7 +354,7 @@ mod tests {
                 ("LOCALAPPDATA", ""),
             ],
         );
-        assert_eq!(out, vec![PathBuf::from("/opt/live2d-ai")]);
+        assert_eq!(out, vec![PathBuf::from("C:/pack")]);
         assert_absolute_anchor(&out[0]);
     }
 

@@ -45,7 +45,7 @@ Set<String> partDeclaringLibraries() {
     if (e is! File || !e.path.endsWith('.dart')) continue;
     final String src = stripCommentsKeepStrings(e.readAsStringSync());
     if (RegExp(r"^part\s+'", multiLine: true).hasMatch(src)) {
-      out.add(e.path.replaceAll(r'\\', '/'));
+      out.add(e.path.replaceAll('\\', '/'));
     }
   }
   return out;
@@ -82,7 +82,7 @@ void main() {
           r"File\(\s*'" + RegExp.escape(lib) + r"'\s*\)\s*\.readAsStringSync\(\)",
         );
         if (read.hasMatch(src)) {
-          offenders.add('${e.path.replaceAll(r'\\', '/')} -> $lib');
+          offenders.add('${e.path.replaceAll('\\', '/')} -> $lib');
         }
       }
     }
@@ -122,10 +122,10 @@ void main() {
     final Map<String, String> siteSources = <String, String>{};
     int scanned = 0;
     for (final File e in testSources()) {
-      if (e.path.endsWith('support/dart_library.dart')) continue; // 唯一实现点
+      if (e.path.replaceAll('\\', '/').endsWith('support/dart_library.dart')) continue; // 唯一实现点
       scanned++;
       final String src = stripCommentsKeepStrings(e.readAsStringSync());
-      final String rel = e.path.replaceAll(r'\\', '/');
+      final String rel = e.path.replaceAll('\\', '/');
       if (helperDef.hasMatch(src)) {
         offenders.add('$rel -> 定义了按路径读源码的辅助函数');
         continue;

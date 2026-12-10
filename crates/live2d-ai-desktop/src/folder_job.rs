@@ -18,8 +18,12 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::io;
 use std::os::windows::io::AsRawHandle;
-use std::process::Child;
+use std::os::windows::process::CommandExt;
+use std::process::{Child, Command};
+
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Win32 `HANDLE`。
 type Handle = *mut c_void;
@@ -88,18 +92,11 @@ unsafe impl Send for Job {}
 impl Job {
     /// 建 Job 并把已 spawn 的子进程放进去。
     ///
-    /// 任一步失败 → `None`：只记 warn，**不影响启动**（Linux 的等价能力同样
-    /// 不是启动前置条件）；此时父进程正常退出仍会走 `folder_spawn` 的显式
-    /// 结束路径，退化掉的只是「父进程被硬杀」时的兜底。
-    pub fn attach(child: &Child) -> Option<Self> {
+    fn attach(child: &Child) -> io::Result<Self> {
         unsafe {
             let raw = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
             if raw.is_null() {
-                tracing::warn!(
-                    pid = child.id(),
-                    "Windows: CreateJobObject 失败（子进程退出兜底退化）"
-                );
-                return None;
+                return Err(io::Error::last_os_error());
             }
             let job = Job(raw);
             let mut limits: ExtendedLimitInformation = std::mem::zeroed();
@@ -111,21 +108,13 @@ impl Job {
                 std::mem::size_of::<ExtendedLimitInformation>() as u32,
             );
             if set == 0 {
-                tracing::warn!(
-                    pid = child.id(),
-                    "Windows: SetInformationJobObject(KILL_ON_JOB_CLOSE) 失败（子进程退出兜底退化）"
-                );
-                return None;
+                return Err(io::Error::last_os_error());
             }
             let assigned = AssignProcessToJobObject(job.0, child.as_raw_handle() as Handle);
             if assigned == 0 {
-                tracing::warn!(
-                    pid = child.id(),
-                    "Windows: AssignProcessToJobObject 失败（父进程退出时靠显式结束兜底）"
-                );
-                return None;
+                return Err(io::Error::last_os_error());
             }
-            Some(job)
+            Ok(job)
         }
     }
 
@@ -143,4 +132,32 @@ impl Drop for Job {
             let _ = CloseHandle(self.0);
         }
     }
+}
+
+/// 挂起创建、加入 Job，再恢复主线程。中途失败时回收子进程。
+pub(crate) fn spawn(
+    command: &mut Command,
+    spawner: impl FnOnce(&mut Command) -> io::Result<Child>,
+) -> io::Result<(Child, Job)> {
+    command.creation_flags(crate::folder_spawn::CHILD_CREATION_FLAGS);
+    let mut child = spawner(command)?;
+    let job = match Job::attach(&child).and_then(|job| {
+        crate::win32_proc::resume_primary_thread(&child)?;
+        Ok(job)
+    }) {
+        Ok(job) => job,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
+    Ok((child, job))
+}
+
+/// 强制结束整棵进程树，等待入口进程退出。
+pub(crate) fn stop(child: &mut Child, job: &Job) {
+    job.terminate();
+    let _ = child.kill();
+    let _ = child.wait();
 }

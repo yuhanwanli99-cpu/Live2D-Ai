@@ -137,12 +137,41 @@ pub fn reconcile_protocol(
         if running_ids().iter().any(|id| id == &row.id) {
             continue;
         }
+        let preflight = preflight_model(row, host);
+        if let Err(ref message) = preflight {
+            host.runtime
+                .record_model_preflight_failure(&row.id, message);
+        }
+        if let Some((reason, model_preflight_failed)) = host.runtime.blocked_start(&row.id) {
+            if model_preflight_failed && preflight.is_ok() {
+                host.runtime.allow_start_retry(&row.id);
+            } else {
+                failed.push((row.id.clone(), reason));
+                continue;
+            }
+        }
         match start_one(row, host) {
             Ok(()) => started.push(row.id.clone()),
             Err(err) => failed.push((row.id.clone(), err)),
         }
     }
     (started, stopped, failed)
+}
+
+fn preflight_model(row: &DiscoveredMod, host: &Protocol2Host) -> Result<(), String> {
+    if row.id != "desk-pet" || row.protocol != protocol::PROTOCOL_V2 {
+        return Ok(());
+    }
+    let caps = host.runtime.capabilities();
+    let Some(catalog) = caps.model_catalog.and_then(|catalog| catalog.catalog()) else {
+        return Err("宿主未提供模型目录，请检查模型库".to_string());
+    };
+    let config = caps.config_get.map(|get| get(&row.id)).unwrap_or_default();
+    let model = catalog
+        .model_path(config["skin"].as_str())
+        .ok_or_else(|| "桌宠模型路径无效，请重新选择模型".to_string())?;
+    l2d::asset::ModelPackage::preflight(&model)
+        .map_err(|error| format!("{}：{error}。请补齐资源或在模型库选择模型", model.display()))
 }
 
 /// 按清单协议串分流：1 = 基础进程包（逐字不变），2 = 能力协议。
@@ -311,22 +340,25 @@ fn start_ready_v2(
     };
     host.runtime
         .mark_spawned(&lease.token, proc.pid(), proc.log_sink());
+    tracing::info!(
+        target: "mod", mod_id = id, instance = lease.instance, pid = proc.pid(), "启动功能包"
+    );
     match proc.wait_ready(host.ready_timeout) {
         Handshake::Ready => {}
         Handshake::Failed(message) => {
             proc.stop();
-            host.runtime.abort(&lease.token);
+            host.runtime.abort_start(&lease.token);
             return Err(format!("handshake_timeout：READY 门未通过（{message}）"));
         }
         Handshake::Starting => {
             proc.stop();
-            host.runtime.abort(&lease.token);
+            host.runtime.abort_start(&lease.token);
             return Err("handshake_timeout：READY 门未通过（时限内没有 READY）".to_string());
         }
     }
     if let Err(reason) = host.runtime.wait_hello(&lease.token, host.hello_timeout) {
         proc.stop();
-        host.runtime.abort(&lease.token);
+        host.runtime.abort_start(&lease.token);
         return Err(format!("handshake_timeout：hello 门未通过（{reason}）"));
     }
     if let Err(reason) =
@@ -334,7 +366,7 @@ fn start_ready_v2(
             .wait_function_ready(&lease.token, host.function_timeout, || proc.is_alive())
     {
         proc.stop();
-        host.runtime.abort(&lease.token);
+        host.runtime.abort_start(&lease.token);
         clear_prompt_owner(&host.runtime, id);
         return Err(reason);
     }

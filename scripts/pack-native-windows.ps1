@@ -278,10 +278,11 @@ foreach ($relative in @('assets/actions/presets.json', 'assets/actions/preset_la
 Copy-Relative (Join-Path $repo 'packaging/windows/assets/models/README.txt') $payload 'assets/models/README.txt'
 foreach ($relative in @(
   'README.txt', 'RELEASE_NOTES.md', 'MIGRATION-0.7-to-0.8.md', 'VERSION-COMPAT.md',
-  'live2d-ai.toml', '启动 Live2D-Ai.cmd'
+  'live2d-ai.toml'
 )) {
   Copy-Relative (Join-Path $repo ('packaging/windows/' + $relative)) $payload $relative
 }
+Copy-Relative (Join-Path $repo 'packaging/windows/diagnostics/启动 Live2D-Ai.cmd') $payload 'diagnostics/启动 Live2D-Ai.cmd'
 $licenseArgs = @()
 foreach ($relative in @('LICENSE', 'NOTICE')) {
   $source = Join-Path $repo $relative

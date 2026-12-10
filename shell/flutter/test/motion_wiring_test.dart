@@ -39,13 +39,14 @@ List<String> scanLib(RegExp pattern, {Set<String> exempt = const <String>{}}) {
     'lib',
   ).listSync(recursive: true)) {
     if (entity is! File || !entity.path.endsWith('.dart')) continue;
-    if (exempt.contains(entity.path)) continue;
+    final path = entity.path.replaceAll('\\', '/');
+    if (exempt.contains(path)) continue;
     final List<String> lines = stripCommentsAndStrings(
       entity.readAsStringSync(),
     ).split('\n');
     for (int i = 0; i < lines.length; i++) {
       if (pattern.hasMatch(lines[i])) {
-        hits.add('${entity.path}:${i + 1}: ${lines[i].trim()}');
+        hits.add('$path:${i + 1}: ${lines[i].trim()}');
       }
     }
   }

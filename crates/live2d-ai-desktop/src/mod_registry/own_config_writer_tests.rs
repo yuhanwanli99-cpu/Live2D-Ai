@@ -285,7 +285,7 @@ fn submit_without_attach_still_queues_then_flushes() {
 fn confirmed_version_is_submission_sequence_with_gap_on_failure() {
     let dir = tempfile_dir();
     let ro = dir.path().join("ro");
-    std::fs::create_dir_all(&ro).unwrap();
+    std::fs::write(&ro, "fixture").unwrap();
     let manifest_path = ro.join("mods.json");
     let registry = Arc::new(Mutex::new(
         ModRegistry::new(FACTORIES, &serde_json::json!({})).with_manifest_path(&manifest_path),
@@ -295,11 +295,6 @@ fn confirmed_version_is_submission_sequence_with_gap_on_failure() {
     writer.attach(Arc::clone(&registry));
 
     let cap = writer.for_mod("test");
-    let perms = std::fs::metadata(&ro).unwrap().permissions();
-    let mut ro_perms = perms.clone();
-    ro_perms.set_readonly(true);
-    std::fs::set_permissions(&ro, ro_perms).unwrap();
-
     let failed_seq = cap.submit(serde_json::json!({"doomed": true})).unwrap();
     assert_eq!(failed_seq, 1);
     // 等 #1 失败可见（last_error 置位）。
@@ -315,8 +310,9 @@ fn confirmed_version_is_submission_sequence_with_gap_on_failure() {
         Some(live2d_ai_mod_system::OwnConfigOutcome::Failed(_))
     ));
 
-    // 解除只读 → #2 成功 → confirmed_version = 2（最近一次成功）。
-    std::fs::set_permissions(&ro, perms).unwrap();
+    // 换成目录 → #2 成功 → confirmed_version = 2（最近一次成功）。
+    std::fs::remove_file(&ro).unwrap();
+    std::fs::create_dir(&ro).unwrap();
     let ok_seq = cap.submit(serde_json::json!({"b": 2})).unwrap();
     assert_eq!(ok_seq, 2, "序号在入队时分配，不因失败重置/跳空");
     wait_confirmed(&writer, "test", 2);

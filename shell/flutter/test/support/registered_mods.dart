@@ -68,18 +68,19 @@ Set<String>? registeredModIds({String source = kModFactoriesSource}) {
   final File file = File(source);
   if (!file.existsSync()) return null;
   // 先剥注释：声明前的长头注里也写着这个名字，不剥会把锚点指错地方。
-  final String src = stripCommentsAndStrings(file.readAsStringSync());
-  final int at = src.indexOf('AVAILABLE_MOD_FACTORIES');
-  if (at < 0) return null;
-  // 锚在**赋值**上（`= &[`）：声明里的类型也含 `[`（`&[&dyn ModFactory]`），
-  // 找第一个 `[` 会把类型当数组体，于是永远解出 0 个 id（空转）。
-  final int eq = src.indexOf('= &[', at);
+  final String src = file.readAsStringSync();
+  final declaration = RegExp(
+    r'^\s*(?:pub\s+)?static\s+AVAILABLE_MOD_FACTORIES\s*:',
+    multiLine: true,
+  ).firstMatch(src);
+  if (declaration == null) return null;
+  final int eq = src.indexOf('= &[', declaration.end);
   if (eq < 0) return null;
   final int start = src.indexOf('[', eq);
   if (start < 0) return null;
   final int end = matchBracket(src, start, '[', ']');
   if (end < 0) return null;
-  final String body = src.substring(start + 1, end);
+  final String body = stripCommentsAndStrings(src.substring(start + 1, end));
   // 解析成功 + 空切片 = 主仓缺省 0 个工厂（**不是**解析失败）。
   if (body.trim().isEmpty) return <String>{};
   final Set<String> ids = <String>{};

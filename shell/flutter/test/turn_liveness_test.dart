@@ -629,10 +629,11 @@ void _userLineTests() {
       );
       // 分支③的**实现体**只准追加 + 落盘：不得作废在飞的一轮、不得清助手气泡、
       // 不得把 _streaming 弄成 false。
-      final int start = src.indexOf('void _onUserLine(');
-      expect(start, greaterThan(0), reason: 'user_line 的入口必须还在控制器里');
-      final int end = src.indexOf('\n  }\n', start);
-      final String body = src.substring(start, end < 0 ? src.length : end);
+      final int start = src.indexOf('case UserLineAction.appendOnly:');
+      expect(start, greaterThan(0), reason: '只追加分支必须存在');
+      final int end = src.indexOf('case UserLineAction.', start + 10);
+      expect(end, greaterThan(start));
+      final String body = src.substring(start, end);
       expect(body.contains('_abandonTurn'), isFalse, reason: '不许在飞一轮被作废');
       expect(body.contains('_assistant = null'), isFalse, reason: '不许清当前助手气泡');
       expect(body.contains('_streaming = false'), isFalse, reason: '不许把流式态关掉');

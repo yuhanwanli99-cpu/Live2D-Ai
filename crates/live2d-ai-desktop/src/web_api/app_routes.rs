@@ -292,6 +292,8 @@ pub fn build_status(
         started_at: system_time_iso8601(ctx.started_at),
         uptime_s,
         config_path: ctx.config_path.clone(),
+        model_root: super::model_root::model_root().display().to_string(),
+        pid: std::process::id(),
         active_model_id,
         active_model_url,
         // 2026-10-09：这里的两个数**读 `[tts]`**（出声链路的真实规格），

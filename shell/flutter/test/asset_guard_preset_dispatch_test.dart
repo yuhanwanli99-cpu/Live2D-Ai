@@ -237,23 +237,12 @@ void main() {
     });
   });
 
-  testWidgets('取证：VM 测试里舞台走 host stub ⇒ _bridge 恒 null（结构守卫的理由）', (
-    WidgetTester tester,
-  ) async {
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: buildAppTheme(),
-        home: const Scaffold(body: Live2DStage()),
-      ),
-    );
-    await tester.pump();
-    expect(
-      find.text('Live2D 舞台仅在 Web 平台可用'),
-      findsOneWidget,
-      reason:
-          'VM 下 buildLive2DHost 解析到 live2d_host_stub.dart（不回调 onTransport）'
-          '⇒ 没有桥、applyPreset 发不出帧。这条若变红 = VM 已能挂桥，'
-          '请把上面的结构守卫升级为「喂 cue → 断言 preset 帧」的行为断言。',
-    );
+  testWidgets('没有宿主端口时舞台没有建立消息桥', (tester) async {
+    final key = GlobalKey<Live2DStageState>();
+    await tester.pumpWidget(MaterialApp(
+      theme: buildAppTheme(),
+      home: Scaffold(body: Live2DStage(key: key)),
+    ));
+    expect(key.currentState!.bridge, isNull);
   });
 }

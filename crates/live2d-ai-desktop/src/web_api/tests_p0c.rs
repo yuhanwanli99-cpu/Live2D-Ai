@@ -390,10 +390,23 @@ fn e2e_first_time_no_config_patch_completes_loop() {
     ));
     assert_eq!(status, 200);
     let json: serde_json::Value = serde_json::from_str(&body_str).expect("json");
-    assert_eq!(
-        json["apply_status"], "applied",
-        "二次 PATCH 走 reload：{body_str}"
+    assert!(
+        matches!(json["apply_status"].as_str(), Some("applied" | "queued")),
+        "{body_str}"
     );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let (_, body) = split_response(dispatch(&ctx, &Method::Get, "/api/v1/settings", ""));
+        let active: serde_json::Value = serde_json::from_str(&body).expect("settings JSON");
+        if active["persona"]["system_prompt"] == "updated" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "重新加载没有生效：{body}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 
     // 清理。
     if let Some(h) = ctx.take_supervisor_for_reclaim() {

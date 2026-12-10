@@ -202,7 +202,7 @@ fn handle_error(ctx: &ServerContext, token: &str, body: &str) -> Response<Cursor
         Err(resp) => return resp,
     };
     ctx.mod_runtime
-        .record_error(token, &report.code, &report.message);
+        .record_error(token, &report.code, &report.message, report.retryable);
     tracing::warn!(
         target: "mod",
         code = %report.code,

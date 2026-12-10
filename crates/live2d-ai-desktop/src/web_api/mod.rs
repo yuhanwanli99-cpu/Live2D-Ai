@@ -107,6 +107,9 @@ pub mod log_routes;
 /// 0.4.6：三条前置路由的编译期分派——缺省树 = 未挂载存根（404），打包树
 /// （`feature = "packed-mods"`）= `packed_mods` 的真实宿主接线。
 pub mod mod_front_routes;
+/// Mod 管理 HTTP API（节点 E5 补充，2026-08-30）：
+/// `GET /api/v1/mods` 与 `POST /api/v1/mods/{id}/{action}`。
+pub mod mod_recovery;
 /// **唯一模型根**（rc.2，2026-09-12）：静态 `/models/*` 与模型库 registry /
 /// import 共用的那一个根。两个根会导致「激活了但没换皮」，见模块头注。
 pub(crate) mod model_root;
@@ -114,9 +117,7 @@ pub(crate) mod model_root;
 /// + 路径安全 + 原子写回。子模块化（`models_routes::handlers` 等），
 /// 本文件仅声明入口。
 pub mod models_routes;
-/// Mod 管理 HTTP API（节点 E5 补充，2026-08-30）：
-/// `GET /api/v1/mods` 与 `POST /api/v1/mods/{id}/{action}`。
-pub mod mods_routes;
+mod mods_routes;
 mod native_output;
 /// 0.4.6：**打包临时树专用**的宿主接线（七 Mod 静态链进 binary 时才编译）。
 /// 缺省提交不引用任何 Mod 实现，见 [`mod_front_routes`] 与 Cargo.toml 的
@@ -217,6 +218,7 @@ pub enum RouteId {
     AppCapabilities,
     /// `GET /api/v1/app/status`
     AppStatus,
+    AppStop,
     /// `GET /api/v1/settings`
     SettingsGet,
     /// `PATCH /api/v1/settings`
@@ -263,6 +265,7 @@ impl RouteId {
         match self {
             Self::AppCapabilities => "app.capabilities",
             Self::AppStatus => "app.status",
+            Self::AppStop => "app.stop",
             Self::SettingsGet => "settings.get",
             Self::SettingsPatch => "settings.patch",
             Self::SettingsTestLlm => "settings.test_llm",
@@ -315,6 +318,8 @@ pub fn match_route(method: &Method, path: &str) -> RouteId {
         RouteId::AppCapabilities
     } else if path == "/api/v1/app/status" && *method == Method::Get {
         RouteId::AppStatus
+    } else if path == "/api/v1/app/stop" && *method == Method::Post {
+        RouteId::AppStop
     } else if path == "/api/v1/settings" {
         if *method == Method::Get {
             RouteId::SettingsGet
@@ -739,7 +744,7 @@ pub fn start_server(ctx: ServerContext, port: u16) -> std::io::Result<tiny_http:
     };
 
     #[cfg(windows)]
-    mods_routes::resume_discovered_on_start(&ctx);
+    mod_recovery::resume_discovered_on_start(&ctx);
 
     run_request_loop(server, ctx);
     Ok(bound)

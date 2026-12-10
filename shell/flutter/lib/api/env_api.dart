@@ -26,7 +26,9 @@ import 'settings_models.dart';
 
 /// 一个键的状态（**没有 value 字段，这是刻意的**）。
 class EnvKey {
-  const EnvKey({required this.section, required this.key, required this.set});
+  const EnvKey({
+    required this.section, required this.key, required this.set, this.source = '',
+  });
 
   /// 归属段：`llm` / `tts`。
   final String section;
@@ -36,11 +38,13 @@ class EnvKey {
 
   /// 是否已有非空值。
   final bool set;
+  final String source;
 
   factory EnvKey.fromJson(Map<String, Object?> json) => EnvKey(
     section: json['section'] is String ? json['section']! as String : '',
     key: json['key'] is String ? json['key']! as String : '',
     set: json['set'] == true,
+    source: json['source'] as String? ?? '',
   );
 }
 

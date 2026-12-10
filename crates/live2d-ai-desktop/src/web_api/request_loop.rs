@@ -47,6 +47,10 @@ pub fn run_request_loop(server: tiny_http::Server, ctx: ServerContext) {
         if !run_guarded(|| handle_request(request, &ctx)) {
             tracing::error!(target: "web", "单条请求处理 panic，已兜住；HTTP 主循环继续");
         }
+        if ctx.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+            super::mod_recovery::stop_all(&ctx);
+            break;
+        }
     }
     // 0.4.6：服务停机——通知外部注入泵退出并 join，不留线程跨实例存活。
     #[cfg(feature = "packed-mods")]

@@ -183,6 +183,29 @@ pub struct ModelCatalog {
     pub entries: Vec<ModelCatalogEntry>,
 }
 
+impl ModelCatalog {
+    /// 优先使用所选模型，再使用出厂模型或第一个可用的导入模型。
+    pub fn model_path(&self, selected: Option<&str>) -> Option<PathBuf> {
+        if let Some(selected) = selected {
+            let path = std::path::Path::new(selected);
+            return path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+                .then(|| self.root.join(path));
+        }
+        let builtin = self.root.join(&self.builtin_rel_path);
+        if builtin.is_file() {
+            return Some(builtin);
+        }
+        self.entries
+            .iter()
+            .filter(|entry| self.root.join(&entry.rel_path).is_file())
+            .min_by(|left, right| left.rel_path.cmp(&right.rel_path))
+            .map(|entry| self.root.join(&entry.rel_path))
+            .or(Some(builtin))
+    }
+}
+
 /// Model Catalog 能力（注入 [`crate::services::ModServices`]）。
 ///
 /// 只读快照，不做激活：Mod 选皮后的持久化走 Own Config Writer；是否与

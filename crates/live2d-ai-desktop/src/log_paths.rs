@@ -124,6 +124,7 @@ mod tests {
         assert_ne!(path, Path::new("logs"), "禁止返回相对的 logs");
     }
 
+    #[cfg(unix)]
     #[test]
     fn xdg_data_home_wins() {
         let exe = Path::new(r"C:\pack\live2d-ai-desktop.exe");
@@ -140,6 +141,7 @@ mod tests {
         assert_absolute_anchor(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn home_is_the_fallback_without_xdg() {
         let dir = resolve(
@@ -201,13 +203,13 @@ mod tests {
     /// 空串环境变量不是锚点（老实现会把 XDG="" 拼成相对 live2d-ai/logs）。
     #[test]
     fn empty_environment_values_are_ignored() {
-        let exe = Path::new("/opt/live2d-ai/live2d-ai-desktop.exe");
+        let exe = Path::new("C:/pack/live2d-ai-desktop.exe");
         let dir = resolve(
             Some(exe),
             &[("XDG_DATA_HOME", ""), ("HOME", ""), ("LOCALAPPDATA", "")],
         )
         .unwrap();
-        assert_eq!(dir, Path::new("/opt/live2d-ai/logs"));
+        assert_eq!(dir, Path::new("C:/pack/logs"));
         assert_absolute_anchor(&dir);
         assert!(resolve(None, &[("XDG_DATA_HOME", ""), ("HOME", "")]).is_err());
     }

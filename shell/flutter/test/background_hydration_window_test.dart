@@ -237,7 +237,7 @@ void main() {
 
     test('F-0002-2：_store 一开始就是真库（不是 MemoryBackgroundStore 占位）', () {
       expect(
-        src.contains('_store = createBackgroundStore()'),
+        src.contains('_store = createBackgroundStore(widget.configDirectory)'),
         isTrue,
         reason: 'createBackgroundStore 是**同步**构造（open 惰性在实现内部），'
             '根本不必等水合——占位内存库一旦暴露给可写路径，'

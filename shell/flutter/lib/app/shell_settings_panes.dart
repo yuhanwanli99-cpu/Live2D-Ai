@@ -96,6 +96,8 @@ extension _ShellSettingsPanes on _ShellRootState {
           llmEnvKey: _envStatus.forSection('llm'),
           ttsEnvKey: _envStatus.forSection('tts'),
           envFile: _envStatus.envFile,
+          configFile: _hostConfigPath,
+          modelRoot: _hostModelRoot,
           onSaveKey: _saveEnvKey,
           onTestLlm: _testLlm,
           onTestTts: _testTts,

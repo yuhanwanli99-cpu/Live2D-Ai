@@ -105,25 +105,13 @@ void main() {
     });
   });
 
-  test('接线（源码扫描）：音频 30ms 节拍 → main.dart → 舞台', () {
-    final String audio = File('lib/audio/audio_player.dart').readAsStringSync();
-    expect(
-      audio.contains('_clockCadence.accept('),
-      isTrue,
-      reason: 'AudioPlayer 必须经同一个 StageClockCadence 出口（节奏的唯一实现）',
-    );
-    expect(audio.contains('_stageClock.add(accepted)'), isTrue);
-    expect(
-      audio.contains('Stream<StageClockSample> get stageClock'),
-      isTrue,
-      reason: 'AudioPlayer 必须暴露采样流',
-    );
-    final String main = readLibrarySource('lib/main.dart');
-    expect(main.contains('_audio.stageClock.listen('), isTrue);
-    expect(main.contains('sendStageClock('), isTrue);
-    final String stage = File(
-      'lib/live2d/live2d_stage.dart',
-    ).readAsStringSync();
-    expect(stage.contains('void sendStageClock('), isTrue);
+  test('原生播放时钟从宿主送到会话观察器', () {
+    final audio = File('lib/audio/audio_player.dart').readAsStringSync();
+    expect(audio, contains('/api/v1/audio/playback'));
+    expect(audio, contains("current?['position_ms']"));
+    expect(audio, contains('Stream<StageClockSample> get stageClock'));
+    final main = readLibrarySource('lib/main.dart');
+    expect(main, contains('_audio.stageClock.listen('));
+    expect(main, contains('DirectorObserverFeed.instance.pushStageClock('));
   });
 }

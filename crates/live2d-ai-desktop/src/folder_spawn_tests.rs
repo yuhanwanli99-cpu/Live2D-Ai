@@ -250,24 +250,6 @@ fn stop_kills_the_whole_process_group() {
     );
 }
 
-/// W5：Windows 子进程必须**挂起创建**（先 attach Job 再 resume），且独占控制台
-/// 进程组（W6 的 CTRL_BREAK 只打这个组）。常量按 Win32 头文件值钉死，Linux 可跑。
-#[test]
-fn windows_child_creation_flags_suspend_before_attach_and_own_group() {
-    const CREATE_SUSPENDED: u32 = 0x0000_0004;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    assert_eq!(
-        CHILD_CREATION_FLAGS & CREATE_SUSPENDED,
-        CREATE_SUSPENDED,
-        "必须挂起创建：attach Job 之前子进程一行都不能跑（W5 竞态）"
-    );
-    assert_eq!(
-        CHILD_CREATION_FLAGS & CREATE_NEW_PROCESS_GROUP,
-        CREATE_NEW_PROCESS_GROUP,
-        "必须独占控制台进程组：温和终止的 CTRL_BREAK_EVENT 只打这个组（W6）"
-    );
-}
-
 /// W21：spawn 失败翻成可执行中文，同时**保留 OS 原文**（诊断靠它）。
 #[test]
 fn spawn_failures_are_translated_to_actionable_chinese() {

@@ -6,11 +6,13 @@ class Live2DShellApp extends StatefulWidget {
     required this.configDirectory,
     required this.archive,
     required this.sessions,
+    this.initialSection,
     super.key,
   });
 
   final Uri host;
   final String configDirectory;
+  final SettingsSection? initialSection;
   final SessionHistoryFile archive;
   final ChatSessionStore sessions;
 
@@ -133,6 +135,7 @@ class _Live2DShellAppState extends State<Live2DShellApp> {
     ),
     home: ShellRoot(
       host: widget.host,
+      initialSection: widget.initialSection,
       configDirectory: widget.configDirectory,
       archive: widget.archive,
       sessions: widget.sessions,
@@ -155,12 +158,14 @@ class ShellRoot extends StatefulWidget {
     required this.store,
     required this.backgroundHydrating,
     required this.onPrefsChanged,
+    this.initialSection,
     super.key,
   });
 
   /// 本地显示偏好（**由根持有**；见 `Live2DShellApp` 的说明）。
   final Uri host;
   final String configDirectory;
+  final SettingsSection? initialSection;
   final SessionHistoryFile archive;
   final ChatSessionStore sessions;
   final DisplayPrefs prefs;

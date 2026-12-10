@@ -41,7 +41,7 @@ use tiny_http::{Header, Method, Response, StatusCode};
 
 use live2d_ai_mod_system::{ModSettingField, ModSettingsSpec};
 
-use crate::folder_spawn::{ReconcileReport, StartFailure};
+use super::mod_recovery::reconcile_discovered;
 use crate::mod_registry::ModCommandError;
 use crate::supervisor::performance_wiring::{
     MergeError, load_motion_bias, load_motion_rate, merge_director_motion_config,
@@ -561,7 +561,7 @@ fn accepted_response() -> Response<Cursor<Vec<u8>>> {
 /// Mod 侧一次 panic 只应把这把锁降级成「拿到旧快照」，**不应**在
 /// `run_request_loop`（裸 for 循环，无 catch_unwind）上再 panic 一次 ——
 /// 那会把整个 HTTP 面**永久**打死，而不是退化成一次失败响应。
-fn lock_registry(
+pub(super) fn lock_registry(
     ctx: &ServerContext,
 ) -> std::sync::MutexGuard<'_, crate::mod_registry::ModRegistry> {
     match ctx.mod_registry.lock() {
@@ -1004,10 +1004,12 @@ fn discovered_select_with_root(
     // 启动失败只进 failed；勾选已经落盘，HTTP 仍是 200。
     if let Some((id, _, true)) = toggle {
         crate::mod_external::stop_installed(id);
+        ctx.mod_runtime.allow_start_retry(id);
     }
     let mut report = reconcile_discovered(ctx, &rows, &selected);
     if let Some((id, true, _)) = toggle
         && let Some(failure) = report.failed.iter().find(|failure| failure.id == id)
+        && ctx.mod_runtime.blocked_start(id).is_none()
     {
         let restored: Vec<_> = selected
             .iter()
@@ -1025,6 +1027,7 @@ fn discovered_select_with_root(
     }
     if let Some(id) = installed_id
         && let Some(failure) = report.failed.iter_mut().find(|failure| failure.id == id)
+        && ctx.mod_runtime.blocked_start(id).is_none()
     {
         match lock_registry(ctx).clear_folder_selection(id) {
             Ok(()) => {
@@ -1084,90 +1087,6 @@ fn uninstall_discovered(ctx: &ServerContext, root: &Path, id: &str) -> Response<
         Ok(()) => ok_response(StatusCode(200), r#"{"ok":true}"#),
         Err(reason) => json_error(StatusCode(400), "uninstall_failed", reason),
     }
-}
-
-fn reconcile_discovered(
-    ctx: &ServerContext,
-    rows: &[crate::mods_scan::DiscoveredMod],
-    selected: &[String],
-) -> ReconcileReport {
-    let mut report = ctx
-        .folder_processes
-        .reconcile(&desired_spawns(rows, selected));
-    let protocol_host =
-        crate::mod_external::Protocol2Host::new(Arc::clone(&ctx.mod_runtime), ctx.security.port);
-    let (started, stopped, failed) =
-        crate::mod_external::reconcile_protocol(rows, selected, &protocol_host);
-    report.started.extend(started);
-    report.stopped.extend(stopped);
-    report.failed.extend(
-        failed
-            .into_iter()
-            .map(|(id, reason)| StartFailure { id, reason }),
-    );
-    report
-}
-
-/// Protocol 2 hello needs the same listener, so do not wait for Mod startup
-/// on the HTTP accept loop.
-#[cfg(windows)]
-pub(super) fn resume_discovered_on_start(ctx: &ServerContext) {
-    let ctx = ctx.clone();
-    if let Err(error) = std::thread::Builder::new()
-        .name("mod-restore".into())
-        .spawn(move || {
-            resume_discovered_at(&ctx, &crate::host_layout::current_mods_scan_roots());
-        })
-    {
-        tracing::warn!(target: "mod", %error, "无法启动功能包恢复任务");
-    }
-}
-
-#[cfg(any(windows, all(test, unix)))]
-fn resume_discovered_at(ctx: &ServerContext, roots: &[PathBuf]) {
-    let _selection = ctx.folder_processes.lock_selection();
-    let (registered, manifest) = {
-        let registry = lock_registry(ctx);
-        (registry.ids(), registry.manifest_value())
-    };
-    let Some(options) = manifest["mods"].as_object() else {
-        return;
-    };
-    let selected: Vec<String> = options
-        .iter()
-        .filter(|(_, slot)| slot["enabled"].as_bool() == Some(true))
-        .map(|(id, _)| id.clone())
-        .collect();
-    if selected.is_empty() || ctx.shutdown.load(std::sync::atomic::Ordering::Acquire) {
-        return;
-    }
-    let rows = crate::mods_scan_multi::scan_across(roots, &registered);
-    for failure in reconcile_discovered(ctx, &rows, &selected).failed {
-        tracing::warn!(target: "mod", mod_id = failure.id, reason = failure.reason, "功能包恢复失败");
-    }
-}
-
-/// 本次希望运行的文件夹 Mod：可选 + 勾选 + 启动类别。
-///
-/// `process` 在扫描阶段已归一为 `with_app`；`launcher` 的 `on_demand` 不启动
-/// （执行单 §13：只记勾选）。勾选里的未知 / 不可选 id 一律忽略。
-fn desired_spawns(
-    rows: &[crate::mods_scan::DiscoveredMod],
-    selected: &[String],
-) -> Vec<crate::folder_spawn::DesiredSpawn> {
-    rows.iter()
-        .filter(|row| row.selectable)
-        .filter(|row| row.protocol.is_empty())
-        .filter(|row| selected.iter().any(|id| id == &row.id))
-        .filter(|row| row.launch_mode.as_deref() == Some("with_app"))
-        .filter_map(|row| {
-            Some(crate::folder_spawn::DesiredSpawn {
-                id: row.id.clone(),
-                dir: row.dir.clone(),
-                program: row.program.clone()?,
-            })
-        })
-        .collect()
 }
 
 /// 把 `ModSettingsSpec` 序列化成前端表单契约（`kind` 标签判类型）。
@@ -1249,9 +1168,12 @@ fn redacted_config(
 #[path = "mods_routes_tests_support.rs"]
 mod tests_support;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+use super::mod_recovery::resume_discovered_at;
+
+#[cfg(test)]
 #[path = "mods_routes_restore_tests.rs"]
-mod restore_tests;
+mod mods_routes_restore;
 
 #[cfg(test)]
 #[path = "mods_routes_tests.rs"]

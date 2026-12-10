@@ -1,6 +1,5 @@
 use super::{resume_discovered_at, tests_support::dummy_ctx};
 use crate::web_api::security::SecurityContext;
-use std::os::unix::fs::PermissionsExt;
 use std::{fs, process};
 
 #[test]
@@ -8,6 +7,34 @@ fn host_restores_only_previously_enabled_folder_packages() {
     let _serial = crate::mod_external::test_serial_guard();
     let root = std::env::temp_dir().join(format!("l2d-mod-restore-{}", process::id()));
     fs::create_dir(&root).expect("test directory");
+    let entry_name = if cfg!(windows) { "run.exe" } else { "run.sh" };
+    let fixture = root.join(entry_name);
+    #[cfg(windows)]
+    {
+        let source = root.join("fixture.rs");
+        fs::write(
+            &source,
+            r#"fn main() {
+            println!("READY");
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }"#,
+        )
+        .expect("fixture source");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let status = process::Command::new(rustc)
+            .arg(&source)
+            .arg("-o")
+            .arg(&fixture)
+            .status()
+            .expect("build fixture");
+        assert!(status.success());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&fixture, "#!/bin/sh\nprintf 'READY\\n'\nexec sleep 30\n").expect("test entry");
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
     let package_root = root.join("mods");
     for id in ["restore-enabled", "restore-disabled", "restore-new"] {
         let dir = package_root.join(id);
@@ -16,13 +43,11 @@ fn host_restores_only_previously_enabled_folder_packages() {
             dir.join("mod.toml"),
             format!(
                 "schema = 2\nid = \"{id}\"\nname = \"{id}\"\nversion = \"1.0.0\"\n\
-                 api_version = 1\nkind = \"process\"\nentry = \"run.sh\"\nprotocol = \"1\"\n",
+                 api_version = 1\nkind = \"process\"\nentry = \"{entry_name}\"\nprotocol = \"1\"\n",
             ),
         )
         .expect("test manifest");
-        let entry = dir.join("run.sh");
-        fs::write(&entry, "#!/bin/sh\nprintf 'READY\\n'\nexec sleep 30\n").expect("test entry");
-        fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::copy(&fixture, dir.join(entry_name)).expect("copy test entry");
     }
     let manifest_path = root.join("mods.json");
     let original =

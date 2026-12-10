@@ -195,6 +195,8 @@ class _ShellRootState extends State<ShellRoot> {
 
   /// 当前设置分区（受控；外壳只上报意图）。
   SettingsSection _section = SettingsSection.theme;
+  String? _hostConfigPath;
+  String? _hostModelRoot;
 
   /// 进设置分区时要**定位到的页内组**（2026-10-09）。
   ///
@@ -474,6 +476,13 @@ class _ShellRootState extends State<ShellRoot> {
   void initState() {
     super.initState();
     _initShell();
+    if (widget.initialSection case final section?) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _gotoSection(section);
+        unawaited(_shellKey.currentState?.openSettings());
+      });
+    }
   }
 
   /// 记录一条**真的下发出去**的前端 preset 请求（C 栏左列）。纯记账：不发帧、

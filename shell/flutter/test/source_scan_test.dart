@@ -213,7 +213,7 @@ void main() {
         reason: '扫到的测试源码太少 —— 路径写错了，下面的门禁是空转',
       );
       expect(
-        sources.any((File f) => f.path.endsWith('support/source_scan.dart')),
+        sources.any((File f) => f.path.replaceAll('\\', '/').endsWith('support/source_scan.dart')),
         isTrue,
         reason: '连共享工具自己的文件都没扫到 —— 门禁不可能有判别力',
       );

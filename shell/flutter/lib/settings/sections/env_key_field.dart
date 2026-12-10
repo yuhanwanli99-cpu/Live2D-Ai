@@ -142,7 +142,11 @@ class _EnvKeyFieldState extends State<EnvKeyField> {
               ),
               // 状态徽标：只表意，不靠颜色（无障碍约定）。
               Text(
-                status.set ? '已设置' : '未设置',
+                switch (status.source) {
+                  'dotenv' => '已配置（.env）',
+                  'environment' => '已配置（进程环境）',
+                  _ => status.set ? '已设置' : '未设置',
+                },
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: status.set
                       ? colors.contentMuted

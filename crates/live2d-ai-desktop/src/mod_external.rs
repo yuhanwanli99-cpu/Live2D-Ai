@@ -297,7 +297,8 @@ fn copy_dir(src: &Path, dest: &Path) -> Result<(), String> {
 /// 协议 2 的运行表 / 启动门 / 停止路径拆到子模块（2026-11-29，见该文件头注）。
 mod protocol2;
 pub use self::protocol2::{
-    Protocol2Host, call_process, dispatch_event, proc_alive, reconcile_protocol, stop_installed,
+    Protocol2Host, call_process, dispatch_event, proc_alive, reconcile_protocol, running_ids,
+    stop_installed,
 };
 
 /// 握手结果。`Starting` 表示进程已创建但还没有 `READY`。
@@ -354,7 +355,8 @@ impl ExternalProc {
             command.env(key, value);
         }
         #[cfg(windows)]
-        let (mut child, job) = spawn_owned_process(&mut command)?;
+        let (mut child, job) = crate::folder_job::spawn(&mut command, |command| command.spawn())
+            .map_err(|error| format!("启动功能包失败：{error}"))?;
         #[cfg(not(windows))]
         let mut child = command.spawn().map_err(|e| format!("启动失败：{e}"))?;
         let lines = Arc::new(Mutex::new(Vec::new()));
@@ -468,32 +470,13 @@ impl ExternalProc {
 
     pub fn stop(&mut self) {
         #[cfg(windows)]
-        self.job.terminate();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        crate::folder_job::stop(&mut self.child, &self.job);
+        #[cfg(not(windows))]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
-}
-
-#[cfg(windows)]
-fn spawn_owned_process(command: &mut Command) -> Result<(Child, crate::folder_job::Job), String> {
-    use std::os::windows::process::CommandExt;
-
-    command.creation_flags(crate::folder_spawn::CHILD_CREATION_FLAGS);
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("启动失败：{error}"))?;
-    let start = crate::folder_job::Job::attach(&child)
-        .ok_or_else(|| "功能包无法加入宿主管理的 Windows 进程组".to_string())
-        .and_then(|job| {
-            crate::win32_proc::resume_primary_thread(&child)
-                .map_err(|error| format!("启动失败：子进程无法恢复运行（{error}）"))?;
-            Ok(job)
-        });
-    if start.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    start.map(|job| (child, job))
 }
 
 impl Drop for ExternalProc {

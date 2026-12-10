@@ -40,6 +40,8 @@ class ServiceSection extends StatefulWidget {
     this.llmEnvKey,
     this.ttsEnvKey,
     this.envFile,
+    this.configFile,
+    this.modelRoot,
     this.onSaveKey,
     this.onTestLlm,
     this.onTestTts,
@@ -62,6 +64,8 @@ class ServiceSection extends StatefulWidget {
   final EnvKey? llmEnvKey;
   final EnvKey? ttsEnvKey;
   final String? envFile;
+  final String? configFile;
+  final String? modelRoot;
 
   /// 保存密钥（PUT /api/v1/env）。
   final Future<EnvWriteResult> Function(String key, String value)? onSaveKey;
@@ -120,6 +124,12 @@ class _ServiceSectionState extends State<ServiceSection> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
         const SectionHeader(title: '模型服务'),
+        if (widget.configFile case final path? when path.isNotEmpty)
+          SelectableText('配置文件  $path'),
+        if (widget.envFile case final path? when path.isNotEmpty)
+          SelectableText('密钥文件  $path'),
+        if (widget.modelRoot case final path? when path.isNotEmpty)
+          SelectableText('模型位置  $path'),
         GroupCard(
           title: '语言模型',
           child: LlmSection(

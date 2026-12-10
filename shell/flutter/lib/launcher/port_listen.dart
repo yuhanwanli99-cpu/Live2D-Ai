@@ -73,7 +73,8 @@ bool looksLikeBindFailure(String output) {
 }
 
 String outputTail(String output) {
-  final String compact = output.replaceAll(RegExp(r'\s+'), ' ').trim();
-  if (compact.length <= 160) return compact;
-  return compact.substring(compact.length - 160);
+  final lines = output.trim().split(RegExp(r'\r?\n'));
+  final tail = lines.skip((lines.length - 12).clamp(0, lines.length)).join('\n');
+  const limit = 2048;
+  return tail.length <= limit ? tail : tail.substring(tail.length - limit);
 }

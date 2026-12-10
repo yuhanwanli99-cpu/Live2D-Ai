@@ -30,7 +30,7 @@ class InstanceRecord {
     final Object? port = decoded['port'];
     final Object? exe = decoded['exe'];
     if (pid is! int || pid <= 0) return null;
-    if (port is! int || port < 1024 || port > 65535) return null;
+    if (port is! int || port < 1 || port > 65535) return null;
     if (exe is! String || exe.trim().isEmpty) return null;
     return InstanceRecord(pid: pid, port: port, exePath: exe);
   }

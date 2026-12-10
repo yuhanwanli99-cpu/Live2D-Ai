@@ -235,6 +235,17 @@ pub fn is_set(name: &str) -> bool {
     lookup(name).is_some()
 }
 
+/// 返回当前密钥的来源，供设置页显示。返回值只属于固定标签。
+pub fn source(name: &str) -> &'static str {
+    if snapshot().get(name).is_some_and(|value| !value.is_empty()) {
+        "dotenv"
+    } else if std::env::var(name).is_ok_and(|value| !value.is_empty()) {
+        "environment"
+    } else {
+        "missing"
+    }
+}
+
 /// `.env` 里已有的键名（按字典序；**不含值**）。
 pub fn known_keys() -> Vec<String> {
     snapshot().keys().cloned().collect()

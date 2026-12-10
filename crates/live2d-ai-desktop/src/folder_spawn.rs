@@ -29,7 +29,7 @@
 //!   创建，先把进程树拉进 Job 再 ResumeThread——0.4.6 以前是「spawn 之后才
 //!   AssignProcessToJobObject」，子进程在那段窗口里拉起的孙进程会逃出 Job。
 //! - **温和终止（0.4.7 rc.2 / W6）**：取消勾选 / 关停时先给顶层窗口 WM_CLOSE，
-//!   再给子进程独占的控制台进程组发 CTRL_BREAK_EVENT，宽限 2s 才
+//!   宽限 2s 后才
 //!   TerminateJobObject 动硬的；Linux 仍是 SIGTERM → 200ms → SIGKILL。
 //! - **失败人话（0.4.7 rc.2 / W21）**：Windows 的 NTSTATUS / Win32 错误码
 //!   （0xC0000135 缺 DLL、0xC000007B 位数不符、5 拒绝访问…）翻成可执行中文，
@@ -92,9 +92,9 @@ pub struct FolderProcesses {
 /// 一个自己起过的子进程（Windows 上带自己的 Job Object）。
 struct TrackedProcess {
     child: Child,
-    /// Windows：KILL_ON_JOB_CLOSE 的 Job；指派失败为 None（显式结束兜底）。
+    /// Windows：关闭句柄时结束整棵进程树。
     #[cfg(windows)]
-    job: Option<crate::folder_job::Job>,
+    job: crate::folder_job::Job,
 }
 
 impl TrackedProcess {
@@ -106,7 +106,7 @@ impl TrackedProcess {
     /// Windows：Job 与创建标志由 [`spawn_one`] 管（挂起创建 → attach → resume），
     /// 这里只把两样装起来。
     #[cfg(windows)]
-    fn with_job(child: Child, job: Option<crate::folder_job::Job>) -> Self {
+    fn with_job(child: Child, job: crate::folder_job::Job) -> Self {
         Self { child, job }
     }
 }
@@ -209,17 +209,9 @@ impl Drop for FolderProcesses {
     }
 }
 
-/// Windows 子进程创建标志（0.4.7 rc.2 / W5 + W6）。
-///
-/// - `CREATE_SUSPENDED`（0x0000_0004）：创建后主线程挂起，Job 指派完成后才
-///   `ResumeThread`——0.4.6 以前是「spawn 之后才 assign」，子进程在那段窗口里
-///   拉起的孙进程不在 Job 里，父进程被硬杀时会逃逸（W5 竞态）。
-/// - `CREATE_NEW_PROCESS_GROUP`（0x0000_0200）：独占一个控制台进程组，取消
-///   勾选时先给这个组发 `CTRL_BREAK_EVENT` 温和终止（W6）。
-///
-/// 非 Windows 目标上没有消费者；Linux 单测钉住这两个位（防有人「顺手」删掉挂起）。
+/// 挂起创建、使用独立进程组，并避免创建控制台。
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) const CHILD_CREATION_FLAGS: u32 = 0x0000_0004 | 0x0000_0200;
+pub(crate) const CHILD_CREATION_FLAGS: u32 = 0x0000_0004 | 0x0000_0200 | 0x0800_0000;
 
 /// spawn 失败的一句可执行中文（0.4.7 rc.2 / W21）。
 ///
@@ -322,40 +314,26 @@ fn spawn_one_with(
             });
         }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // W5/W6：挂起创建（attach 前不跑）+ 独占控制台进程组（CTRL_BREAK 目标）。
-        command.creation_flags(CHILD_CREATION_FLAGS);
-    }
     let mut attempt = 0;
-    let child = loop {
+    let retry_spawn = |command: &mut Command| loop {
         attempt += 1;
-        match spawner(&mut command) {
-            Ok(child) => break child,
-            Err(e) if attempt < 3 && is_transient_spawn_error(&e) => {
-                tracing::warn!(error = %e, attempt, "子进程启动瞬时失败：重试");
-                std::thread::sleep(std::time::Duration::from_millis(10));
+        match spawner(command) {
+            Err(error) if attempt < 3 && is_transient_spawn_error(&error) => {
+                tracing::warn!(%error, attempt, "子进程启动瞬时失败：重试");
+                std::thread::sleep(Duration::from_millis(10));
             }
-            Err(e) => return Err(spawn_failure_message(e)),
+            result => break result,
         }
     };
     #[cfg(windows)]
-    {
-        // W5：先 attach（子进程仍挂起，拉不起孙进程）→ 再 resume。assign 失败时
-        // Job 为 None，退化到「显式结束兜底」（已知限制，见 folder_job）。
-        let job = crate::folder_job::Job::attach(&child);
-        if let Err(err) = crate::win32_proc::resume_primary_thread(&child) {
-            // 不能把子进程永远挂在 CREATE_SUSPENDED 里：结束 + 回收后如实报错。
-            let mut child = child;
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("启动失败：子进程无法恢复运行（{err}）"));
-        }
-        return Ok(TrackedProcess::with_job(child, job));
-    }
+    let result = crate::folder_job::spawn(&mut command, retry_spawn)
+        .map(|(child, job)| TrackedProcess::with_job(child, job));
     #[cfg(not(windows))]
-    Ok(TrackedProcess::new(child))
+    let result = {
+        let mut retry_spawn = retry_spawn;
+        retry_spawn(&mut command).map(TrackedProcess::new)
+    };
+    result.map_err(spawn_failure_message)
 }
 
 /// 结束一个自己记录过的子进程**组**：先温和终止，宽限后才动硬的。
@@ -365,17 +343,16 @@ fn spawn_one_with(
 /// 它拉起的孙进程留在组里。
 ///
 /// - Linux：SIGTERM → 200ms 宽限 → SIGKILL（0.3.13 语义不变）；
-/// - Windows（0.4.7 rc.2 / W6）：WM_CLOSE + CTRL_BREAK_EVENT → 2s 宽限 →
+/// - Windows（0.4.7 rc.2 / W6）：WM_CLOSE → 2s 宽限 →
 ///   TerminateJobObject（整棵进程树）+ leader 补一刀。
 fn stop_child(process: &mut TrackedProcess) {
-    // 先温和：Linux 整组 SIGTERM；Windows 顶层窗口 WM_CLOSE + 控制台组 CTRL_BREAK。
+    // 先温和：Linux 整组 SIGTERM；Windows 顶层窗口 WM_CLOSE。
     #[cfg(unix)]
     sys::kill_group(process.child.id(), sys::SIGTERM);
     #[cfg(windows)]
     crate::win32_proc::request_graceful_stop(process.child.id());
 
-    // 宽限：Linux 保持 0.3.13 的 200ms；Windows 给 Mod 2s 落盘（WM_CLOSE /
-    // CTRL_BREAK 只是请求，不保证响应），超时才动硬的。
+    // 宽限：Linux 保持 0.3.13 的 200ms；Windows 给 Mod 2s 落盘（WM_CLOSE 只是请求），超时才动硬的。
     let grace_ms = if cfg!(windows) { 2_000 } else { 200 };
     let deadline = Instant::now() + Duration::from_millis(grace_ms);
     while Instant::now() < deadline {
@@ -384,16 +361,11 @@ fn stop_child(process: &mut TrackedProcess) {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    // 硬的：Linux 整组 SIGKILL；Windows 先 TerminateJobObject（整棵进程树）再对
-    // leader 补一刀（Job 没建成的退化路径）。
     #[cfg(unix)]
     sys::kill_group(process.child.id(), sys::SIGKILL);
     #[cfg(windows)]
-    if let Some(job) = &process.job {
-        job.terminate();
-    }
-    #[cfg(not(unix))]
-    let _ = process.child.kill();
+    crate::folder_job::stop(&mut process.child, &process.job);
+    #[cfg(not(windows))]
     let _ = process.child.wait();
 }
 
@@ -432,3 +404,23 @@ mod sys {
 #[cfg(all(test, unix))]
 #[path = "folder_spawn_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+/// 后台启动保持挂起和独立进程组，并且不创建控制台。
+#[test]
+fn windows_child_creation_flags_suspend_before_attach_and_own_group() {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    assert_eq!(CHILD_CREATION_FLAGS & CREATE_NO_WINDOW, CREATE_NO_WINDOW);
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    assert_eq!(
+        CHILD_CREATION_FLAGS & CREATE_SUSPENDED,
+        CREATE_SUSPENDED,
+        "必须挂起创建：attach Job 之前子进程一行都不能跑（W5 竞态）"
+    );
+    assert_eq!(
+        CHILD_CREATION_FLAGS & CREATE_NEW_PROCESS_GROUP,
+        CREATE_NEW_PROCESS_GROUP,
+        "必须使用独立进程组"
+    );
+}

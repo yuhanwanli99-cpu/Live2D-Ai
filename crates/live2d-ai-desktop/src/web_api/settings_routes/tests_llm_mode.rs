@@ -197,10 +197,14 @@ fn llm_self_check_local_unreachable_is_explicit() {
 /// 云端沿用既有分类：连不上 = `network_failed`（云端的 401 报错路径不受影响）。
 #[test]
 fn llm_self_check_cloud_unreachable_keeps_network_failed() {
-    let dead_addr = {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        listener.local_addr().expect("addr")
-    };
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let dead_addr = listener.local_addr().expect("addr");
+    // Windows 可以延迟拒绝尚未监听的本机端口。主动断开模拟确定的网络错误。
+    std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    });
     let base = format!("http://{dead_addr}/v1");
     let out = run_llm_test(&cloud_settings(&base), Some(500));
     assert!(!out.ok);

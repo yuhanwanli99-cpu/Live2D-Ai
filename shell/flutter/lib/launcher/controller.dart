@@ -27,6 +27,8 @@ class LauncherController {
     this.openSession,
     this.installPackages,
     this.functionPackageInstaller,
+    this.withStartupLock,
+    this.findListeningHost,
     DateTime Function()? now,
   }) : now = now ?? DateTime.now;
 
@@ -39,6 +41,9 @@ class LauncherController {
   final Duration readyTimeout;
   final Future<void> Function() pause;
   final Future<void> Function()? openSession;
+  final Future<void> Function(Future<void> Function())? withStartupLock;
+  final Future<int?> Function(int port, String exe)? findListeningHost;
+  int? startedPid;
 
   /// M5：安装发布包自带的功能包（启动器「安装功能包」按钮）。
   final Future<String> Function()? installPackages;
@@ -158,14 +163,18 @@ class LauncherController {
     _generation += 1;
     final int generation = _generation;
     final InstanceRecord? record = await store.read();
-    final int? pid = snapshot.pid ?? record?.pid;
+    final String? exePath = snapshot.exePath ?? record?.exePath;
+    final int watchedPort = snapshot.port ?? record?.port ?? port;
+    final int? replacement = exePath == null
+        ? null
+        : await findListeningHost?.call(watchedPort, exePath);
+    final int? pid = replacement ?? snapshot.pid ?? record?.pid;
     if (pid == null) {
       await store.clear();
       _emit(const LauncherSnapshot.notRunning());
       return;
     }
-    final String? exePath = snapshot.exePath ?? record?.exePath;
-    if (exePath != null && !await processes.owns(pid, exePath)) {
+    if (exePath == null || !await processes.owns(pid, exePath)) {
       await store.clear();
       if (_generation != generation) return;
       _emit(
@@ -177,7 +186,15 @@ class LauncherController {
       return;
     }
     try {
-      await processes.stop(pid);
+      final process = processes;
+      if (process is OwnedHostStop &&
+          await (process as OwnedHostStop).requestStop(watchedPort, pid)) {
+        final deadline = now().add(const Duration(seconds: 5));
+        while (await processes.owns(pid, exePath) && now().isBefore(deadline)) {
+          await pause();
+        }
+      }
+      await _stopOwned(pid, exePath);
     } catch (error) {
       if (_generation != generation) return;
       _emit(
@@ -249,6 +266,17 @@ class LauncherController {
   }
 
   Future<void> _startBody(int generation) async {
+    startedPid = null;
+    final lock = withStartupLock;
+    if (lock == null) {
+      await _startLocked(generation);
+    } else {
+      await lock(() => _startLocked(generation));
+    }
+  }
+
+  Future<void> _startLocked(int generation) async {
+    if (_generation != generation) return;
     final InstanceRecord? record = await _liveRecord();
     if (record != null) {
       if (await ready.isReady(record.port)) {
@@ -282,11 +310,20 @@ class LauncherController {
     final String? occupant = await occupants.describe(port);
     if (_generation != generation) return;
     if (occupant != null) {
+      final int? listener = await findListeningHost?.call(port, exe);
+      if (_generation != generation) return;
+      if (listener != null && await ready.isReady(port)) {
+        if (_generation != generation) return;
+        final adopted = InstanceRecord(pid: listener, port: port, exePath: exe);
+        await store.write(adopted);
+        _emit(_readyFrom(adopted, '已接回正在运行的宿主'));
+        return;
+      }
       _emit(
         LauncherSnapshot(
           phase: LauncherPhase.portBusy,
           port: port,
-          message: occupant,
+          message: '$occupant。请释放端口，或用 --port 指定其他端口。',
         ),
       );
       return;
@@ -315,39 +352,46 @@ class LauncherController {
       );
       return;
     }
-    if (_generation != generation) {
-      await _stopQuiet(host.pid);
-      await store.clear();
-      return;
-    }
-    final InstanceRecord started = InstanceRecord(
-      pid: host.pid,
-      port: port,
-      exePath: exe,
-    );
     try {
-      await store.write(started);
-    } catch (error) {
-      await _stopQuiet(host.pid);
-      if (_generation != generation) return;
-      _emit(
-        LauncherSnapshot(
-          phase: LauncherPhase.failed,
-          port: port,
-          exePath: exe,
-          message: '无法记下宿主进程：$error',
-        ),
+      if (_generation != generation) {
+        await _stopQuiet(host);
+        await store.clear();
+        return;
+      }
+      final InstanceRecord started = InstanceRecord(
+        pid: host.pid,
+        port: port,
+        exePath: exe,
       );
-      return;
+      try {
+        await store.write(started);
+      } catch (error) {
+        await _stopQuiet(host);
+        if (_generation != generation) return;
+        _emit(
+          LauncherSnapshot(
+            phase: LauncherPhase.failed,
+            port: port,
+            exePath: exe,
+            message: '无法记下宿主进程：$error',
+          ),
+        );
+        return;
+      }
+      _emit(_startingFrom(started, '正在启动宿主'));
+      final LauncherSnapshot next = await _waitReady(
+        host,
+        port,
+        generation: generation,
+        stopOnTimeout: true,
+      );
+      if (_generation == generation) {
+        if (next.phase == LauncherPhase.ready) startedPid = host.pid;
+        _emit(next);
+      }
+    } finally {
+      host.release?.call();
     }
-    _emit(_startingFrom(started, '正在启动宿主'));
-    final LauncherSnapshot next = await _waitReady(
-      host,
-      port,
-      generation: generation,
-      stopOnTimeout: true,
-    );
-    if (_generation == generation) _emit(next);
   }
 
   Future<LauncherSnapshot> _waitReady(
@@ -361,7 +405,10 @@ class LauncherController {
       if (_generation != generation) {
         return const LauncherSnapshot.notRunning();
       }
-      if (await ready.isReady(watchedPort)) {
+      if (await processes.owns(host.pid, host.exePath) &&
+          await ready.isReady(watchedPort) &&
+          (findListeningHost == null ||
+            await findListeningHost!(watchedPort, host.exePath) == host.pid)) {
         if (_generation != generation) {
           return const LauncherSnapshot.notRunning();
         }
@@ -381,13 +428,13 @@ class LauncherController {
       }
       if (!now().isBefore(deadline)) {
         if (stopOnTimeout) {
-          await _stopQuiet(host.pid);
+          await _stopQuiet(host);
           await store.clear();
           return LauncherSnapshot(
             phase: LauncherPhase.failed,
             port: watchedPort,
             exePath: host.exePath,
-            message: '服务未在时限内就绪，已结束这次尝试',
+            message: '宿主在时限内没有就绪。\n${outputTail(host.output())}',
           );
         }
         return LauncherSnapshot(
@@ -456,10 +503,19 @@ class LauncherController {
     );
   }
 
-  Future<void> _stopQuiet(int pid) async {
+  Future<void> _stopQuiet(StartedHost host) async {
     try {
-      await processes.stop(pid);
+      await _stopOwned(host.pid, host.exePath);
     } catch (_) {}
+  }
+
+  Future<void> _stopOwned(int pid, String exePath) async {
+    final port = processes;
+    if (port is OwnedHostStop) {
+      await (port as OwnedHostStop).stopOwned(pid, exePath);
+    } else if (await port.owns(pid, exePath)) {
+      await port.stop(pid);
+    }
   }
 
   void _emit(LauncherSnapshot next) {

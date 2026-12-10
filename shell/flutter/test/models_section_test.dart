@@ -46,52 +46,24 @@ void main() {
       ModelsSection(
         models: const <ModelInfo>[],
         loading: false,
-        onImport: (String id) async {},
+        onImport: () async {},
       ),
     );
 
     expect(find.text('还没有导入模型'), findsOneWidget);
-    expect(find.text('导入'), findsOneWidget);
-    expect(find.text('导入模型（目录名）'), findsOneWidget);
+    expect(find.text('导入模型文件'), findsOneWidget);
   });
 
-  testWidgets('导入：填目录名 → 回调收到去空格的 id，输入框清空', (WidgetTester tester) async {
-    final List<String> imported = <String>[];
-    await _pump(
-      tester,
-      ModelsSection(
-        models: const <ModelInfo>[],
-        loading: false,
-        onImport: (String id) async => imported.add(id),
-      ),
-    );
-
-    await tester.enterText(find.byType(TextField), '  bai  ');
-    await tester.tap(find.text('导入'));
+  testWidgets('导入按钮打开本机模型选择流程', (WidgetTester tester) async {
+    var calls = 0;
+    await _pump(tester, ModelsSection(
+      models: const <ModelInfo>[],
+      loading: false,
+      onImport: () async { calls++; },
+    ));
+    await tester.tap(find.text('导入模型文件'));
     await tester.pumpAndSettle();
-
-    expect(imported, <String>['bai'], reason: 'id 必须去空格后再提交');
-    expect(
-      tester.widget<TextField>(find.byType(TextField)).controller?.text,
-      isEmpty,
-      reason: '成功后清空输入框，方便接着导入下一个',
-    );
-  });
-
-  testWidgets('空输入不触发导入（不向后端发一个空 id）', (WidgetTester tester) async {
-    final List<String> imported = <String>[];
-    await _pump(
-      tester,
-      ModelsSection(
-        models: const <ModelInfo>[],
-        loading: false,
-        onImport: (String id) async => imported.add(id),
-      ),
-    );
-
-    await tester.tap(find.text('导入'));
-    await tester.pumpAndSettle();
-    expect(imported, isEmpty);
+    expect(calls, 1);
   });
 
   testWidgets('激活按钮只对未激活项出现，点击回调收到 id', (WidgetTester tester) async {
@@ -102,7 +74,7 @@ void main() {
         models: <ModelInfo>[_model('bai', active: true), _model('neko')],
         loading: false,
         onActivate: (String id) async => activated.add(id),
-        onImport: (String id) async {},
+        onImport: () async {},
       ),
     );
 
@@ -123,7 +95,7 @@ void main() {
         loading: false,
         busyId: 'neko',
         onActivate: (String id) async {},
-        onImport: (String id) async {},
+        onImport: () async {},
       ),
     );
 
@@ -146,7 +118,7 @@ void main() {
         ],
         loading: false,
         onActivate: (String id) async => activated.add(id),
-        onImport: (String id) async {},
+        onImport: () async {},
       ),
     );
 
@@ -172,7 +144,7 @@ void main() {
         ],
         loading: false,
         onActivate: (String id) async => activated.add(id),
-        onImport: (String id) async {},
+        onImport: () async {},
       ),
     );
 
@@ -215,7 +187,7 @@ void main() {
         activateFailed: true,
         onRetryModel: () async => retries++,
         onActivate: (String id) async {},
-        onImport: (String id) async {},
+        onImport: () async {},
       ),
     );
 
@@ -232,7 +204,7 @@ void main() {
         models: const <ModelInfo>[],
         loading: false,
         error: '导入失败：目录不存在',
-        onImport: (String id) async {},
+        onImport: () async {},
       ),
     );
     expect(find.text('导入失败：目录不存在'), findsOneWidget);

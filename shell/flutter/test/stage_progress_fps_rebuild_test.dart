@@ -126,10 +126,7 @@ Future<void> _settleEvent(WidgetTester tester) async {
 }
 
 void main() {
-  final Finder hostSubtree = find.descendant(
-    of: find.byType(Live2DStage),
-    matching: find.byType(Builder),
-  );
+  final Finder hostSubtree = find.byKey(const ValueKey<int>(0));
 
   group('bridge：progress/fps 通知与订阅口', () {
     test('fps 帧 → 值 + 通用通知 + 订阅口（具体数值）', () async {
@@ -302,11 +299,11 @@ void main() {
       await _settleEvent(tester);
 
       expect(hostSubtree, findsOneWidget, reason: '平台视图子树找不到，下面的相等断言会恒真');
-      final Builder before = tester.widget<Builder>(hostSubtree);
+      final Widget before = tester.widget<Widget>(hostSubtree);
 
       transport.emit(_fpsFrame(42));
       await _settleEvent(tester);
-      final Builder after = tester.widget<Builder>(hostSubtree);
+      final Widget after = tester.widget<Widget>(hostSubtree);
       // 先证明这一帧**真的被消费了**（否则下面的「没重建」可能是事件还没到）。
       expect(find.text('42 FPS'), findsOneWidget);
 
@@ -331,12 +328,12 @@ void main() {
       stageKey.currentState!.debugAttachTransport(transport);
       await tester.pump();
       expect(hostSubtree, findsOneWidget);
-      final Builder before = tester.widget<Builder>(hostSubtree);
+      final Widget before = tester.widget<Widget>(hostSubtree);
 
       transport.emit(_readyFrame);
       await _settleEvent(tester);
 
-      final Builder after = tester.widget<Builder>(hostSubtree);
+      final Widget after = tester.widget<Widget>(hostSubtree);
       expect(
         identical(before, after),
         isFalse,

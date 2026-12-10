@@ -254,7 +254,7 @@ void main() {
   List<String> scan(RegExp pattern, {bool Function(String path)? skip}) {
     final List<String> hits = <String>[];
     for (final File file in libSources()) {
-      if (skip != null && skip(file.path)) continue;
+      if (skip != null && skip(file.path.replaceAll('\\', '/'))) continue;
       final List<String> lines = stripCommentsAndStrings(
         file.readAsStringSync(),
       ).split('\n');
@@ -352,7 +352,7 @@ void main() {
         for (final FaintUse use in findFaintUses(
           file.readAsStringSync(),
         )) {
-          out.add((file.path, use));
+          out.add((file.path.replaceAll('\\', '/'), use));
         }
       }
       return out;

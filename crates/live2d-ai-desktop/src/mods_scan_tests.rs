@@ -46,11 +46,11 @@ impl Drop for Tree {
     }
 }
 
-/// 合法的 process 清单（entry 指向同目录的 run.sh）。
+/// 合法的 process 清单（entry 指向同目录的 run.exe）。
 fn process_manifest(id: &str) -> String {
     format!(
         "schema = 1\nid = \"{id}\"\nname = \"{id} 示例\"\nversion = \"0.1.0\"\n\
-         api_version = 1\nkind = \"process\"\nentry = \"run.sh\"\n"
+         api_version = 1\nkind = \"process\"\nentry = \"run.exe\"\n"
     )
 }
 
@@ -58,7 +58,7 @@ fn process_manifest(id: &str) -> String {
 fn launcher_manifest(id: &str) -> String {
     format!(
         "schema = 1\nid = \"{id}\"\nname = \"{id} 示例\"\nversion = \"0.1.0\"\n\
-         api_version = 1\nkind = \"launcher\"\n[launch]\nprogram = \"bin/start\"\n\
+         api_version = 1\nkind = \"launcher\"\n[launch]\nprogram = \"bin/start.exe\"\n\
          mode = \"with_app\"\n"
     )
 }
@@ -98,7 +98,7 @@ fn valid_process_folder_is_selectable_and_entry_need_not_be_executable() {
     let tree = Tree::new("process");
     tree.write("mods/demo-mod/mod.toml", &process_manifest("demo-mod"));
     // 没有可执行位；内容是「被跑就留证」的脚本。
-    tree.write("mods/demo-mod/run.sh", "#!/bin/sh\ntouch ../ran\n");
+    tree.write("mods/demo-mod/run.exe", "#!/bin/sh\ntouch ../ran\n");
     let root = tree.join("mods");
     let rows = scan(&root, &[]);
     let row = only(&rows);
@@ -119,7 +119,7 @@ fn valid_process_folder_is_selectable_and_entry_need_not_be_executable() {
 fn valid_launcher_folder_is_selectable_and_program_never_runs() {
     let tree = Tree::new("launcher");
     tree.write("mods/win-mod/mod.toml", &launcher_manifest("win-mod"));
-    tree.write("mods/win-mod/bin/start", "#!/bin/sh\ntouch ../../ran\n");
+    tree.write("mods/win-mod/bin/start.exe", "#!/bin/sh\ntouch ../../ran\n");
     let rows = scan(&tree.join("mods"), &[]);
     let row = only(&rows);
     assert_eq!(row.kind, "launcher");
@@ -131,9 +131,9 @@ fn valid_launcher_folder_is_selectable_and_program_never_runs() {
 fn rows_are_sorted_by_path() {
     let tree = Tree::new("order");
     tree.write("mods/b-mod/mod.toml", &process_manifest("b-mod"));
-    tree.write("mods/b-mod/run.sh", "");
+    tree.write("mods/b-mod/run.exe", "");
     tree.write("mods/a-mod/mod.toml", &process_manifest("a-mod"));
-    tree.write("mods/a-mod/run.sh", "");
+    tree.write("mods/a-mod/run.exe", "");
     let rows = scan(&tree.join("mods"), &[]);
     let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
     assert_eq!(ids, vec!["a-mod", "b-mod"], "按路径排序");
@@ -147,7 +147,7 @@ fn invalid_folders_are_listed_with_reasons() {
     // 含 ..
     tree.write(
         &format!("{mods}/dotdot/mod.toml"),
-        "schema = 1\nid = \"dotdot\"\nname = \"x\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"../run.sh\"\n",
+        "schema = 1\nid = \"dotdot\"\nname = \"x\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"../run.exe\"\n",
     );
     // 绝对路径
     tree.write(
@@ -168,37 +168,37 @@ fn invalid_folders_are_listed_with_reasons() {
 
     tree.write(
         &format!("{mods}/api99/mod.toml"),
-        "schema = 1\nid = \"api99\"\nname = \"x\"\nversion = \"1\"\napi_version = 99\nkind = \"process\"\nentry = \"run.sh\"\n",
+        "schema = 1\nid = \"api99\"\nname = \"x\"\nversion = \"1\"\napi_version = 99\nkind = \"process\"\nentry = \"run.exe\"\n",
     );
-    tree.write(&format!("{mods}/api99/run.sh"), "");
+    tree.write(&format!("{mods}/api99/run.exe"), "");
     tree.write(
         &format!("{mods}/schema2/mod.toml"),
-        "schema = 2\nid = \"schema2\"\nname = \"x\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"run.sh\"\n",
+        "schema = 2\nid = \"schema2\"\nname = \"x\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"run.exe\"\n",
     );
-    tree.write(&format!("{mods}/schema2/run.sh"), "");
+    tree.write(&format!("{mods}/schema2/run.exe"), "");
     tree.write(
         &format!("{mods}/string-schema/mod.toml"),
-        "schema = \"1\"\nid = \"string-schema\"\nname = \"x\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"run.sh\"\n",
+        "schema = \"1\"\nid = \"string-schema\"\nname = \"x\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"run.exe\"\n",
     );
-    tree.write(&format!("{mods}/string-schema/run.sh"), "");
+    tree.write(&format!("{mods}/string-schema/run.exe"), "");
     tree.write(
         &format!("{mods}/unknown-key/mod.toml"),
-        "schema = 1\nid = \"unknown-key\"\nname = \"x\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"run.sh\"\nfoo = 1\n",
+        "schema = 1\nid = \"unknown-key\"\nname = \"x\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"run.exe\"\nfoo = 1\n",
     );
-    tree.write(&format!("{mods}/unknown-key/run.sh"), "");
+    tree.write(&format!("{mods}/unknown-key/run.exe"), "");
     tree.write(
         &format!("{mods}/permissions/mod.toml"),
-        "schema = 1\nid = \"permissions\"\nname = \"x\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"run.sh\"\n[permissions]\nwrite = true\n",
+        "schema = 1\nid = \"permissions\"\nname = \"x\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"run.exe\"\n[permissions]\nwrite = true\n",
     );
-    tree.write(&format!("{mods}/permissions/run.sh"), "");
+    tree.write(&format!("{mods}/permissions/run.exe"), "");
 
     tree.write("mods/director/mod.toml", &process_manifest("director"));
-    tree.write("mods/director/run.sh", "");
+    tree.write("mods/director/run.exe", "");
     tree.write(
         &format!("{mods}/mismatch/mod.toml"),
         &process_manifest("other-mod"),
     );
-    tree.write(&format!("{mods}/mismatch/run.sh"), "");
+    tree.write(&format!("{mods}/mismatch/run.exe"), "");
     tree.write(
         &format!("{mods}/bad-kind/mod.toml"),
         "schema = 1\nid = \"bad-kind\"\nname = \"x\"\nversion = \"1\"\napi_version = 1\nkind = \"daemon\"\n",
@@ -214,9 +214,9 @@ fn invalid_folders_are_listed_with_reasons() {
     );
     tree.write(
         &format!("{mods}/bad-id/mod.toml"),
-        "schema = 1\nid = \"Bad_ID\"\nname = \"x\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"run.sh\"\n",
+        "schema = 1\nid = \"Bad_ID\"\nname = \"x\"\nversion = \"1\"\napi_version = 1\nkind = \"process\"\nentry = \"run.exe\"\n",
     );
-    tree.write(&format!("{mods}/bad-id/run.sh"), "");
+    tree.write(&format!("{mods}/bad-id/run.exe"), "");
 
     let rows = scan(&tree.join(mods), &[]);
     reason_contains(row(&rows, "dotdot"), "不允许");
@@ -241,7 +241,7 @@ fn invalid_folders_are_listed_with_reasons() {
 fn hidden_dirs_and_dirs_without_manifest_are_skipped() {
     let tree = Tree::new("skip");
     tree.write("mods/.hidden/mod.toml", &process_manifest("hidden"));
-    tree.write("mods/.hidden/run.sh", "");
+    tree.write("mods/.hidden/run.exe", "");
     std::fs::create_dir_all(tree.join("mods/plain")).expect("目录");
     let rows = scan(&tree.join("mods"), &[]);
     assert!(
@@ -256,9 +256,9 @@ fn duplicate_id_keeps_only_the_first_path_and_marks_the_rest() {
     // 两份清单都声明同一个 id（都因此「id 不等于目录名」不可用）；
     // 路径序里的第二份原因必须是「重复」。
     tree.write("mods/dup-a/mod.toml", &process_manifest("same-id"));
-    tree.write("mods/dup-a/run.sh", "");
+    tree.write("mods/dup-a/run.exe", "");
     tree.write("mods/dup-b/mod.toml", &process_manifest("same-id"));
-    tree.write("mods/dup-b/run.sh", "");
+    tree.write("mods/dup-b/run.exe", "");
     let rows = scan(&tree.join("mods"), &[]);
     reason_contains(row(&rows, "dup-a"), "目录名");
     reason_contains(row(&rows, "dup-b"), "重复");
@@ -271,7 +271,7 @@ fn registered_factory_id_conflicts_with_a_folder() {
         "mods/external-input/mod.toml",
         &process_manifest("external-input"),
     );
-    tree.write("mods/external-input/run.sh", "");
+    tree.write("mods/external-input/run.exe", "");
     let rows = scan(&tree.join("mods"), &["external-input"]);
     reason_contains(only(&rows), "冲突");
 }
@@ -283,7 +283,7 @@ fn symlinked_folder_or_manifest_is_unusable() {
 
     let tree = Tree::new("symlink");
     tree.write("external/real/mod.toml", &process_manifest("linked"));
-    tree.write("external/real/run.sh", "");
+    tree.write("external/real/run.exe", "");
     std::fs::create_dir_all(tree.join("mods")).expect("目录");
     symlink(tree.join("external/real"), tree.join("mods/linked")).expect("目录软链");
 
@@ -304,16 +304,16 @@ fn symlinked_folder_or_manifest_is_unusable() {
 fn discovered_json_carries_selectable_reason_and_enabled() {
     let tree = Tree::new("json");
     tree.write("mods/demo-mod/mod.toml", &process_manifest("demo-mod"));
-    tree.write("mods/demo-mod/run.sh", "");
+    tree.write("mods/demo-mod/run.exe", "");
     tree.write("mods/director/mod.toml", &process_manifest("director"));
-    tree.write("mods/director/run.sh", "");
+    tree.write("mods/director/run.exe", "");
     tree.write(
         "mods/lazy-mod/mod.toml",
         "schema = 1\nid = \"lazy-mod\"\nname = \"lazy\"\nversion = \"0.1.0\"\n\
-         api_version = 1\nkind = \"launcher\"\n[launch]\nprogram = \"bin/start\"\n\
+         api_version = 1\nkind = \"launcher\"\n[launch]\nprogram = \"bin/start.exe\"\n\
          mode = \"on_demand\"\n",
     );
-    tree.write("mods/lazy-mod/bin/start", "");
+    tree.write("mods/lazy-mod/bin/start.exe", "");
     let rows = scan(&tree.join("mods"), &[]);
     let manifest = serde_json::json!({
         "mods": { "demo-mod": { "enabled": true } }

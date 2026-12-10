@@ -15,8 +15,16 @@ fn args(list: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn no_args_means_info_only() {
-    assert_eq!(parse_args(&args(&[])), Ok(Command::Info));
+fn no_args_follow_platform_default() {
+    let expected = if cfg!(windows) {
+        Command::Web {
+            port: super::DEFAULT_HTTP_PORT,
+            dev_mode: false,
+        }
+    } else {
+        Command::Info
+    };
+    assert_eq!(parse_args(&args(&[])), Ok(expected));
 }
 
 #[test]
@@ -195,10 +203,16 @@ fn http_port_bounds_are_enforced() {
 // ===== W7 任务：--dev-mode CLI 覆盖 =====
 
 #[test]
-fn dev_mode_flag_alone_is_ignored_outside_web_mode() {
-    // 非 web 模式下 --dev-mode 静默忽略，命令归 Info。
-    let cmd = parse_args(&args(&["--dev-mode"])).expect("parse");
-    assert_eq!(cmd, Command::Info, "--dev-mode 单独出现 = Info（无 web）");
+fn dev_mode_flag_alone_uses_platform_default() {
+    let expected = if cfg!(windows) {
+        Command::Web {
+            port: super::DEFAULT_HTTP_PORT,
+            dev_mode: true,
+        }
+    } else {
+        Command::Info
+    };
+    assert_eq!(parse_args(&args(&["--dev-mode"])), Ok(expected));
 }
 
 #[test]
