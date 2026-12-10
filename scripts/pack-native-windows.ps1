@@ -23,6 +23,12 @@
 .PARAMETER DeskPetDir
   可选：桌宠功能包目录（含 mod.toml 与 desk-pet.exe）。给出时打进 mods-packages\desk-pet。
 
+.PARAMETER FunctionPackagesDir
+  可选：已构建的功能包的父目录。每个子目录包含 mod.toml 和入口程序。需要 Python 3.11 或更新版本。
+
+.PARAMETER FunctionPackageSources
+  可选：随包 Mod 的源码提交，以 @{ '包ID' = '完整提交哈希' } 传入。
+
 .PARAMETER VCRuntimeDir
   可选：VC++ 运行库 DLL 目录；缺省自动在 Visual Studio BuildTools Redist 里找。
 
@@ -76,7 +82,9 @@ param(
   [string]$WorktreeDirty = '',
   [switch]$BuildSetup,
   [string]$SevenZipPath = '',
-  [string]$SfxModulePath = ''
+  [string]$SfxModulePath = '',
+  [string]$FunctionPackagesDir = '',
+  [hashtable]$FunctionPackageSources = @{}
 )
 
 $ErrorActionPreference = 'Stop'
@@ -206,13 +214,31 @@ if ($DeskPetDir) {
   if (-not (Test-Path (Join-Path $DeskPetDir 'desk-pet.exe'))) { Fail "DeskPetDir 缺 desk-pet.exe：$DeskPetDir" }
   if (-not $DeskPetVersion) { Fail '给了 DeskPetDir 就必须给 DeskPetVersion（功能包独立版本）' }
 }
+if ($FunctionPackagesDir) {
+  if (-not (Test-Path -LiteralPath $FunctionPackagesDir -PathType Container)) {
+    Fail "FunctionPackagesDir 不存在：$FunctionPackagesDir"
+  }
+  $FunctionPackagesDir = (Resolve-Path -LiteralPath $FunctionPackagesDir).Path
+} elseif ($FunctionPackageSources.Count) {
+  Fail 'FunctionPackageSources 需要同时指定 FunctionPackagesDir'
+}
 $vcDir = Resolve-VCRuntimeDir
 
 $out = if ($OutDir) { $OutDir } else { Join-Path $repo 'build\native\out' }
 $out = [IO.Path]::GetFullPath($out)
 $payload = Join-Path $out 'payload'
+foreach ($sourceDir in @($FunctionPackagesDir, $DeskPetDir) | Where-Object { $_ }) {
+  if ($sourceDir -eq $payload -or $sourceDir.StartsWith($payload + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    Fail "功能包来源应位于打包暂存区之外：$sourceDir"
+  }
+}
 Write-Step "payload -> $payload"
-if (Test-Path $payload) { Remove-Item -Path $payload -Recurse -Force }
+if (Test-Path -LiteralPath $payload) {
+  if ((Get-Item -LiteralPath $payload -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    Fail "暂存目录不能是重解析点：$payload"
+  }
+  Remove-Item -LiteralPath $payload -Recurse -Force
+}
 New-Item -ItemType Directory -Path $payload -Force | Out-Null
 
 # 1) 启动器 + Flutter 运行库 + data（不复制 pdb/lib 等构建中间物）
@@ -331,6 +357,12 @@ if ($DeskPetDir) {
 } else {
   $pyArgs += @('--source', 'desk_pet=none')
 }
+if ($FunctionPackagesDir) {
+  $pyArgs += @('--function-packages-dir', $FunctionPackagesDir)
+  foreach ($id in ($FunctionPackageSources.Keys | Sort-Object)) {
+    $pyArgs += @('--function-package-source', "$id=$($FunctionPackageSources[$id])")
+  }
+}
 
 Write-Step '调用 native_pack.py（便携包）...'
 & $pythonExe (Join-Path $repo 'scripts/native_pack.py') @pyArgs
@@ -373,10 +405,11 @@ if ($BuildSetup) {
   if (-not (Test-Path $setupPath)) { Fail 'SFX 拼接后没有生成 setup.exe' }
   Write-Step "安装程序：$setupPath"
 
-  # 安装程序哈希只进包外 SHA256SUMS：重跑一次确定性打包（ZIP 字节不变），追加 --setup。
-  $pythonArgsWithSetup = $pyArgs + @('--setup', $setupPath)
-  & $pythonExe (Join-Path $repo 'scripts/native_pack.py') @pythonArgsWithSetup
-  if ($LASTEXITCODE -ne 0) { Fail "native_pack.py（含 setup）退出码 $LASTEXITCODE" }
+  # 安装程序哈希只进包外校验清单，避免重复暂存功能包和重写 ZIP。
+  $sumsPath = Join-Path $out 'SHA256SUMS.txt'
+  $setupHash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+  $sums = @([IO.File]::ReadAllLines($sumsPath)) + "$setupHash  $([IO.Path]::GetFileName($setupPath))"
+  [IO.File]::WriteAllText($sumsPath, (($sums | Sort-Object { ($_ -split '  ', 2)[1] }) -join "`n") + "`n", $utf8NoBom)
 }
 
 Write-Step '完成。'

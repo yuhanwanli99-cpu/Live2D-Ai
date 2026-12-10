@@ -151,6 +151,25 @@ impl ModRegistry {
             .unwrap_or_else(|| self.raw_manifest.clone())
     }
 
+    /// 清除已卸载包的启用记录，保留用户配置。
+    pub fn clear_folder_selection(&self, id: &str) -> Result<(), ModError> {
+        if self.manifest_path.is_none() {
+            return Ok(());
+        }
+        let mut root = self.manifest_root_for_write();
+        let mods = root["mods"].as_object_mut().expect("刚刚保证是对象");
+        let Some(slot) = mods.get_mut(id).and_then(serde_json::Value::as_object_mut) else {
+            return Ok(());
+        };
+        if slot.remove("enabled").is_none() {
+            return Ok(());
+        }
+        if slot.is_empty() {
+            mods.remove(id);
+        }
+        self.write_manifest_root(&root)
+    }
+
     /// 把**文件夹清单**的勾选写回 `mods.json`（0.3.12，执行单 §4 / §6）。
     ///
     /// - 只覆写 `ids` 这些 id 的 `enabled`（`ids` = 本次扫描里**可选**的文件夹

@@ -708,7 +708,6 @@ fn discovered_select_rejects_bad_body() {
 // ---------------------------------------------------------------- 0.3.13 文件夹启动
 
 /// 建一棵临时 `mods/` 树；返回（root, mods.json 路径）。
-#[cfg(unix)]
 fn spawn_tree(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -732,7 +731,6 @@ fn write_exec(path: &std::path::Path, body: &str) {
     std::fs::set_permissions(path, perms).expect("chmod");
 }
 
-#[cfg(unix)]
 fn ctx_with_manifest_path(path: &std::path::Path) -> ServerContext {
     let ctx = dummy_ctx(SecurityContext::new(18099, true));
     let registry = crate::mod_registry::ModRegistry::new(&[], &serde_json::json!({}))
@@ -753,7 +751,6 @@ fn wait_for(path: &std::path::Path) -> bool {
     false
 }
 
-#[cfg(unix)]
 fn post_select(
     ctx: &ServerContext,
     root: &std::path::Path,
@@ -1022,6 +1019,51 @@ fn install_missing_directory_returns_400_not_silent_ok() {
         400
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn function_package_uninstall_clears_selection_and_keeps_configuration() {
+    let (root, manifest) = spawn_tree("package-uninstall");
+    let mods = root.join("mods");
+    let package = mods.join("test-package");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        &manifest,
+        r#"{"mods":{"test-package":{"enabled":true,"config":{"name":"saved"}},"other":{"enabled":true}}}"#,
+    )
+    .unwrap();
+    let ctx = ctx_with_manifest_path(&manifest);
+    let (status, body) = post_select(&ctx, &mods, r#"{"uninstall":"test-package"}"#);
+    assert_eq!(status, 200, "{body}");
+    assert!(!package.exists());
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+    assert_eq!(
+        state["mods"]["test-package"],
+        serde_json::json!({"config":{"name":"saved"}})
+    );
+    assert_eq!(state["mods"]["other"]["enabled"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn function_package_install_rolls_back_missing_entry() {
+    let (root, manifest) = spawn_tree("package-missing-entry");
+    let source = root.join("source");
+    let mods = root.join("mods");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("mod.toml"),
+        "schema = 2\nid = \"missing-entry\"\nname = \"测试包\"\nversion = \"1.0.0\"\napi_version = 1\nkind = \"process\"\nentry = \"missing.exe\"\nprotocol = \"2\"\n",
+    )
+    .unwrap();
+    let ctx = ctx_with_manifest_path(&manifest);
+    let body = serde_json::json!({"install": source, "enabled": ["missing-entry"]}).to_string();
+    let (status, result) = post_select(&ctx, &mods, &body);
+    assert_eq!(status, 400, "{result}");
+    assert_eq!(result["error"]["code"], "install_failed");
+    assert_eq!(mods.read_dir().unwrap().count(), 0);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]

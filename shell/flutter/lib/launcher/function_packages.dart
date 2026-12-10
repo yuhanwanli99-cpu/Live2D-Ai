@@ -88,6 +88,7 @@ class InstalledFunctionPackage {
     required this.version,
     required this.enabled,
     required this.selectable,
+    this.canUninstall = false,
     this.reason,
   });
 
@@ -96,6 +97,7 @@ class InstalledFunctionPackage {
   final String version;
   final bool enabled;
   final bool selectable;
+  final bool canUninstall;
   final String? reason;
 
   static InstalledFunctionPackage? tryParse(Object? json) {
@@ -109,6 +111,7 @@ class InstalledFunctionPackage {
       enabled: json['enabled'] == true,
       // 真宿主一定带 selectable；缺字段时按可选处理，避免把正常包误判成不可选。
       selectable: json['selectable'] != false,
+      canUninstall: json['can_uninstall'] == true,
       reason: json['reason'] is String ? json['reason'] as String : null,
     );
   }
@@ -203,7 +206,7 @@ class FunctionPackageInstaller {
     final List<String> dirs = <String>[];
     for (final FileSystemEntity entity in root.listSync()) {
       if (entity is! Directory) continue;
-      if (!File('${entity.path}$sep/mod.toml').existsSync()) continue;
+      if (!File('${entity.path}${sep}mod.toml').existsSync()) continue;
       dirs.add(entity.path);
     }
     // 批量安装按目录名排序：处理顺序确定，逐包累积与界面结果可复现。
@@ -214,7 +217,7 @@ class FunctionPackageInstaller {
   /// 从清单读 id（安装目录名 = id；发布物目录可带版本号）。
   String? manifestId(String dir) {
     final String sep = Platform.pathSeparator;
-    final File manifest = File('$dir$sep/mod.toml');
+    final File manifest = File('$dir${sep}mod.toml');
     if (!manifest.existsSync()) return null;
     // id 位于 TOML 根表，可以使用基本或字面字符串。
     final String header = manifest
@@ -230,6 +233,14 @@ class FunctionPackageInstaller {
 
   /// 调用失败由界面显示，避免将连接错误误报为空列表。
   Future<List<InstalledFunctionPackage>> listInstalled() => _discover();
+
+  Future<void> uninstall(InstalledFunctionPackage package) async {
+    await _select(uninstall: package.id);
+    final List<InstalledFunctionPackage> packages = await _discover();
+    if (packages.any((row) => row.id == package.id && row.canUninstall)) {
+      throw const _ApiError(statusCode: 200, message: '宿主未确认卸载');
+    }
+  }
 
   /// 从用户明确选中的解压目录安装。只提交这一份功能包。
   Future<FunctionPackageInstallResult> installDirectory(
@@ -553,12 +564,15 @@ class FunctionPackageInstaller {
   }
 
   Future<_SelectReport> _select({
-    required List<String> enabled,
+    List<String>? enabled,
     String? install,
+    String? uninstall,
   }) async {
     final String origin = 'http://127.0.0.1:$port';
-    final Map<String, Object> body = <String, Object>{'enabled': enabled};
+    final Map<String, Object> body = <String, Object>{};
+    if (enabled != null) body['enabled'] = enabled;
     if (install != null) body['install'] = install;
+    if (uninstall != null) body['uninstall'] = uninstall;
     final http.Response resp = await client
         .post(
           Uri.parse('$origin/api/v1/mods/discovered'),

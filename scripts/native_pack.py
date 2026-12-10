@@ -33,10 +33,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import shutil
+import stat
 import sys
 import zipfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 MANIFEST_NAME = "pack-manifest.json"
 SUMS_NAME = "SHA256SUMS.txt"
@@ -108,20 +111,27 @@ def _rel_posix(payload: Path, path: Path) -> str:
     return path.relative_to(payload).as_posix()
 
 
-def _iter_payload_files(payload: Path) -> list[Path]:
+def _is_link(path: Path) -> bool:
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _iter_payload_files(payload: Path, *, skip_generated: bool = True) -> list[Path]:
     files: list[Path] = []
     for root, dirs, names in os.walk(payload, followlinks=False):
         root_path = Path(root)
         for name in dirs:
             candidate = root_path / name
-            if candidate.is_symlink():
+            if _is_link(candidate):
                 raise PackError(f"payload 不允许符号链接目录：{_rel_posix(payload, candidate)}")
         for name in names:
             # 上一次打包留下的这两个文件由本次重新生成；不参与校验/哈希。
-            if name in (MANIFEST_NAME, SUMS_NAME):
+            if skip_generated and root_path == payload and name in (MANIFEST_NAME, SUMS_NAME):
                 continue
             candidate = root_path / name
-            if candidate.is_symlink():
+            if _is_link(candidate):
                 raise PackError(f"payload 不允许符号链接：{_rel_posix(payload, candidate)}")
             if candidate.is_file():
                 files.append(candidate)
@@ -253,7 +263,9 @@ def write_zip(payload: Path, archive: Path, files: list[Path]) -> None:
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
             info.flag_bits |= 0x800  # 显式 UTF-8 文件名（中文文件名必须）
-            zf.writestr(info, path.read_bytes())
+            info.file_size = path.stat().st_size
+            with path.open("rb") as source, zf.open(info, "w") as target:
+                shutil.copyfileobj(source, target, length=1024 * 1024)
     tmp.replace(archive)
 
 
@@ -265,17 +277,21 @@ def write_external_sums(out_dir: Path, entries: list[tuple[str, str]]) -> Path:
 
 
 def _collect_function_package(
-    payload: Path,
     dir_rel: str,
     package_id: str,
     version: str,
     digests: list[FileDigest],
+    *,
+    entry: str,
+    protocol: str,
+    source_commit: str | None,
+    dependencies: list[str],
 ) -> dict:
     prefix = dir_rel.rstrip("/") + "/"
     files = [digest for digest in digests if digest.path.startswith(prefix)]
     if not files:
         raise PackError(f"功能包目录为空或不存在：{dir_rel}")
-    required = {prefix + "mod.toml", prefix + package_id + ".exe"}
+    required = {prefix + "mod.toml", prefix + entry}
     missing = [name for name in sorted(required) if name not in {digest.path for digest in files}]
     if missing:
         raise PackError("功能包缺文件：" + "、".join(missing))
@@ -283,9 +299,89 @@ def _collect_function_package(
         "id": package_id,
         "version": version,
         "dir": dir_rel,
-        "protocol": "2",
+        "protocol": protocol,
+        "entry": entry,
+        "source_commit": source_commit,
+        "dependencies": dependencies,
         "files": [digest.to_json() for digest in files],
     }
+
+
+def _stage_function_packages(
+    root: Path, payload: Path, sources: dict[str, str], protocols: list[str]
+) -> list[dict]:
+    try:
+        import tomllib
+    except ImportError as exc:
+        raise PackError("多个可选功能包需要 Python 3.11 或更新版本") from exc
+
+    if not root.is_dir() or _is_link(root):
+        raise PackError(f"功能包来源必须是普通目录：{root}")
+    distribution = payload / "mods-packages"
+    if root.resolve() == distribution.resolve() or distribution.resolve().is_relative_to(root.resolve()):
+        raise PackError("功能包来源不能包含输出的 mods-packages 目录")
+    if distribution.exists() and _is_link(distribution):
+        raise PackError(f"功能包输出不能是链接：{distribution}")
+    packages = []
+    seen = set()
+    for folder in sorted(root.iterdir()):
+        if _is_link(folder) or not folder.is_dir():
+            raise PackError(f"功能包来源下只能有普通包目录：{folder}")
+        files = _iter_payload_files(folder, skip_generated=False)
+        entries = {_rel_posix(folder, path) for path in files}
+        if "mod.toml" not in entries:
+            raise PackError(f"功能包缺 mod.toml：{folder}")
+        try:
+            with (folder / "mod.toml").open("rb") as handle:
+                manifest = tomllib.load(handle)
+        except (ValueError, OSError) as exc:
+            raise PackError(f"读取功能包清单失败：{folder}：{exc}") from exc
+        package_id = manifest.get("id")
+        if not isinstance(package_id, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", package_id):
+            raise PackError(f"功能包 id 无效：{folder}")
+        destination = distribution / package_id
+        if package_id in seen or destination.exists():
+            raise PackError(f"功能包 id 重复：{package_id}")
+        seen.add(package_id)
+        version, protocol = manifest.get("version"), manifest.get("protocol")
+        if (manifest.get("schema") != 2 or manifest.get("kind") != "process"
+                or manifest.get("api_version") != 1 or protocol not in protocols
+                or not isinstance(version, str) or not version.strip()
+                or not isinstance(manifest.get("name"), str) or not manifest["name"].strip()):
+            raise PackError(f"功能包清单版本、类型、名称或协议无效：{package_id}")
+        entry = manifest.get("entry")
+        if not isinstance(entry, str):
+            raise PackError(f"功能包缺入口：{package_id}")
+        entry_path = PureWindowsPath(entry)
+        entry = entry_path.as_posix()
+        if (entry_path.anchor or '..' in entry_path.parts or ':' in entry
+                or entry_path.suffix.lower() != '.exe' or entry not in entries):
+            raise PackError(f"功能包入口必须是包内现有 EXE：{package_id}：{entry}")
+        depends = manifest.get("depends", "")
+        if not isinstance(depends, str):
+            raise PackError(f"功能包依赖必须是逗号分隔的字符串：{package_id}")
+        dependencies = [dep.strip() for dep in depends.split(",")] if depends.strip() else []
+        if any(not re.fullmatch(r"[a-z][a-z0-9-]{0,63}(?:@[a-zA-Z0-9.+-]+)?", dep)
+               for dep in dependencies):
+            raise PackError(f"功能包依赖无效：{package_id}")
+        commit = sources.get(package_id, "")
+        if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", commit):
+            raise PackError(f"功能包需要完整源码提交：{package_id}")
+        for relative in entries:
+            _check_forbidden(payload, f"mods-packages/{package_id}/{relative}")
+        packages.append((destination, files, folder, {
+            "dir_rel": f"mods-packages/{package_id}", "package_id": package_id,
+            "version": version, "entry": entry, "protocol": protocol,
+            "source_commit": commit.lower(), "dependencies": dependencies,
+        }))
+    if set(sources) != seen:
+        raise PackError("功能包源码提交列表含未打包的 id：" + "、".join(sorted(set(sources) - seen)))
+    for destination, files, folder, _ in packages:
+        for path in files:
+            target = destination / path.relative_to(folder)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+    return sorted((metadata for _, _, _, metadata in packages), key=lambda item: item["package_id"])
 
 
 def pack(
@@ -305,6 +401,8 @@ def pack(
     zip_name: str | None = None,
     setup_path: Path | None = None,
     desk_pet: tuple[str, str, str] | None = None,
+    function_packages_dir: Path | None = None,
+    function_package_sources: dict[str, str] | None = None,
 ) -> dict:
     """打包并返回摘要；所有失败抛 PackError。"""
     docs = list(docs or ["README.txt", "RELEASE_NOTES.md", "VERSION-COMPAT.md"])
@@ -314,13 +412,24 @@ def pack(
     archive_name = zip_name or f"{product.lower()}-{version}-{variant}.zip"
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    metadata = []
+    if function_package_sources and function_packages_dir is None:
+        raise PackError("功能包源码提交列表需要同时指定功能包来源目录")
+    if function_packages_dir is not None:
+        metadata = _stage_function_packages(
+            function_packages_dir, payload, function_package_sources or {}, protocols
+        )
     files = validate_payload(payload, docs)
     digests = collect_digests(payload, files)
-    function_packages: list[dict] = []
+    function_packages = [_collect_function_package(digests=digests, **item) for item in metadata]
     if desk_pet is not None:
         dir_rel, package_id, package_version = desk_pet
         function_packages.append(
-            _collect_function_package(payload, dir_rel, package_id, package_version, digests)
+            _collect_function_package(
+                dir_rel, package_id, package_version, digests,
+                entry=package_id + ".exe", protocol="2",
+                source_commit=(sources or {}).get("desk_pet"), dependencies=[],
+            )
         )
     manifest = build_manifest(
         version=version,
@@ -386,6 +495,8 @@ def _cmd_pack(args: argparse.Namespace) -> int:
         zip_name=args.zip_name,
         setup_path=Path(args.setup) if args.setup else None,
         desk_pet=desk_pet,
+        function_packages_dir=Path(args.function_packages_dir) if args.function_packages_dir else None,
+        function_package_sources=_split_kv(args.function_package_source, "--function-package-source"),
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
@@ -412,6 +523,8 @@ def build_parser() -> argparse.ArgumentParser:
     pack_cmd.add_argument("--desk-pet-dir", default=None, help="功能包相对目录，如 mods-packages/desk-pet")
     pack_cmd.add_argument("--desk-pet-id", default=None)
     pack_cmd.add_argument("--desk-pet-version", default=None)
+    pack_cmd.add_argument("--function-packages-dir", default=None, help="已构建功能包的父目录")
+    pack_cmd.add_argument("--function-package-source", action="append", default=[], metavar="ID=COMMIT")
     pack_cmd.set_defaults(func=_cmd_pack)
     return parser
 

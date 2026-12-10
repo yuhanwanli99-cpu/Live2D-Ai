@@ -185,6 +185,57 @@ def test_function_package_manifest_and_files(tmp_path: Path) -> None:
     assert "mods-packages/desk-pet/mod.toml" in paths
 
 
+def _make_function_package(root: Path, folder: str, package_id: str) -> Path:
+    directory = root / folder
+    _write(directory, "bin/my entry.exe", b"MZ entry")
+    _write(directory, "mod.toml", (
+        f'id = "{package_id}"\nname = "功能包"\nversion = "1.2.3"\n'
+        'schema = 2\napi_version = 1\nkind = "process"\nprotocol = "2"\n'
+        'entry = "bin/my entry.exe"\ndepends = "helper@1, support"\n'
+    ).encode("utf-8"))
+    return directory
+
+
+def test_multiple_function_packages_record_metadata_and_hashes(tmp_path: Path) -> None:
+    payload = make_payload(tmp_path)
+    packages = tmp_path / "功能包 暂存"
+    _make_function_package(packages, "z release", "first")
+    _make_function_package(packages, "a release", "second")
+    summary = pack_once(payload, tmp_path / "out", function_packages_dir=packages,
+                        function_package_sources={"first": "a" * 40, "second": "b" * 40})
+    assert summary["function_packages"] == ["first", "second"]
+    assert not (payload / "mods").exists()
+    with zipfile.ZipFile(summary["zip"]) as archive:
+        manifest = json.loads(archive.read(pack.MANIFEST_NAME))
+        first = manifest["function_packages"][0]
+        assert first["source_commit"] == "a" * 40
+        assert first["entry"] == "bin/my entry.exe"
+        assert first["dependencies"] == ["helper@1", "support"]
+        assert first["version"] == "1.2.3"
+        assert first["protocol"] == "2"
+        for package in manifest["function_packages"]:
+            for item in package["files"]:
+                assert hashlib.sha256(archive.read(item["path"])).hexdigest() == item["sha256"]
+
+
+@pytest.mark.parametrize("problem", ["missing-entry", "duplicate", "missing-source"])
+def test_invalid_function_package_does_not_stage_files(tmp_path: Path, problem: str) -> None:
+    payload = make_payload(tmp_path)
+    packages = tmp_path / "packages"
+    folder = _make_function_package(packages, "first", "example")
+    sources = {"example": "a" * 40}
+    if problem == "missing-entry":
+        (folder / "bin/my entry.exe").unlink()
+    elif problem == "duplicate":
+        _make_function_package(packages, "second", "example")
+    else:
+        sources.clear()
+    with pytest.raises(pack.PackError):
+        pack_once(payload, tmp_path / "out", function_packages_dir=packages,
+                  function_package_sources=sources)
+    assert not (payload / "mods-packages").exists()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Windows 建 symlink 需要额外权限")
 def test_payload_rejects_symlinks(tmp_path: Path) -> None:
     payload = make_payload(tmp_path)

@@ -243,15 +243,30 @@ fn same_contents(left: &Path, right: &Path) -> Result<bool, String> {
     }
 }
 
-/// 删掉 `mods_root/<id>`。id 里不能带路径分隔符。
-pub fn uninstall_package(mods_root: &Path, id: &str) -> Result<(), String> {
+pub fn installed_package_dir(mods_root: &Path, id: &str) -> Result<PathBuf, String> {
     if id.contains(['/', '\\']) || !crate::mods_scan::valid_id(id) {
         return Err(format!("拒绝卸载 `{id}`"));
     }
     let dest = mods_root.join(id);
-    if !dest.exists() {
-        return Err(format!("`{id}` 没有安装"));
+    let meta =
+        fs::symlink_metadata(&dest).map_err(|err| format!("无法读取已安装的 `{id}`：{err}"))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!("`{id}` 的安装路径不是普通目录"));
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!("`{id}` 的安装路径是重解析点"));
+        }
+    }
+    Ok(dest)
+}
+
+/// 删掉 `mods_root/<id>`。
+pub fn uninstall_package(mods_root: &Path, id: &str) -> Result<(), String> {
+    let dest = installed_package_dir(mods_root, id)?;
     fs::remove_dir_all(&dest).map_err(|e| e.to_string())
 }
 

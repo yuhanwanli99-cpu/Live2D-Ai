@@ -666,7 +666,17 @@ fn handle_discovered_at(ctx: &ServerContext, roots: &[PathBuf]) -> Response<Curs
         (registry.ids(), registry.manifest_value())
     };
     let rows = crate::mods_scan_multi::scan_across(roots, &registered);
-    let body = crate::mods_scan::discovered_json(&rows, &manifest).to_string();
+    let mut body = crate::mods_scan::discovered_json(&rows, &manifest);
+    if let Some(items) = body["discovered"].as_array_mut() {
+        for (item, row) in items.iter_mut().zip(&rows) {
+            item["can_uninstall"] = serde_json::json!(roots.first().is_some_and(|root| {
+                !registered.contains(&row.id.as_str())
+                    && crate::mod_external::installed_package_dir(root, &row.id)
+                        .is_ok_and(|dir| dir == row.dir)
+            }));
+        }
+    }
+    let body = body.to_string();
     ok_response(StatusCode(200), &body)
 }
 
@@ -726,6 +736,24 @@ fn discovered_select_with_root(
             );
         }
     };
+    let _selection = ctx.folder_processes.lock_selection();
+    let mods_root = roots
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("mods"));
+    if let Some(uninstall) = parsed.get("uninstall") {
+        let Some(id) = uninstall
+            .as_str()
+            .filter(|_| parsed.get("install").is_none())
+        else {
+            return json_error(
+                StatusCode(400),
+                "bad_request",
+                "请指定要卸载的单个包 ID".to_string(),
+            );
+        };
+        return uninstall_discovered(ctx, &mods_root, id);
+    }
     let Some(enabled) = parsed.get("enabled").and_then(serde_json::Value::as_array) else {
         return json_error(
             StatusCode(400),
@@ -745,30 +773,46 @@ fn discovered_select_with_root(
         selected.push(id.to_string());
     }
 
-    let _selection = ctx.folder_processes.lock_selection();
-    // schema 2 包的安装和卸载走宿主进程里的同一套函数，不另开加载器。
-    let mods_root = roots
-        .first()
-        .cloned()
-        .unwrap_or_else(|| PathBuf::from("mods"));
-    // 2026-11-28（验收修复）：安装/卸载失败必须如实返回错误，不能 200 + 静默。
-    if let Some(source) = parsed.get("install").and_then(|value| value.as_str()) {
-        if let Err(reason) = crate::mod_external::install_package(&mods_root, Path::new(source)) {
-            return json_error(StatusCode(400), "install_failed", reason);
+    let installed = if let Some(source) = parsed.get("install") {
+        match source
+            .as_str()
+            .filter(|value| Path::new(value).is_absolute())
+        {
+            Some(path) => match crate::mod_external::install_package(&mods_root, Path::new(path)) {
+                Ok(dir) => Some(dir),
+                Err(reason) => return json_error(StatusCode(400), "install_failed", reason),
+            },
+            None => {
+                return json_error(
+                    StatusCode(400),
+                    "install_failed",
+                    "需要功能包的绝对路径".to_string(),
+                );
+            }
         }
-    }
-    if let Some(id) = parsed.get("uninstall").and_then(|value| value.as_str()) {
-        crate::mod_external::stop_installed(id);
-        if let Err(reason) = crate::mod_external::uninstall_package(&mods_root, id) {
-            return json_error(StatusCode(400), "uninstall_failed", reason);
-        }
-    }
+    } else {
+        None
+    };
+    let installed_id = installed.as_ref().and_then(|dir| dir.file_name()?.to_str());
 
     // 勾选先落盘：失败 409 且**不启动任何进程**（执行单 §30）。
     let (rows, selectable, changed) = {
         let registry = lock_registry(ctx);
         let registered = registry.ids();
         let rows = crate::mods_scan_multi::scan_across(roots, &registered);
+        if let (Some(id), Some(dir)) = (installed_id, installed.as_ref()) {
+            let row = rows.iter().find(|row| row.id == id && &row.dir == dir);
+            if !row.is_some_and(|row| row.selectable) {
+                let reason = row
+                    .and_then(|row| row.reason.clone())
+                    .unwrap_or_else(|| "宿主无法加载该清单".to_string());
+                return json_error(
+                    StatusCode(400),
+                    "install_failed",
+                    rollback_install_files(&mods_root, id, reason),
+                );
+            }
+        }
         let selectable: Vec<String> = rows
             .iter()
             .filter(|row| row.selectable)
@@ -777,14 +821,32 @@ fn discovered_select_with_root(
         let changed = match registry.persist_folder_selection(&selectable, &selected) {
             Ok(changed) => changed,
             Err(err) => {
-                return json_error(StatusCode(409), "persist_failed", err.to_string());
+                let reason = err.to_string();
+                let reason = match installed_id {
+                    Some(id) => rollback_install_files(&mods_root, id, reason),
+                    None => reason,
+                };
+                return json_error(StatusCode(409), "persist_failed", reason);
             }
         };
         (rows, selectable, changed)
     };
 
     // 启动失败只进 failed；勾选已经落盘，HTTP 仍是 200。
-    let report = reconcile_discovered(ctx, &rows, &selected);
+    let mut report = reconcile_discovered(ctx, &rows, &selected);
+    if let Some(id) = installed_id
+        && let Some(failure) = report.failed.iter_mut().find(|failure| failure.id == id)
+    {
+        match lock_registry(ctx).clear_folder_selection(id) {
+            Ok(()) => {
+                failure.reason =
+                    rollback_install_files(&mods_root, id, std::mem::take(&mut failure.reason));
+            }
+            Err(err) => failure
+                .reason
+                .push_str(&format!("；清除启用记录失败：{err}")),
+        }
+    }
     let failed: Vec<serde_json::Value> = report
         .failed
         .iter()
@@ -800,6 +862,38 @@ fn discovered_select_with_root(
     })
     .to_string();
     ok_response(StatusCode(200), &body)
+}
+
+fn rollback_install_files(root: &Path, id: &str, reason: String) -> String {
+    match crate::mod_external::uninstall_package(root, id) {
+        Ok(()) => reason,
+        Err(err) => format!("{reason}；回滚安装文件失败：{err}"),
+    }
+}
+
+fn uninstall_discovered(ctx: &ServerContext, root: &Path, id: &str) -> Response<Cursor<Vec<u8>>> {
+    if let Err(reason) = crate::mod_external::installed_package_dir(root, id) {
+        return json_error(StatusCode(400), "uninstall_failed", reason);
+    }
+    {
+        let registry = lock_registry(ctx);
+        if registry.ids().contains(&id) {
+            return json_error(
+                StatusCode(400),
+                "uninstall_failed",
+                "此 ID 属于已注册的 Mod".to_string(),
+            );
+        }
+        if let Err(err) = registry.clear_folder_selection(id) {
+            return json_error(StatusCode(409), "persist_failed", err.to_string());
+        }
+    }
+    ctx.folder_processes.stop(id);
+    crate::mod_external::stop_installed(id);
+    match crate::mod_external::uninstall_package(root, id) {
+        Ok(()) => ok_response(StatusCode(200), r#"{"ok":true}"#),
+        Err(reason) => json_error(StatusCode(400), "uninstall_failed", reason),
+    }
 }
 
 fn reconcile_discovered(

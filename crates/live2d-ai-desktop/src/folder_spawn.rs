@@ -123,6 +123,12 @@ impl FolderProcesses {
         Self::default()
     }
 
+    pub(crate) fn stop(&self, id: &str) {
+        if let Some(mut process) = self.lock().remove(id) {
+            stop_child(&mut process);
+        }
+    }
+
     /// 把运行集合对齐到 desired（执行单 §14 / §27）。
     ///
     /// - 已记录且还活着的 id：不动（再次「进入」不会起第二个）；

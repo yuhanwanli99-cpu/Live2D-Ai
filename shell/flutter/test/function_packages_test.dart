@@ -18,7 +18,9 @@ void main() {
     )..createSync();
     File('${package.path}${Platform.pathSeparator}mod.toml')
         .writeAsStringSync('schema = 2\nid = "desk-pet"\n');
-    _writePackage(portableRoot, 'bundled', 'bundled');
+    for (int index = 0; index < 8; index += 1) {
+      _writePackage(portableRoot, 'bundled-$index', 'bundled-$index');
+    }
     final _FakeHost host = _FakeHost(
       installed: <String>['other-mod'],
       enabled: <String>['other-mod'],
@@ -33,6 +35,7 @@ void main() {
     final FunctionPackageInstallResult result = await installer
         .installDirectory(package.path);
     expect(result.installed, <String>['desk-pet']);
+    expect(host.installed, <String>{'other-mod', 'desk-pet'});
     expect(host.postBodies.map(_decode), <Map<String, Object?>>[
       <String, Object?>{
         'enabled': <String>['other-mod', 'desk-pet'],
@@ -43,6 +46,29 @@ void main() {
         .singleWhere((InstalledFunctionPackage mod) => mod.id == 'desk-pet');
     await installer.setEnabled(deskPet, false);
     expect(host.enabled, <String>{'other-mod'});
+  });
+
+  test('单包卸载只提交目标 ID，保留其他包的启用状态', () async {
+    final Directory root = _tempRoot();
+    final _FakeHost host = _FakeHost(
+      installed: <String>['first', 'second'],
+      enabled: <String>['first', 'second'],
+    );
+    final FunctionPackageInstaller installer = FunctionPackageInstaller(
+      port: 18080,
+      baseDir: root.path,
+      client: host.client,
+    );
+    addTearDown(installer.close);
+    final InstalledFunctionPackage first =
+        (await installer.listInstalled()).first;
+    expect(first.canUninstall, isTrue);
+    await installer.uninstall(first);
+    expect(host.postBodies.map(_decode), <Map<String, Object?>>[
+      <String, Object?>{'uninstall': 'first'},
+    ]);
+    expect(host.installed, <String>{'second'});
+    expect(host.enabled, <String>{'second'});
   });
 
   test('拒绝没有根表清单 id 的目录，不发起 HTTP', () async {
@@ -89,7 +115,7 @@ void main() {
     expect(host.postBodies, isEmpty);
     await tester.tap(find.text('安装并启用'));
     await tester.pumpAndSettle();
-    expect(find.text('desk-pet'), findsOneWidget);
+    expect(find.widgetWithText(SwitchListTile, 'desk-pet'), findsOneWidget);
     expect(host.enabled, <String>{'desk-pet'});
   });
   test('candidateDirs 只收含 mod.toml 的子目录，manifestId 读清单 id', () {
@@ -373,8 +399,6 @@ void main() {
     );
     expect(result.message, contains('已启用：desk-pet'));
   });
-
-
 }
 
 Directory _tempRoot() {
@@ -457,6 +481,7 @@ class _FakeHost {
               'selectable': !unavailable.containsKey(id),
               'reason': unavailable[id],
               'enabled': enabled.contains(id),
+              'can_uninstall': true,
               'launch_mode': 'with_app',
             },
         ],
@@ -464,6 +489,12 @@ class _FakeHost {
     }
     postBodies.add(request.body);
     final Map<String, Object?> body = _decode(request.body);
+    final Object? uninstall = body['uninstall'];
+    if (uninstall is String) {
+      installed.remove(uninstall);
+      enabled.remove(uninstall);
+      return _jsonResponse(<String, Object>{'ok': true}, 200);
+    }
     final List<String> wanted = <String>[
       for (final Object? item in (body['enabled'] as List? ?? <Object?>[]))
         if (item is String) item,

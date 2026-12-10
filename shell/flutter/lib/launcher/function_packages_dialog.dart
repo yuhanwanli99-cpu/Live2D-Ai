@@ -41,6 +41,7 @@ class FunctionPackagesDialog extends StatefulWidget {
 
 class _FunctionPackagesDialogState extends State<FunctionPackagesDialog> {
   List<InstalledFunctionPackage>? _packages;
+  List<String> _bundled = const <String>[];
   String? _selected;
   String? _notice;
   String? _error;
@@ -55,9 +56,15 @@ class _FunctionPackagesDialogState extends State<FunctionPackagesDialog> {
   Future<void> _refresh() => _run(_readPackages);
 
   Future<void> _readPackages() async {
+    final List<String> bundled = widget.installer.candidateDirs();
     final List<InstalledFunctionPackage> packages = await widget.installer
         .listInstalled();
-    if (mounted) setState(() => _packages = packages);
+    if (mounted) {
+      setState(() {
+        _packages = packages;
+        _bundled = bundled;
+      });
+    }
   }
 
   Future<void> _pick() => _run(() async {
@@ -93,6 +100,33 @@ class _FunctionPackagesDialogState extends State<FunctionPackagesDialog> {
         }
         await _readPackages();
       });
+
+  Future<void> _uninstall(InstalledFunctionPackage package) => _run(() async {
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext context) => AlertDialog(
+        title: Text('卸载 ${package.name}？'),
+        content: const Text('卸载会停止功能包并删除其安装目录。宿主保存的配置将保留。'),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('卸载'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await widget.installer.uninstall(package);
+      if (mounted) setState(() => _notice = '已卸载 ${package.name}');
+    } finally {
+      await _readPackages();
+    }
+  });
 
   Future<void> _run(Future<void> Function() action) async {
     if (_busy) return;
@@ -130,7 +164,7 @@ class _FunctionPackagesDialogState extends State<FunctionPackagesDialog> {
               if (_busy) const LinearProgressIndicator(),
               if (packages != null) ...<Widget>[
                 if (packages.isEmpty) const Text('尚未安装功能包'),
-                for (final InstalledFunctionPackage package in packages)
+                for (final InstalledFunctionPackage package in packages) ...[
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: Text(
@@ -148,6 +182,17 @@ class _FunctionPackagesDialogState extends State<FunctionPackagesDialog> {
                         ? (bool enabled) => unawaited(_toggle(package, enabled))
                         : null,
                   ),
+                  if (package.canUninstall)
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton(
+                        onPressed: _busy
+                            ? null
+                            : () => unawaited(_uninstall(package)),
+                        child: Text('卸载 ${package.name}'),
+                      ),
+                    ),
+                ],
               ],
               if (error != null) ...<Widget>[
                 const SizedBox(height: Space.s2),
@@ -168,6 +213,22 @@ class _FunctionPackagesDialogState extends State<FunctionPackagesDialog> {
               const SizedBox(height: Space.s4),
               const Text('请选择含 mod.toml 的已解压目录。安装并启用会运行其中的程序，请确认来源可信。'),
               const SizedBox(height: Space.s2),
+              if (_bundled.isNotEmpty)
+                DropdownButton<String>(
+                  isExpanded: true,
+                  hint: const Text('选择一个随附功能包'),
+                  value: _bundled.contains(selected) ? selected : null,
+                  items: <DropdownMenuItem<String>>[
+                    for (final String dir in _bundled)
+                      DropdownMenuItem<String>(
+                        value: dir,
+                        child: Text(widget.installer.manifestId(dir) ?? dir),
+                      ),
+                  ],
+                  onChanged: _busy
+                      ? null
+                      : (String? value) => setState(() => _selected = value),
+                ),
               if (selected != null) ...<Widget>[
                 SelectableText(selected, style: kAppCodeFont),
                 const SizedBox(height: Space.s2),
