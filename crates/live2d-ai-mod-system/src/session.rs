@@ -113,7 +113,7 @@ pub fn sanitize_session_id(raw: &str) -> Option<String> {
 /// 宿主实现与测试替身**都必须**用它，否则「宿主里一个顺序、单测里另一个顺序」
 /// 会让组合结果变成两份真相。
 pub fn owner_merge_rank(owner: &str) -> (u8, &str) {
-    match owner {
+    match owner.strip_prefix("process:").unwrap_or(owner) {
         SESSION_PROMPT_OWNER_DEFAULT => (0, ""),
         SESSION_PROMPT_OWNER_PERSONA => (1, ""),
         SESSION_PROMPT_OWNER_MEMORY => (2, ""),

@@ -138,10 +138,11 @@ fn session_prompt(caps: &Capabilities, id: &str, params: &Value) -> Result<Value
         .session_prompts
         .as_ref()
         .ok_or_else(|| unavailable("session.prompt"))?;
+    let owner = live2d_ai_mod_protocol::process_prompt_owner(id);
     let op = params["op"].as_str().unwrap_or_default();
     match op {
         "reset" => {
-            prompts.clear_owner(id);
+            prompts.clear_owner(&owner);
             return Ok(Value::Null);
         }
         "active" => return Ok(json!(prompts.active())),
@@ -154,7 +155,7 @@ fn session_prompt(caps: &Capabilities, id: &str, params: &Value) -> Result<Value
                         prompts
                             .contributions(session)
                             .iter()
-                            .any(|(owner, _)| owner == id)
+                            .any(|(key, _)| key == &owner)
                     })
                     .collect::<Vec<_>>()
             ));
@@ -170,7 +171,7 @@ fn session_prompt(caps: &Capabilities, id: &str, params: &Value) -> Result<Value
             prompts
                 .contributions(&session)
                 .into_iter()
-                .find(|(owner, _)| owner == id)
+                .find(|(key, _)| key == &owner)
                 .map(|(_, text)| text)
         )),
         "set" => {
@@ -178,10 +179,10 @@ fn session_prompt(caps: &Capabilities, id: &str, params: &Value) -> Result<Value
                 .as_str()
                 .filter(|text| text.len() <= 128 * 1024)
                 .ok_or_else(|| ProtocolError::new(error_code::BAD_REQUEST, "提示词超出大小限制"))?;
-            prompts.set_owned(id, &session, text);
+            prompts.set_owned(&owner, &session, text);
             Ok(Value::Null)
         }
-        "clear" => Ok(json!(prompts.clear_owned(id, &session))),
+        "clear" => Ok(json!(prompts.clear_owned(&owner, &session))),
         _ => Err(ProtocolError::new(
             error_code::UNSUPPORTED_METHOD,
             "未知的会话提示词操作",

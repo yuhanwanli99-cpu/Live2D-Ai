@@ -38,6 +38,11 @@ pub const PROTOCOL_V2: &str = "2";
 /// stdout 中区别命令响应与普通日志的前缀。
 pub const STDIO_REPLY_PREFIX: &str = "L2D_REPLY ";
 pub const STDIO_CONTROL_READY: &str = "L2D_CONTROL";
+
+/// 进程包的会话提示词有独立的来源槽，和旧工厂保留的槽隔离。
+pub fn process_prompt_owner(id: &str) -> String {
+    format!("process:{id}")
+}
 /// 宿主支持的协议范围（清单 protocol 必须逐字命中其中之一）。
 pub const SUPPORTED_PROTOCOLS: &[&str] = &[PROTOCOL_V1, PROTOCOL_V2];
 

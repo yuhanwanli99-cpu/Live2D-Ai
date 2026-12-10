@@ -422,6 +422,12 @@ impl live2d_ai_mod_system::SessionPromptSink for SlotSessionPrompts {
             .try_get()
             .and_then(|h| h.session_scopes().get(session))
     }
+    fn contributions(&self, session: &str) -> Vec<(String, String)> {
+        self.slot
+            .try_get()
+            .map(|host| host.session_scopes().contributions(session))
+            .unwrap_or_default()
+    }
     fn set(&self, session: &str, prompt: &str) {
         if let Some(h) = self.slot.try_get() {
             h.session_scopes().set(session, prompt);

@@ -213,7 +213,7 @@ pub fn dispatch_event(topic: &str, payload: &str, session: Option<&str>) {
 
 fn clear_prompt_owner(runtime: &RuntimeRegistry, id: &str) {
     if let Some(prompts) = runtime.capabilities().session_prompts {
-        prompts.clear_owner(id);
+        prompts.clear_owner(&protocol::process_prompt_owner(id));
     }
 }
 
