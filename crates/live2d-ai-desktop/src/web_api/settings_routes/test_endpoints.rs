@@ -29,6 +29,8 @@ use serde::Deserialize;
 use tiny_http::{Response, StatusCode};
 
 use live2d_ai_runtime::AppSettings;
+use live2d_ai_runtime::config::TtsProvider;
+use live2d_ai_runtime::settings::TtsMode;
 
 use crate::web_api::app_routes::json_response;
 use crate::web_api::dto::ErrorDetail;
@@ -226,10 +228,34 @@ pub fn run_llm_test(current: &AppSettings, timeout_ms: Option<u32>) -> TestOutco
 /// 并在链路繁忙时报假失败，而它带来的信息（音色是否被接受）远不如
 /// 「发一条消息听得见」可靠。
 fn run_tts_test(current: &AppSettings, timeout_ms: Option<u32>) -> TestOutcome {
+    run_tts_test_with(
+        current,
+        timeout_ms,
+        resolve_api_key,
+        live2d_ai_runtime::deepseek_voice_endpoint,
+    )
+}
+
+fn run_tts_test_with(
+    current: &AppSettings,
+    timeout_ms: Option<u32>,
+    lookup_key: impl Fn(Option<&str>) -> Option<String>,
+    deepseek_endpoint: impl FnOnce(&str, &str) -> String,
+) -> TestOutcome {
+    let tts = &current.tts;
+    let deepseek_key = if tts.provider == TtsProvider::DeepSeek && tts.mode == TtsMode::Cloud {
+        let Some(key) = lookup_key(tts.api_key_env.as_deref()).filter(|key| !key.is_empty()) else {
+            return TestOutcome::failure("auth_failed", "DeepSeek 云端 TTS 未配置 API 密钥");
+        };
+        Some(key)
+    } else {
+        if tts.base_url.is_empty() {
+            return TestOutcome::failure("tts_unreachable", "tts.base_url 未配置");
+        }
+        None
+    };
+
     let timeout = timeout_to_duration(timeout_ms);
-    if current.tts.base_url.is_empty() {
-        return TestOutcome::failure("tts_unreachable", "tts.base_url 未配置");
-    }
     let http = match build_http(timeout) {
         Ok(c) => c,
         Err(e) => return e,
@@ -241,12 +267,18 @@ fn run_tts_test(current: &AppSettings, timeout_ms: Option<u32>) -> TestOutcome {
                 .enable_all()
                 .build()
                 .map_err(HttpTestError::Runtime)?;
-            let url = live2d_ai_runtime::join_endpoint(&current.tts.base_url, "/models")
-                .map_err(|_| HttpTestError::BadUrl)?;
-            let mut req = http.get(url);
-            if let Some(k) = resolve_api_key(current.tts.api_key_env.as_deref()) {
-                req = req.bearer_auth(&k);
-            }
+            let req = if let Some(key) = deepseek_key {
+                let url = deepseek_endpoint("https://api.deepseek.com/v1/models", &key);
+                http.get(url).bearer_auth(&key)
+            } else {
+                let url = live2d_ai_runtime::join_endpoint(&tts.base_url, "/models")
+                    .map_err(|_| HttpTestError::BadUrl)?;
+                let req = http.get(url);
+                match lookup_key(tts.api_key_env.as_deref()) {
+                    Some(key) => req.bearer_auth(&key),
+                    None => req,
+                }
+            };
             let fut = async move {
                 let resp = req.send().await.map_err(HttpTestError::Http)?;
                 let status = resp.status().as_u16();
@@ -374,66 +406,5 @@ fn classify_llm_probe_error(e: HttpTestError, local: bool) -> TestOutcome {
 }
 
 #[cfg(test)]
-mod probe_tests {
-    use super::*;
-
-    /// 通：2xx。
-    #[test]
-    fn probe_2xx_is_success() {
-        let o = probe_outcome(200, "", 12, "skystar");
-        assert!(o.ok);
-        assert_eq!(o.latency_ms, Some(12));
-        assert_eq!(o.model_echo.as_deref(), Some("skystar"));
-        assert!(o.note.is_none(), "成功路径不带 note（默认不加噪音）");
-    }
-
-    /// 鉴权失败：可达但 key 不对——自检最该抓的一类，必须是失败且码精确。
-    #[test]
-    fn probe_401_403_is_auth_failed() {
-        for s in [401u16, 403] {
-            let o = probe_outcome(s, "no key", 5, "v");
-            assert!(!o.ok);
-            assert_eq!(o.error.as_ref().map(|e| e.code), Some("auth_failed"));
-        }
-    }
-
-    /// **404 算通过**（附说明）。
-    ///
-    /// 这条是本次修复的核心：上游回了响应就证明「可达」，而 `/models` 并非所有
-    /// 语音实现都提供。判失败就等于又造一个「自检说没通、实际能用」的假失败。
-    #[test]
-    fn probe_404_is_reachable_not_a_failure() {
-        let o = probe_outcome(404, "not found", 8, "v");
-        assert!(o.ok, "上游回话了就是可达：{o:?}");
-        assert!(
-            o.note.as_deref().is_some_and(|n| n.contains("可达")),
-            "必须说明为什么算通过：{o:?}"
-        );
-    }
-
-    /// 其余 4xx/5xx：可达但坏了，要带上响应片段（否则用户不知道坏在哪）。
-    #[test]
-    fn probe_other_errors_carry_detail() {
-        let o = probe_outcome(500, "boom: model crashed", 9, "v");
-        assert!(!o.ok);
-        assert_eq!(o.error.as_ref().map(|e| e.code), Some("protocol_error"));
-        assert!(
-            o.error
-                .as_ref()
-                .is_some_and(|e| e.message.contains("model crashed")),
-            "{o:?}"
-        );
-    }
-
-    /// 响应体片段截断到 512 字符（错误体不该把响应撑爆 / 灌进日志）。
-    #[test]
-    fn probe_body_snippet_is_truncated() {
-        let o = probe_outcome(500, &"x".repeat(5000), 1, "v");
-        let msg = o.error.map(|e| e.message).unwrap_or_default();
-        assert!(
-            msg.chars().count() < 600,
-            "响应片段未截断：{} 字符",
-            msg.chars().count()
-        );
-    }
-}
+#[path = "test_endpoints_tests.rs"]
+mod probe_tests;
