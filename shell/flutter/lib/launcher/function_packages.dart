@@ -247,7 +247,9 @@ class FunctionPackageInstaller {
     String directory, {
     bool enable = true,
   }) async {
-    final String? id = Directory(directory).isAbsolute ? manifestId(directory) : null;
+    final String? id = Directory(directory).isAbsolute
+        ? manifestId(directory)
+        : null;
     if (id == null) {
       return _failedBeforeStart('请选择包含有效 mod.toml 的功能包目录');
     }

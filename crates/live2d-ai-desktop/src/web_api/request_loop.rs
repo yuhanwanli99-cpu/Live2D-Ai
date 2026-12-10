@@ -259,16 +259,30 @@ fn handle_background_request(
                         content_type.as_deref(),
                     )
                 }
-                BackgroundRoute::ModelImport | BackgroundRoute::ModCommand => {
-                    dispatch_with_security(
-                        &ctx,
-                        &worker_method,
-                        &worker_path,
-                        &body,
-                        origin.as_deref(),
-                        content_type.as_deref(),
+                BackgroundRoute::ModelImport => dispatch_with_security(
+                    &ctx,
+                    &worker_method,
+                    &worker_path,
+                    &body,
+                    origin.as_deref(),
+                    content_type.as_deref(),
+                ),
+                BackgroundRoute::ModCommand => crate::web_api::mods_routes::handle_mods_route(
+                    &ctx,
+                    &worker_method,
+                    &worker_path,
+                    &body,
+                    origin.as_deref(),
+                    content_type.as_deref(),
+                )
+                .unwrap_or_else(|| {
+                    json_error_response(
+                        StatusCode(404),
+                        "not_found",
+                        "未知功能包路径",
+                        serde_json::json!({}),
                     )
-                }
+                }),
                 BackgroundRoute::ModFrontend => crate::web_api::process_routes::handle(
                     &ctx,
                     &request,

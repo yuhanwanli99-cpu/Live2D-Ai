@@ -243,9 +243,16 @@ class _FunctionPackagesDialogState extends State<FunctionPackagesDialog> {
                   ),
                   if (selected != null)
                     OutlinedButton(
-                      onPressed: _busy ? null : () => unawaited(_install(
-                        () => widget.installer.installDirectory(selected, enable: false),
-                      )),
+                      onPressed: _busy
+                          ? null
+                          : () => unawaited(
+                              _install(
+                                () => widget.installer.installDirectory(
+                                  selected,
+                                  enable: false,
+                                ),
+                              ),
+                            ),
                       child: const Text('仅安装'),
                     ),
                   if (selected != null)
