@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:live2d_ai_shell/launcher/controller.dart';
 import 'package:live2d_ai_shell/launcher/function_packages.dart';
 import 'package:live2d_ai_shell/launcher/host_port.dart';
+import 'package:live2d_ai_shell/launcher/local_mods_store.dart';
 import 'package:live2d_ai_shell/launcher_main.dart';
 
 import 'launcher_state_test.dart'
@@ -33,6 +34,7 @@ void main() {
     await tester.pumpWidget(
       DesktopStartup(
         port: 18080,
+        autoStart: true,
         controller: controller,
         readHostStatus: (port) async {
           if (processes.alive.isEmpty) throw StateError('断开');
@@ -49,6 +51,7 @@ void main() {
     await tester.pumpWidget(
       DesktopStartup(
         port: 18080,
+        autoStart: true,
         controller: controller,
         readHostStatus: (_) async => {
           'pid': processes.alive.single,
@@ -99,7 +102,7 @@ void main() {
       },
     );
     await tester.pumpWidget(
-      DesktopStartup(port: 18080, controller: controller),
+      DesktopStartup(port: 18080, autoStart: true, controller: controller),
     );
     expect(cancelled!(), isFalse);
     expect(processes.startCount, 0);
@@ -147,6 +150,7 @@ void main() {
       await tester.pumpWidget(
         DesktopStartup(
           port: 18080,
+          autoStart: true,
           controller: controller,
           readHostStatus: (_) async {
             reads++;
@@ -201,6 +205,55 @@ void main() {
     await tester.pumpAndSettle();
     expect(error, findsNothing);
   });
+
+  testWidgets('默认不自动启动宿主，允许先勾选本地 Mod 再手动启动', (tester) async {
+    final store = _MemoryLocalModsStore();
+    await tester.pumpWidget(
+      DesktopStartup(
+        port: 18080,
+        controller: controller,
+        localModsStore: store,
+        readHostStatus: (_) async => {'pid': processes.alive.single},
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(processes.startCount, 0);
+    expect(find.text('启动并开始对话'), findsOneWidget);
+    expect(find.text('仅启动宿主'), findsOneWidget);
+    expect(find.text('Live2D-Ai 桌宠'), findsOneWidget);
+
+    await tester.tap(find.byType(Switch).first);
+    await tester.pumpAndSettle();
+    expect(store.enabled['desk-pet'], isFalse);
+
+    await tester.tap(find.text('仅启动宿主'));
+    await tester.pumpAndSettle();
+    expect(processes.startCount, 1);
+    expect(find.text('开始对话'), findsOneWidget);
+  });
+}
+
+class _MemoryLocalModsStore extends LocalModsStore {
+  _MemoryLocalModsStore() : super('memory');
+
+  final Map<String, bool> enabled = {'desk-pet': true};
+
+  @override
+  Future<List<InstalledFunctionPackage>> listInstalled() async => [
+    InstalledFunctionPackage(
+      id: 'desk-pet',
+      name: 'Live2D-Ai 桌宠',
+      version: '2.0.0',
+      enabled: enabled['desk-pet'] ?? false,
+      selectable: true,
+    ),
+  ];
+
+  @override
+  Future<void> setEnabled(String modId, bool value) async {
+    enabled[modId] = value;
+  }
 }
 
 class _Packages extends FunctionPackageInstaller {

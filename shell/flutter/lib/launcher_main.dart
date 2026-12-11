@@ -18,6 +18,7 @@ import 'launcher/controller.dart';
 import 'launcher/function_packages.dart';
 import 'launcher/launcher_io.dart';
 import 'launcher/launcher_view.dart';
+import 'launcher/local_mods_store.dart';
 import 'api/diagnostics_api.dart';
 import 'design/theme_id.dart';
 import 'settings/settings_sections.dart';
@@ -74,8 +75,13 @@ void main(List<String> args) {
     );
     return;
   }
+  final bool directSession = entryArgs.contains('--session');
   runApp(
-    DesktopStartup(port: port, directSession: entryArgs.contains('--session')),
+    DesktopStartup(
+      port: port,
+      directSession: directSession,
+      autoStart: directSession,
+    ),
   );
 }
 
@@ -83,7 +89,9 @@ class DesktopStartup extends StatefulWidget {
   const DesktopStartup({
     required this.port,
     this.directSession = false,
+    this.autoStart = false,
     this.controller,
+    this.localModsStore,
     this.readHostStatus,
     this.openLogDirectory,
     super.key,
@@ -91,7 +99,9 @@ class DesktopStartup extends StatefulWidget {
 
   final int? port;
   final bool directSession;
+  final bool autoStart;
   final LauncherController? controller;
+  final LocalModsStore? localModsStore;
   final Future<Map<String, Object?>> Function(int port)? readHostStatus;
   final Future<void> Function(String path)? openLogDirectory;
 
@@ -137,7 +147,73 @@ class _DesktopStartupState extends State<DesktopStartup> {
         return AppExitResponse.exit;
       },
     );
-    unawaited(_start());
+    if (widget.autoStart) {
+      unawaited(_start());
+    } else {
+      unawaited(_initPassive());
+    }
+  }
+
+  LocalModsStore? _resolveLocalModsStore() {
+    if (widget.localModsStore != null) return widget.localModsStore;
+    final String? dir = chooseConfigDir(
+      exePath: _controller.snapshot.exePath ?? Platform.resolvedExecutable,
+      env: Platform.environment,
+      writable: directoryIsWritable,
+    );
+    return dir == null ? null : LocalModsStore(dir);
+  }
+
+  Future<void> _loadOfflineMods() async {
+    final LocalModsStore? store = _resolveLocalModsStore();
+    if (store == null) return;
+    try {
+      final List<InstalledFunctionPackage> list = await store.listInstalled();
+      if (mounted && _controller.snapshot.phase != LauncherPhase.ready) {
+        setState(() {
+          _packages = list;
+          _runtime = const {};
+        });
+      }
+    } catch (_) {
+      // 读不到本地 mods.json 时保持空列表即可。
+    }
+  }
+
+  Future<void> _toggleOfflineMod(
+    InstalledFunctionPackage package,
+    bool enabled,
+  ) async {
+    final LocalModsStore? store = _resolveLocalModsStore();
+    if (store == null) return;
+    try {
+      await store.setEnabled(package.id, enabled);
+      await _loadOfflineMods();
+      if (mounted) setState(() => _modError = null);
+    } catch (error) {
+      if (mounted) setState(() => _modError = '保存 Mod 开关失败：$error');
+    }
+  }
+
+  Future<void> _initPassive() async {
+    setState(() {
+      _starting = false;
+      _error = null;
+      _modError = null;
+    });
+    try {
+      await _controller.refresh();
+      if (!mounted || _closing) return;
+      final LauncherSnapshot current = _controller.snapshot;
+      if (current.phase == LauncherPhase.ready && current.port != null) {
+        _ensurePolling();
+        await _readStatus();
+      } else {
+        await _loadOfflineMods();
+      }
+    } catch (error) {
+      if (mounted) setState(() => _error = '$error');
+    }
   }
 
   AppExitResponse _cancelExit(String message) {
@@ -165,7 +241,7 @@ class _DesktopStartupState extends State<DesktopStartup> {
     super.dispose();
   }
 
-  Future<void> _start() async {
+  Future<void> _start({bool openSessionWhenReady = false}) async {
     setState(() {
       _starting = true;
       _error = null;
@@ -181,7 +257,7 @@ class _DesktopStartupState extends State<DesktopStartup> {
         if (mounted) setState(() => _error = current.message);
         return;
       }
-      if (widget.directSession) {
+      if (widget.directSession || openSessionWhenReady) {
         await _openSession();
       } else {
         _ensurePolling();
@@ -336,12 +412,12 @@ class _DesktopStartupState extends State<DesktopStartup> {
       if (!mounted) return;
       setState(() {
         _hostStatus = const {};
-        _packages = const [];
         _runtime = const {};
         _modError = null;
         final current = _controller.snapshot;
         _error = current.phase == LauncherPhase.idle ? null : current.message;
       });
+      await _loadOfflineMods();
     } catch (error) {
       if (mounted) setState(() => _error = '停止宿主失败：$error');
     }
@@ -396,6 +472,9 @@ class _DesktopStartupState extends State<DesktopStartup> {
             petError: _petError,
             logError: _logError,
             onStart: () => unawaited(_start()),
+            onStartAndOpenSession: () =>
+                unawaited(_start(openSessionWhenReady: true)),
+            onToggleOfflinePackage: _toggleOfflineMod,
             onOpenSession: () => unawaited(_openSession()),
             onSelectModel: () =>
                 unawaited(_openSession(SettingsSection.models)),

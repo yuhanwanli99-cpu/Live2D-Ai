@@ -28,6 +28,8 @@ class LauncherHomeView extends StatefulWidget {
     required this.petError,
     required this.logError,
     required this.onStart,
+    required this.onStartAndOpenSession,
+    required this.onToggleOfflinePackage,
     required this.onOpenSession,
     required this.onSelectModel,
     required this.onRefreshStatus,
@@ -53,6 +55,9 @@ class LauncherHomeView extends StatefulWidget {
   final String? petError;
   final String? logError;
   final VoidCallback onStart;
+  final VoidCallback onStartAndOpenSession;
+  final Future<void> Function(InstalledFunctionPackage package, bool enabled)
+  onToggleOfflinePackage;
   final VoidCallback onOpenSession;
   final VoidCallback onSelectModel;
   final Future<void> Function() onRefreshStatus;
@@ -122,15 +127,36 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
   Future<void> _togglePackage(
     InstalledFunctionPackage package,
     bool enabled,
-  ) => _runWorkshop((FunctionPackageInstaller installer) async {
-    await installer.setEnabled(package, enabled);
-    if (mounted) {
+  ) async {
+    if (widget.snapshot.phase != LauncherPhase.ready) {
+      if (_workshopBusy) return;
       setState(() {
-        _workshopNotice =
-            '${package.name} 已${enabled ? '启用' : '停用'}';
+        _workshopBusy = true;
+        _workshopError = null;
+        _workshopNotice = null;
       });
+      try {
+        await widget.onToggleOfflinePackage(package, enabled);
+        if (mounted) {
+          setState(() {
+            _workshopNotice =
+                '${package.name} 已${enabled ? '设为启动时启用' : '设为启动时停用'}';
+          });
+        }
+      } finally {
+        if (mounted) setState(() => _workshopBusy = false);
+      }
+      return;
     }
-  });
+    await _runWorkshop((FunctionPackageInstaller installer) async {
+      await installer.setEnabled(package, enabled);
+      if (mounted) {
+        setState(() {
+          _workshopNotice = '${package.name} 已${enabled ? '启用' : '停用'}';
+        });
+      }
+    });
+  }
 
   Future<void> _uninstallPackage(InstalledFunctionPackage package) async {
     if (_workshopBusy) return;
@@ -207,7 +233,8 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
     final TextTheme text = Theme.of(context).textTheme;
 
     final bool ready = widget.snapshot.phase == LauncherPhase.ready;
-    if (!ready && _tab == _LauncherTab.mods) {
+    final bool hasOfflineMods = !ready && widget.packages.isNotEmpty;
+    if (!ready && !hasOfflineMods && _tab == _LauncherTab.mods) {
       _tab = _LauncherTab.launchpad;
     }
     final Iterable<InstalledFunctionPackage> enabled = widget.packages.where(
@@ -289,6 +316,7 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
                           colors: colors,
                           text: text,
                           tab: _tab,
+                          showNavTabs: ready || hasOfflineMods,
                           ready: ready,
                           starting: widget.starting,
                           statusColor: statusColor,
@@ -298,7 +326,9 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
                           hostSubtitle: widget.snapshot.port == null
                               ? widget.snapshot.message
                               : '127.0.0.1:${widget.snapshot.port}',
-                          modBadge: '$readyCount/${enabled.length}',
+                          modBadge: ready
+                              ? '$readyCount/${enabled.length}'
+                              : '${enabled.length}/${widget.packages.length}',
                           onSelectLaunchpad: () =>
                               setState(() => _tab = _LauncherTab.launchpad),
                           onSelectMods: _openWorkshop,
@@ -318,11 +348,15 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
                                 palette: palette,
                                 colors: colors,
                                 text: text,
+                                phase: widget.snapshot.phase,
+                                recovering: widget.recovering,
                                 ready: ready,
                                 starting: widget.starting,
                                 onOpenSession: widget.onOpenSession,
                                 onOpenWorkshop: _openWorkshop,
-                                onRetry: widget.onStart,
+                                onStartHostOnly: widget.onStart,
+                                onStartAndOpenSession:
+                                    widget.onStartAndOpenSession,
                               ),
                               if (widget.error case final String msg?) ...<Widget>[
                                 const SizedBox(height: Space.s4),
@@ -389,6 +423,7 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
                                               palette: palette,
                                               colors: colors,
                                               text: text,
+                                              ready: true,
                                               packages: widget.packages,
                                               runtime: widget.runtime,
                                               readyCount: readyCount,
@@ -430,12 +465,29 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
                                         );
                                       },
                                 ),
+                              ] else if (hasOfflineMods) ...<Widget>[
+                                const SizedBox(height: Space.s4),
+                                _PackagesOverviewCard(
+                                  palette: palette,
+                                  colors: colors,
+                                  text: text,
+                                  ready: false,
+                                  packages: widget.packages,
+                                  runtime: widget.runtime,
+                                  readyCount: readyCount,
+                                  enabledCount: enabled.length,
+                                  busy: _workshopBusy,
+                                  onToggle: (pkg, val) =>
+                                      unawaited(_togglePackage(pkg, val)),
+                                  onOpenWorkshop: _openWorkshop,
+                                ),
                               ],
                             ] else ...<Widget>[
                               _ModWorkshopView(
                                 palette: palette,
                                 colors: colors,
                                 text: text,
+                                ready: ready,
                                 packages: widget.packages,
                                 runtime: widget.runtime,
                                 bundledDirs: _bundledDirs,
@@ -509,6 +561,7 @@ class _TopNavBar extends StatelessWidget {
     required this.colors,
     required this.text,
     required this.tab,
+    required this.showNavTabs,
     required this.ready,
     required this.starting,
     required this.statusColor,
@@ -523,6 +576,7 @@ class _TopNavBar extends StatelessWidget {
   final AppColors colors;
   final TextTheme text;
   final _LauncherTab tab;
+  final bool showNavTabs;
   final bool ready;
   final bool starting;
   final Color statusColor;
@@ -593,7 +647,7 @@ class _TopNavBar extends StatelessWidget {
               ),
             ],
           ),
-          if (ready)
+          if (showNavTabs)
             Container(
               padding: const EdgeInsets.all(Space.s1),
               decoration: BoxDecoration(
@@ -741,21 +795,27 @@ class _LaunchpadHero extends StatelessWidget {
     required this.palette,
     required this.colors,
     required this.text,
+    required this.phase,
+    required this.recovering,
     required this.ready,
     required this.starting,
     required this.onOpenSession,
     required this.onOpenWorkshop,
-    required this.onRetry,
+    required this.onStartHostOnly,
+    required this.onStartAndOpenSession,
   });
 
   final AppPalette palette;
   final AppColors colors;
   final TextTheme text;
+  final LauncherPhase phase;
+  final bool recovering;
   final bool ready;
   final bool starting;
   final VoidCallback onOpenSession;
   final VoidCallback onOpenWorkshop;
-  final VoidCallback onRetry;
+  final VoidCallback onStartHostOnly;
+  final VoidCallback onStartAndOpenSession;
 
   @override
   Widget build(BuildContext context) {
@@ -817,8 +877,22 @@ class _LaunchpadHero extends StatelessWidget {
                         onPressed: onOpenWorkshop,
                         child: const Text('管理功能包'),
                       ),
+                    ] else if (!starting &&
+                        !recovering &&
+                        phase == LauncherPhase.idle) ...<Widget>[
+                      FilledButton(
+                        onPressed: onStartAndOpenSession,
+                        child: const Text('启动并开始对话'),
+                      ),
+                      OutlinedButton(
+                        onPressed: onStartHostOnly,
+                        child: const Text('仅启动宿主'),
+                      ),
                     ] else if (!starting)
-                      FilledButton(onPressed: onRetry, child: const Text('重试')),
+                      FilledButton(
+                        onPressed: onStartHostOnly,
+                        child: const Text('重试'),
+                      ),
                   ],
                 ),
               ],
@@ -957,6 +1031,7 @@ class _PackagesOverviewCard extends StatelessWidget {
     required this.palette,
     required this.colors,
     required this.text,
+    required this.ready,
     required this.packages,
     required this.runtime,
     required this.readyCount,
@@ -969,6 +1044,7 @@ class _PackagesOverviewCard extends StatelessWidget {
   final AppPalette palette;
   final AppColors colors;
   final TextTheme text;
+  final bool ready;
   final List<InstalledFunctionPackage> packages;
   final Map<String, ({bool ready, String? issue})> runtime;
   final int readyCount;
@@ -995,7 +1071,9 @@ class _PackagesOverviewCard extends StatelessWidget {
               const SizedBox(width: Space.s2),
               Expanded(
                 child: Text(
-                  '功能包 $readyCount / $enabledCount 已就绪',
+                  ready
+                      ? '功能包 $readyCount / $enabledCount 已就绪'
+                      : '启动前勾选功能包（已选 $enabledCount / ${packages.length}）',
                   style: text.titleSmall,
                 ),
               ),
@@ -1020,6 +1098,7 @@ class _PackagesOverviewCard extends StatelessWidget {
                 palette: palette,
                 colors: colors,
                 text: text,
+                hostReady: ready,
                 package: pkg,
                 status: runtime[pkg.id],
                 busy: busy,
@@ -1037,6 +1116,7 @@ class _InlinePackageRow extends StatelessWidget {
     required this.palette,
     required this.colors,
     required this.text,
+    required this.hostReady,
     required this.package,
     required this.status,
     required this.busy,
@@ -1046,6 +1126,7 @@ class _InlinePackageRow extends StatelessWidget {
   final AppPalette palette;
   final AppColors colors;
   final TextTheme text;
+  final bool hostReady;
   final InstalledFunctionPackage package;
   final ({bool ready, String? issue})? status;
   final bool busy;
@@ -1059,6 +1140,8 @@ class _InlinePackageRow extends StatelessWidget {
         issue ??
         (!package.enabled
             ? '已停用'
+            : !hostReady
+            ? '启动时将自动加载'
             : isReady
             ? '已就绪'
             : '正在等待功能就绪');
@@ -1066,6 +1149,8 @@ class _InlinePackageRow extends StatelessWidget {
         ? palette.danger
         : !package.enabled
         ? colors.contentMuted
+        : !hostReady
+        ? palette.accent
         : isReady
         ? palette.success
         : palette.warning;
@@ -1122,6 +1207,7 @@ class _ModWorkshopView extends StatelessWidget {
     required this.palette,
     required this.colors,
     required this.text,
+    required this.ready,
     required this.packages,
     required this.runtime,
     required this.bundledDirs,
@@ -1144,6 +1230,7 @@ class _ModWorkshopView extends StatelessWidget {
   final AppPalette palette;
   final AppColors colors;
   final TextTheme text;
+  final bool ready;
   final List<InstalledFunctionPackage> packages;
   final Map<String, ({bool ready, String? issue})> runtime;
   final List<String> bundledDirs;
@@ -1188,7 +1275,9 @@ class _ModWorkshopView extends StatelessWidget {
                   const SizedBox(width: Space.s2),
                   Expanded(
                     child: Text(
-                      '功能包 $readyCount / $enabledCount 已就绪',
+                      ready
+                          ? '功能包 $readyCount / $enabledCount 已就绪'
+                          : '启动前勾选功能包（已选 $enabledCount / ${packages.length}）',
                       style: text.titleMedium,
                     ),
                   ),
@@ -1240,6 +1329,7 @@ class _ModWorkshopView extends StatelessWidget {
                       palette: palette,
                       colors: colors,
                       text: text,
+                      hostReady: ready,
                       package: pkg,
                       status: runtime[pkg.id],
                       busy: busy,
@@ -1251,7 +1341,8 @@ class _ModWorkshopView extends StatelessWidget {
           ),
         ),
         const SizedBox(height: Space.s4),
-        Container(
+        if (ready)
+          Container(
           padding: const EdgeInsets.all(Space.s4),
           decoration: BoxDecoration(
             color: palette.surface,
@@ -1325,6 +1416,7 @@ class _WorkshopModTile extends StatelessWidget {
     required this.palette,
     required this.colors,
     required this.text,
+    required this.hostReady,
     required this.package,
     required this.status,
     required this.busy,
@@ -1335,6 +1427,7 @@ class _WorkshopModTile extends StatelessWidget {
   final AppPalette palette;
   final AppColors colors;
   final TextTheme text;
+  final bool hostReady;
   final InstalledFunctionPackage package;
   final ({bool ready, String? issue})? status;
   final bool busy;
@@ -1349,6 +1442,8 @@ class _WorkshopModTile extends StatelessWidget {
         issue ??
         (!package.enabled
             ? '已停用'
+            : !hostReady
+            ? '启动时将自动加载'
             : isReady
             ? '已就绪'
             : '正在等待功能就绪');
@@ -1356,6 +1451,8 @@ class _WorkshopModTile extends StatelessWidget {
         ? palette.danger
         : !package.enabled
         ? colors.contentMuted
+        : !hostReady
+        ? palette.accent
         : isReady
         ? palette.success
         : palette.warning;
