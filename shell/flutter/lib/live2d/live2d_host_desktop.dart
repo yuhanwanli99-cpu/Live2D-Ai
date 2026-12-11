@@ -86,6 +86,19 @@ Future<void> waitForDesktopStageStopped() async {
   }
 }
 
+/// 新挂载的窗口要读到原生纹理首帧，才算从桌宠接管成功。
+Future<void> waitForDesktopStageStarted() async {
+  final elapsed = Stopwatch()..start();
+  while (elapsed.elapsed < const Duration(seconds: 8)) {
+    final diagnostics = stageRenderDiagnostics.value;
+    final pixelCount =
+        (diagnostics?.read('width') ?? 0) * (diagnostics?.read('height') ?? 0);
+    if (pixelCount > 0) return;
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+  }
+  throw StateError('主窗口尚未收到模型画面');
+}
+
 /// 桌面端现在**支持**渲染面（只不过协议从 iframe postMessage 换成二进制帧）。
 const bool live2dHostSupported = true;
 

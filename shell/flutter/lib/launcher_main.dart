@@ -19,7 +19,8 @@ import 'launcher/function_packages.dart';
 import 'launcher/launcher_io.dart';
 import 'launcher/launcher_view.dart';
 import 'launcher/local_mods_store.dart';
-import 'live2d/live2d_host_desktop.dart' show waitForDesktopStageStopped;
+import 'live2d/live2d_host_desktop.dart'
+    show waitForDesktopStageStarted, waitForDesktopStageStopped;
 import 'api/diagnostics_api.dart';
 import 'design/theme_id.dart';
 import 'settings/settings_sections.dart';
@@ -412,6 +413,7 @@ class _DesktopStartupState extends State<DesktopStartup> {
     if (current.phase != LauncherPhase.ready || current.port == null) return;
     final petMode = mode == LauncherLaunchMode.deskPetOnly;
     final previousApp = _app;
+    var previousPetReady = false;
     final installer = _controller.createFunctionPackageInstaller();
     setState(() {
       _switchingMode = true;
@@ -446,13 +448,41 @@ class _DesktopStartupState extends State<DesktopStartup> {
           setState(() => _petError = '桌宠已显示，Windows 未将它切到前台');
         }
       } else {
+        if (widget.controller == null && installer != null) {
+          previousPetReady =
+              (await installer.runtimeStatus())['desk-pet']?.ready == true;
+        }
         await _prepareMainStage(installer);
         if (openSession && mounted && !_closing) {
           await _mountSession(initialSection);
+          if (previousPetReady) await waitForDesktopStageStarted();
         }
       }
       if (mounted && !_closing) setState(() => _launchMode = mode);
     } catch (error) {
+      String? recoveryIssue;
+      if (previousPetReady && installer != null && mounted && !_closing) {
+        try {
+          if (_app != null) {
+            setState(() => _app = null);
+            await WidgetsBinding.instance.endOfFrame;
+            await waitForDesktopStageStopped().timeout(
+              const Duration(seconds: 4),
+            );
+          }
+          await _releaseMainStage();
+          await installer.waitForStageStopped();
+          if ((await installer.runtimeStatus())['desk-pet']?.ready != true) {
+            await installer.retry('desk-pet');
+          }
+          await installer.revealDeskPet();
+          if (mounted && !_closing) {
+            setState(() => _launchMode = LauncherLaunchMode.deskPetOnly);
+          }
+        } catch (recoveryError) {
+          recoveryIssue = '，恢复桌宠失败：$recoveryError';
+        }
+      }
       if (previousApp != null && _app == null && mounted && !_closing) {
         try {
           await _prepareMainStage(installer);
@@ -462,7 +492,9 @@ class _DesktopStartupState extends State<DesktopStartup> {
         }
       }
       if (mounted && !_closing) {
-        final message = petMode ? '桌宠切换失败：$error' : '主窗口切换失败：$error';
+        final message = petMode
+            ? '桌宠切换失败：$error'
+            : '主窗口切换失败：$error${recoveryIssue ?? ''}';
         setState(() {
           if (petMode) {
             _petError = message;
