@@ -11,7 +11,7 @@
 //! 环境变量、不进协议 2 状态面——逐字保持 M3 已验行为。
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -50,6 +50,7 @@ pub struct Protocol2Host {
     /// hello 门限（生产 5s；单测可缩短以验失败路径）。
     pub hello_timeout: Duration,
     pub function_timeout: Duration,
+    pub main_stage_lock: Option<PathBuf>,
 }
 
 impl Protocol2Host {
@@ -61,6 +62,7 @@ impl Protocol2Host {
             ready_timeout: DEFAULT_READY_TIMEOUT,
             hello_timeout: DEFAULT_HELLO_TIMEOUT,
             function_timeout: Duration::from_secs(32),
+            main_stage_lock: None,
         }
     }
 }
@@ -137,6 +139,25 @@ pub fn reconcile_protocol(
         if running_ids().iter().any(|id| id == &row.id) {
             continue;
         }
+        let _appearance = if row.id == "desk-pet" {
+            match host
+                .main_stage_lock
+                .as_deref()
+                .map(|path| crate::local_mods::lock_file(path, Duration::ZERO))
+                .transpose()
+            {
+                Ok(lock) => lock,
+                Err(error) => {
+                    failed.push((
+                        row.id.clone(),
+                        format!("主舞台正在使用或无法核对状态，请从主窗口切换到桌宠：{error}"),
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let preflight = preflight_model(row, host);
         if let Err(ref message) = preflight {
             host.runtime

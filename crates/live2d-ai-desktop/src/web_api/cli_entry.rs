@@ -57,6 +57,25 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
     // 配置文件路径：复用 supervisor 装配时的逻辑（cwd 查找，缺失则默认）。
     let config_path = config_path_for_web();
     println!("web: 配置文件路径 {config_path}");
+    let mods_path = match crate::local_mods::manifest_path(&config_path) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("[error] 无法确定 mods.json 的路径：{error}");
+            return EXIT_ERROR;
+        }
+    };
+    let lock_wait = std::env::var(super::restart::RESTART_WAIT_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(2_000);
+    let _mods_owner =
+        match crate::local_mods::lock_manifest(&mods_path, Duration::from_millis(lock_wait)) {
+            Ok(lock) => lock,
+            Err(error) => {
+                eprintln!("[error] 无法锁定 mods.json：{error}");
+                return EXIT_ENVIRONMENT;
+            }
+        };
 
     // **`.env` 路径锚定（0.7.0 P1.4 收口）**：配置可能来自 exe 目录 / HOME /
     // APPDATA，而 `.env` 以前按 cwd 找——启动读、界面写、watcher 监视三处会
@@ -243,7 +262,15 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
     if supervisor_opt.is_none() {
         println!("web: 无 supervisor，HostChannels 走晚绑定（PATCH 动态装配后 Mod 能力自动补齐）");
     }
-    let registry = ModRegistry::new(crate::AVAILABLE_MOD_FACTORIES, &mods_manifest_for_web())
+    let manifest = match crate::local_mods::read_manifest(&mods_path) {
+        Ok(Some(manifest)) => manifest,
+        Ok(None) => default_mods_manifest(),
+        Err(error) => {
+            warn!("无法读取 mods.json，功能包保持停用：{error}");
+            default_mods_manifest()
+        }
+    };
+    let registry = ModRegistry::new(crate::AVAILABLE_MOD_FACTORIES, &manifest)
         .with_host_channels(web_host_channels(
             &ctx,
             &config_path,
@@ -251,7 +278,7 @@ pub fn run_web_mode(port: u16, dev_mode_cli: bool) -> u8 {
             &own_config_writer,
         ))
         // rc.4 M1：注入 manifest 路径，enable/disable/config 原子写回。
-        .with_manifest_path(mods_path_for_web());
+        .with_manifest_path(mods_path);
     let mut registry = registry;
     registry.start_all();
     println!(
@@ -730,16 +757,20 @@ pub(crate) fn build_web_supervisor(
                         crate::app_event::ConversationUiEvent::Synthesizing { epoch },
                     ) = &ev
                         && !output_for_emit.level().available
-                        && last_audio_error_epoch.swap(*epoch, std::sync::atomic::Ordering::Relaxed) != *epoch
+                        && last_audio_error_epoch.swap(*epoch, std::sync::atomic::Ordering::Relaxed)
+                            != *epoch
                     {
-                        let err = crate::app_event::AppEvent::Error(crate::app_event::AppErrorEvent {
-                            code: "audio_device_unavailable".into(),
-                            stage: "audio".into(),
-                            message: "Windows 无法播放声音，文字回复已保留。请检查音频输出设备。".into(),
-                            hint: None,
-                            epoch: *epoch,
-                            fatal: false,
-                        });
+                        let err =
+                            crate::app_event::AppEvent::Error(crate::app_event::AppErrorEvent {
+                                code: "audio_device_unavailable".into(),
+                                stage: "audio".into(),
+                                message:
+                                    "Windows 无法播放声音，文字回复已保留。请检查音频输出设备。"
+                                        .into(),
+                                hint: None,
+                                epoch: *epoch,
+                                fatal: false,
+                            });
                         if let Some(frame) = ws::app_event_to_ws_frame(&err) {
                             emit_bc.broadcast(&frame.to_string());
                         }
@@ -826,35 +857,6 @@ fn anchor_config_path(path: &std::path::Path) -> String {
         Ok(dir) => dir.join(path).display().to_string(),
         Err(_) => path.display().to_string(),
     }
-}
-
-/// Mod manifest：`<config_dir>/mods.json`（0.4.0 rc.1 起配置目录没有时用 exe
-/// 目录那份兜底）；**不存在时回落到内建缺省**。
-///
-/// 格式：`{"mods":{"<id>":{"enabled":bool,"config":{...}}}}`。路径 = `live2d-ai.toml`
-/// 同目录（web 模式下可能来自 cwd / exe 目录 / `~/.config/live2d-ai/`）。
-/// 文件存在且可解析 → **完全覆盖**内建缺省；文件不存在 → [`default_mods_manifest`]。
-fn mods_manifest_for_web() -> serde_json::Value {
-    let path = mods_path_for_web();
-    if let Some(v) = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-    {
-        return v;
-    }
-    default_mods_manifest()
-}
-
-/// `mods.json` 路径 = `live2d-ai.toml` 同目录（rc.4 M1 起也是**写回目标**；0.4.0 rc.1 起 exe 目录兜底）。
-pub fn mods_path_for_web() -> std::path::PathBuf {
-    let dir = std::path::Path::new(&config_path_for_web())
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    // 0.4.0 rc.1：配置目录没有 mods.json 时用 exe 目录那份兜底（读 / 写同一路径）。
-    let exe = std::env::current_exe().ok();
-    crate::host_layout::existing_mods_manifest(&dir, exe.as_deref())
-        .unwrap_or_else(|| dir.join("mods.json"))
 }
 
 /// 内建缺省 Mod manifest（`mods.json` 缺失时使用；M1 修复）。

@@ -148,6 +148,7 @@ mod hot_recall;
 #[cfg(test)]
 mod hot_recall_tests;
 mod hot_slot;
+mod local_mods;
 /// 0.3.12：工作目录 `mods/<目录名>/mod.toml` 的**只读清单预检**。
 ///
 /// 只读校验、不执行 entry / program、不把文件夹写进 `AVAILABLE_MOD_FACTORIES`。
@@ -179,6 +180,19 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_ENVIRONMENT: u8 = 3;
 
 fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().is_some_and(|arg| arg == "--local-mods") {
+        return match local_mods::run(&argv[1..]) {
+            Ok(result) => {
+                println!("{result}");
+                ExitCode::from(EXIT_OK)
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(EXIT_ERROR)
+            }
+        };
+    }
     // 0.4.7 rc.1（W8）：Windows 双击崩溃时不要只剩黑窗一闪。panic hook 只装在
     // 本进程上（测试二进制不经过 main）；非 Windows 是 no-op。
     failure_dialog::install_panic_hook();
@@ -193,7 +207,6 @@ fn main() -> ExitCode {
     }
 
     // 参数解析失败时区分 --help（用法输出到 stdout，退出码 0）。
-    let argv: Vec<String> = std::env::args().skip(1).collect();
     let command = match cli::parse_args(&argv) {
         Ok(command) => command,
         Err(e) if e.message == "__help__" => {

@@ -176,10 +176,11 @@ void main() {
         readLibrarySource('lib/main.dart'),
       );
       expect(
-        mainSrc.contains("isInstalledAndEnabled('desk-pet')") &&
-            mainSrc.contains('onSwitchToDeskPet: _deskPetEnabled ? _switchToDeskPet : null'),
+        mainSrc.contains('onSwitchToDeskPet: widget.onSwitchToDeskPet') &&
+            readLibrarySource('lib/launcher_main.dart')
+                .contains('onSwitchToDeskPet: _retryPet'),
         isTrue,
-        reason: '角标那颗按钮的回调必须真的接到 _switchToDeskPet（否则是装饰）',
+        reason: '会话角标使用启动器的模式切换操作，桌宠停用时也能启动',
       );
       expect(
         mainSrc.contains('stageCorner: StageCornerControls('),

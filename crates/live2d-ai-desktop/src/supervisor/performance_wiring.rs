@@ -35,7 +35,7 @@ use live2d_ai_runtime::motion_rate::MotionRate;
 use live2d_ai_runtime::performance::{PerformanceRuntime, RuleFallback, rules};
 use live2d_ai_runtime::settings::PerformanceSettings;
 
-/// `mods.json` 路径 = `live2d-ai.toml` 同目录（与 `cli_entry::mods_path_for_web` 同口径）。
+/// `mods.json` 优先放在 `live2d-ai.toml` 同目录。
 pub fn mods_manifest_path(config_path: &str) -> PathBuf {
     Path::new(config_path)
         .parent()

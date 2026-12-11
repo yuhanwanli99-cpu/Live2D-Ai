@@ -65,21 +65,6 @@ extension _ShellAdminWiring on _ShellRootState {
     _refresh();
   }
 
-  Future<void> _refreshInstalledMods() async {
-    if (_readingModStatus) return;
-    _readingModStatus = true;
-    try {
-      final enabled = await _modsApi.isInstalledAndEnabled('desk-pet');
-      if (!mounted || enabled == _deskPetEnabled) return;
-      _deskPetEnabled = enabled;
-      _refresh();
-    } on ApiException {
-      // 连接短暂断开时保留最近一次状态。
-    } finally {
-      _readingModStatus = false;
-    }
-  }
-
   Future<void> _loadAdmin() async {
     _adminLoading = true;
     _adminError = null;
@@ -366,6 +351,10 @@ extension _ShellAdminWiring on _ShellRootState {
   }
 
   Future<void> _toggleMod(String id, bool enabled) async {
+    if (id == 'desk-pet' && enabled && widget.onSwitchToDeskPet != null) {
+      await widget.onSwitchToDeskPet!();
+      return;
+    }
     _busyId = id;
     _refresh();
     try {

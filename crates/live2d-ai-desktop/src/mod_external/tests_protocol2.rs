@@ -143,10 +143,7 @@ fn launch_env_maps_all_six_context_variables() {
     assert_eq!(get(env::INSTANCE), Some("7"));
 }
 
-/// 清单协议串不在支持范围：spawn **之前**拒绝，failed 原因 = incompatible_message。
-///
-/// 这条守的是「协议不兼容独立复验」（DESIGN 验收要点 3）：失败必须出现在
-/// failed[].reason 里且可读，而不是冒出一个看不懂的进程启动错误。
+/// 清单协议串不在支持范围时，扫描直接展示拒绝原因。
 #[test]
 fn unsupported_protocol_is_rejected_before_spawn() {
     let _serial = serial();
@@ -161,16 +158,15 @@ fn unsupported_protocol_is_rejected_before_spawn() {
         .unwrap();
     let rows = scan(&root.join("mods"), &[]);
     let row = rows.iter().find(|row| row.id == "future-tool").unwrap();
-    assert!(row.selectable, "{:?}", row.reason);
+    assert!(!row.selectable, "{:?}", row.reason);
+    let reason = row.reason.as_deref().unwrap();
+    assert!(reason.contains("协议不兼容"), "{reason}");
+    assert!(reason.contains("\"3\""), "{reason}");
     let host = Protocol2Host::new(RuntimeRegistry::new(), 18080);
     let (started, stopped, failed) = reconcile_protocol(&rows, &["future-tool".to_string()], &host);
     assert!(started.is_empty(), "协议 3 不得进入 started：{started:?}");
     assert!(stopped.is_empty(), "{stopped:?}");
-    assert_eq!(failed.len(), 1, "{failed:?}");
-    let (id, reason) = &failed[0];
-    assert_eq!(id, "future-tool");
-    assert!(reason.contains("协议不兼容"), "{reason}");
-    assert!(reason.contains("\"3\""), "{reason}");
+    assert!(failed.is_empty(), "{failed:?}");
     assert!(!running_ids().iter().any(|id| id == "future-tool"));
     let _ = fs::remove_dir_all(&root);
 }

@@ -33,8 +33,12 @@ pub(super) fn reconcile_discovered(
     let mut report = ctx
         .folder_processes
         .reconcile(&desired_spawns(rows, selected));
-    let protocol_host =
+    let mut protocol_host =
         crate::mod_external::Protocol2Host::new(Arc::clone(&ctx.mod_runtime), ctx.security.port);
+    protocol_host.main_stage_lock = std::path::Path::new(&ctx.status_ctx.config_path)
+        .parent()
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("main-stage.lock"));
     let (started, stopped, failed) =
         crate::mod_external::reconcile_protocol(rows, selected, &protocol_host);
     report.started.extend(started);

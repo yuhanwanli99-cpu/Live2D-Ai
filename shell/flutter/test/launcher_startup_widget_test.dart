@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:live2d_ai_shell/launcher/controller.dart';
 import 'package:live2d_ai_shell/launcher/function_packages.dart';
@@ -232,12 +233,131 @@ void main() {
     expect(processes.startCount, 1);
     expect(find.text('开始对话'), findsOneWidget);
   });
+
+  testWidgets('离线保存失败保留原开关，且显示实际失败原因', (tester) async {
+    final store = _MemoryLocalModsStore()..failure = '测试 mods.json 无法写入';
+    await tester.pumpWidget(
+      DesktopStartup(
+        port: 18080,
+        controller: controller,
+        localModsStore: store,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final toggle = find.byType(Switch).first;
+    expect(tester.widget<Switch>(toggle).value, isTrue);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(toggle).value, isTrue);
+    expect(find.textContaining('测试 mods.json 无法写入'), findsOneWidget);
+    expect(find.textContaining('已设为启动时停用'), findsNothing);
+  });
+
+  testWidgets('已运行时切换到主窗口先停桌宠，切回桌宠时确认窗口已显示', (tester) async {
+    var enabled = true;
+    var ready = true;
+    var reveals = 0;
+    final stopped = Completer<void>();
+    controller = LauncherController(
+      processes: processes,
+      ready: FakeReady()..ok = true,
+      occupants: FakeOccupant(),
+      store: MemoryInstanceStore(),
+      locator: FakeLocator(),
+      functionPackageInstaller: (port) => _Packages(
+        port,
+        () => false,
+        isReady: () => ready,
+        isEnabled: () => enabled,
+        onToggle: (value) {
+          enabled = value;
+          ready = value;
+        },
+        onStopped: () => stopped.future,
+        onRetry: () {
+          enabled = true;
+          ready = true;
+        },
+        onReveal: () {
+          reveals++;
+          return false;
+        },
+      ),
+    );
+    await open(tester);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.textContaining('纯桌宠模式'), findsOneWidget);
+    await tester.tap(find.text('主窗口'));
+    await tester.pump();
+    expect(enabled, isFalse);
+    expect(find.textContaining('纯桌宠模式'), findsOneWidget);
+    stopped.complete();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('主窗口模式'), findsOneWidget);
+
+    await tester.tap(find.text('纯桌宠'));
+    await tester.pumpAndSettle();
+    expect(ready, isTrue);
+    expect(reveals, 1);
+    expect(find.textContaining('桌宠已显示，Windows 未将它切到前台'), findsOneWidget);
+  });
+
+  for (final width in [360.0, 480.0, 800.0]) {
+    testWidgets('启动器 $width 宽与 150% 文本缩放下可访问四页', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = Size(width, 780);
+      tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await tester.pumpWidget(
+        DesktopStartup(
+          port: 18080,
+          controller: controller,
+          localModsStore: _MemoryLocalModsStore(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final menu = find.byWidgetPredicate(
+        (widget) => widget is IconButton && widget.tooltip == '打开启动器导航',
+      );
+      final compact = menu.evaluate().isNotEmpty;
+      expect(compact, isTrue);
+      if (compact) {
+        final node = tester.widget<IconButton>(menu).focusNode!;
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pump();
+        expect(node.hasFocus, isTrue);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(find.byType(Drawer), findsOneWidget);
+        await tester.tap(find.text('Mod 管理').last);
+        await tester.pumpAndSettle();
+        expect(node.hasFocus, isTrue);
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await tester.pumpAndSettle();
+        expect(find.byType(Drawer), findsOneWidget);
+        await tester.tap(find.text('扩展安装').last);
+        await tester.pumpAndSettle();
+      }
+      for (final page in ['运行与日志', '启动台', 'Mod 管理', '扩展安装']) {
+        if (compact) {
+          await tester.tap(menu);
+          await tester.pumpAndSettle();
+        }
+        await tester.tap(find.text(page).last);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      }
+    });
+  }
 }
 
 class _MemoryLocalModsStore extends LocalModsStore {
   _MemoryLocalModsStore() : super('memory');
 
   final Map<String, bool> enabled = {'desk-pet': true};
+  String? failure;
 
   @override
   Future<List<InstalledFunctionPackage>> listInstalled() async => [
@@ -252,24 +372,38 @@ class _MemoryLocalModsStore extends LocalModsStore {
 
   @override
   Future<void> setEnabled(String modId, bool value) async {
+    if (failure case final error?) throw StateError(error);
     enabled[modId] = value;
   }
 }
 
 class _Packages extends FunctionPackageInstaller {
-  _Packages(int port, this.fails, {this.isReady})
-    : super(port: port, baseDir: 'test');
+  _Packages(
+    int port,
+    this.fails, {
+    this.isReady,
+    this.isEnabled,
+    this.onToggle,
+    this.onStopped,
+    this.onRetry,
+    this.onReveal,
+  }) : super(port: port, baseDir: 'test');
 
   final bool Function() fails;
   final bool Function()? isReady;
+  final bool Function()? isEnabled;
+  final void Function(bool)? onToggle;
+  final Future<void> Function()? onStopped;
+  final void Function()? onRetry;
+  final bool Function()? onReveal;
 
   @override
-  Future<List<InstalledFunctionPackage>> listInstalled() async => const [
+  Future<List<InstalledFunctionPackage>> listInstalled() async => [
     InstalledFunctionPackage(
       id: 'desk-pet',
       name: '桌宠',
       version: '1',
-      enabled: true,
+      enabled: isEnabled?.call() ?? true,
       selectable: true,
     ),
   ];
@@ -282,7 +416,22 @@ class _Packages extends FunctionPackageInstaller {
   @override
   Future<void> retry(String id, {String? model}) async {
     if (fails()) throw StateError('测试：模型文件缺失');
+    onRetry?.call();
   }
+
+  @override
+  Future<void> setEnabled(InstalledFunctionPackage package, bool value) async {
+    onToggle?.call(value);
+  }
+
+  @override
+  Future<void> waitForDeskPetStopped() async => onStopped?.call();
+
+  @override
+  Future<void> waitForStageStopped() async {}
+
+  @override
+  Future<bool> revealDeskPet() async => onReveal?.call() ?? true;
 }
 
 class _CloseProcesses extends FakeProcesses {

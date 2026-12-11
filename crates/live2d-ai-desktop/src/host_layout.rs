@@ -214,13 +214,6 @@ pub fn existing_config_path(cwd: Option<&Path>, exe: Option<&Path>) -> Option<Pa
         .find(|path| path.is_file())
 }
 
-/// 配置目录 / exe 目录里第一个**存在**的 `mods.json`；都没有 → `None`（写配置目录）。
-pub fn existing_mods_manifest(config_dir: &Path, exe: Option<&Path>) -> Option<PathBuf> {
-    mods_manifest_candidates(config_dir, exe)
-        .into_iter()
-        .find(|path| path.is_file())
-}
-
 /// 生产入口：从**进程环境**取 cwd / current_exe，再调 [`mods_scan_roots`]。
 ///
 /// 本模块唯一读进程环境的地方（其余函数保持纯）；调用点因此不必各自重复

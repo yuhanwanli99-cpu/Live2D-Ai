@@ -19,6 +19,7 @@ import 'launcher/function_packages.dart';
 import 'launcher/launcher_io.dart';
 import 'launcher/launcher_view.dart';
 import 'launcher/local_mods_store.dart';
+import 'live2d/live2d_host_desktop.dart' show waitForDesktopStageStopped;
 import 'api/diagnostics_api.dart';
 import 'design/theme_id.dart';
 import 'settings/settings_sections.dart';
@@ -115,6 +116,7 @@ class _DesktopStartupState extends State<DesktopStartup> {
   bool _starting = false;
   bool _reading = false;
   bool _retryingPet = false;
+  bool _switchingMode = false;
   LauncherLaunchMode _launchMode = LauncherLaunchMode.mainWindow;
   String? _error;
   String? _modError;
@@ -124,6 +126,7 @@ class _DesktopStartupState extends State<DesktopStartup> {
   bool _recovering = false;
   bool _closing = false;
   Live2DShellApp? _app;
+  RandomAccessFile? _mainStageLock;
   Timer? _poll;
   AppLifecycleListener? _lifecycle;
   Map<String, Object?> _hostStatus = const {};
@@ -157,12 +160,9 @@ class _DesktopStartupState extends State<DesktopStartup> {
 
   LocalModsStore? _resolveLocalModsStore() {
     if (widget.localModsStore != null) return widget.localModsStore;
-    final String? dir = chooseConfigDir(
-      exePath: _controller.snapshot.exePath ?? Platform.resolvedExecutable,
-      env: Platform.environment,
-      writable: directoryIsWritable,
-    );
-    return dir == null ? null : LocalModsStore(dir);
+    if (widget.controller != null) return null;
+    final exe = SiblingHostLocator().findExeSync();
+    return exe == null ? null : LocalModsStore(exe);
   }
 
   Future<void> _loadOfflineMods() async {
@@ -176,8 +176,8 @@ class _DesktopStartupState extends State<DesktopStartup> {
           _runtime = const {};
         });
       }
-    } catch (_) {
-      // 读不到本地 mods.json 时保持空列表即可。
+    } catch (error) {
+      if (mounted) setState(() => _modError = '读取本地功能包失败：$error');
     }
   }
 
@@ -186,13 +186,20 @@ class _DesktopStartupState extends State<DesktopStartup> {
     bool enabled,
   ) async {
     final LocalModsStore? store = _resolveLocalModsStore();
-    if (store == null) return;
-    try {
-      await store.setEnabled(package.id, enabled);
-      await _loadOfflineMods();
-      if (mounted) setState(() => _modError = null);
-    } catch (error) {
-      if (mounted) setState(() => _modError = '保存 Mod 开关失败：$error');
+    if (store == null) throw StateError('找不到本机宿主和 mods.json');
+    await store.setEnabled(package.id, enabled);
+    final list = await store.listInstalled();
+    if (!list.any(
+      (item) =>
+          item.id == package.id && item.selectable && item.enabled == enabled,
+    )) {
+      throw StateError('${store.hostExe}：${package.id} 开关回读不一致');
+    }
+    if (mounted && _controller.snapshot.phase != LauncherPhase.ready) {
+      setState(() {
+        _packages = list;
+        _modError = null;
+      });
     }
   }
 
@@ -239,26 +246,23 @@ class _DesktopStartupState extends State<DesktopStartup> {
   void dispose() {
     _poll?.cancel();
     _lifecycle?.dispose();
+    unawaited(_releaseMainStage());
     super.dispose();
   }
 
   Future<void> _setLaunchMode(LauncherLaunchMode mode) async {
-    setState(() => _launchMode = mode);
-    if (_controller.snapshot.phase != LauncherPhase.ready) {
-      final LocalModsStore? store = _resolveLocalModsStore();
-      if (store != null) {
-        try {
-          await store.setEnabled(
-            'desk-pet',
-            mode == LauncherLaunchMode.deskPetOnly,
-          );
-          await _loadOfflineMods();
-        } catch (_) {}
-      }
+    if (_starting || _switchingMode || _closing) return;
+    if (_controller.snapshot.phase == LauncherPhase.ready) {
+      await _changeMode(mode);
+    } else {
+      setState(() => _launchMode = mode);
     }
   }
 
   Future<void> _start({bool openSessionWhenReady = false}) async {
+    if (_starting || _switchingMode || _closing) return;
+    final open = widget.directSession || openSessionWhenReady;
+    final mode = open ? LauncherLaunchMode.mainWindow : _launchMode;
     setState(() {
       _starting = true;
       _error = null;
@@ -267,15 +271,17 @@ class _DesktopStartupState extends State<DesktopStartup> {
       _recovering = false;
     });
     try {
-      if (!widget.autoStart) {
-        final LocalModsStore? store = _resolveLocalModsStore();
-        if (store != null) {
-          try {
-            await store.setEnabled(
-              'desk-pet',
-              _launchMode == LauncherLaunchMode.deskPetOnly,
-            );
-          } catch (_) {}
+      final store = _resolveLocalModsStore();
+      if (store != null && mode == LauncherLaunchMode.mainWindow) {
+        await _controller.refresh();
+        if (_closing || !mounted) return;
+        if (_controller.snapshot.phase == LauncherPhase.idle) {
+          final packages = await store.listInstalled();
+          if (packages.any(
+            (item) => item.id == 'desk-pet' && item.enabled && item.selectable,
+          )) {
+            await store.setEnabled('desk-pet', false);
+          }
         }
       }
       await _controller.start();
@@ -285,9 +291,10 @@ class _DesktopStartupState extends State<DesktopStartup> {
         if (mounted) setState(() => _error = current.message);
         return;
       }
-      if (widget.directSession || openSessionWhenReady) {
-        await _openSession();
-      } else {
+      if (open || mode == LauncherLaunchMode.deskPetOnly) {
+        await _changeMode(mode, openSession: open);
+      }
+      if (_app == null) {
         _ensurePolling();
         await _readStatus();
       }
@@ -313,7 +320,8 @@ class _DesktopStartupState extends State<DesktopStartup> {
   }
 
   Future<void> _readStatus() async {
-    if (!mounted || _closing || _reading || _app != null) return;
+    if (!mounted || _closing || _reading || _switchingMode || _app != null)
+      return;
     _reading = true;
     try {
       if (_recovering) {
@@ -363,6 +371,11 @@ class _DesktopStartupState extends State<DesktopStartup> {
         setState(() {
           _packages = results[0] as List<InstalledFunctionPackage>;
           _runtime = results[1] as Map<String, ({bool ready, String? issue})>;
+          if (!_starting && !_switchingMode) {
+            _launchMode = _runtime['desk-pet']?.ready == true
+                ? LauncherLaunchMode.deskPetOnly
+                : LauncherLaunchMode.mainWindow;
+          }
           _modError = null;
         });
       } catch (error) {
@@ -379,26 +392,145 @@ class _DesktopStartupState extends State<DesktopStartup> {
     }
   }
 
-  Future<void> _retryPet({String? model}) async {
+  Future<void> _retryPet({String? model}) =>
+      _changeMode(LauncherLaunchMode.deskPetOnly, model: model);
+
+  Future<void> _openSession([SettingsSection? initialSection]) => _changeMode(
+    LauncherLaunchMode.mainWindow,
+    openSession: true,
+    initialSection: initialSection,
+  );
+
+  Future<void> _changeMode(
+    LauncherLaunchMode mode, {
+    bool openSession = false,
+    SettingsSection? initialSection,
+    String? model,
+  }) async {
+    if (_switchingMode || _closing || !mounted) return;
+    final current = _controller.snapshot;
+    if (current.phase != LauncherPhase.ready || current.port == null) return;
+    final petMode = mode == LauncherLaunchMode.deskPetOnly;
+    final previousApp = _app;
     final installer = _controller.createFunctionPackageInstaller();
-    if (_retryingPet || installer == null) {
-      installer?.close();
-      return;
-    }
-    setState(() => _retryingPet = true);
+    setState(() {
+      _switchingMode = true;
+      _retryingPet = petMode;
+      _petError = null;
+      _error = null;
+    });
     try {
-      await installer.retry('desk-pet', model: model);
-      if (mounted) setState(() => _petError = null);
+      if (petMode) {
+        if (installer == null) throw StateError('桌宠管理当前不可用');
+        if (previousApp != null) {
+          setState(() => _app = null);
+          await WidgetsBinding.instance.endOfFrame;
+          await waitForDesktopStageStopped().timeout(
+            const Duration(seconds: 4),
+          );
+          await _releaseMainStage();
+        }
+        if (_closing || !mounted) return;
+        await installer.waitForStageStopped();
+        if (_closing || !mounted) return;
+        final packages = await installer.listInstalled();
+        if (!packages.any((pkg) => pkg.id == 'desk-pet' && pkg.selectable)) {
+          throw StateError('桌宠未安装或不可用，请在功能包页检查');
+        }
+        if (model != null ||
+            (await installer.runtimeStatus())['desk-pet']?.ready != true) {
+          await installer.retry('desk-pet', model: model);
+        }
+        final focused = await installer.revealDeskPet();
+        if (mounted && !focused) {
+          setState(() => _petError = '桌宠已显示，Windows 未将它切到前台');
+        }
+      } else {
+        await _prepareMainStage(installer);
+        if (openSession && mounted && !_closing) {
+          await _mountSession(initialSection);
+        }
+      }
+      if (mounted && !_closing) setState(() => _launchMode = mode);
     } catch (error) {
-      if (mounted) setState(() => _petError = '桌宠启动失败：$error');
+      if (previousApp != null && _app == null && mounted && !_closing) {
+        try {
+          await _prepareMainStage(installer);
+          if (mounted && !_closing) setState(() => _app = previousApp);
+        } catch (_) {
+          // 无法确认桌宠已停止，保留启动器作为恢复入口。
+        }
+      }
+      if (mounted && !_closing) {
+        final message = petMode ? '桌宠切换失败：$error' : '主窗口切换失败：$error';
+        setState(() {
+          if (petMode) {
+            _petError = message;
+          } else {
+            _error = message;
+          }
+        });
+        if (_app != null) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _sessionMessenger.currentState?.showSnackBar(
+              SnackBar(content: Text(message)),
+            );
+          });
+        }
+      }
     } finally {
-      installer.close();
-      if (mounted) setState(() => _retryingPet = false);
-      await _readStatus();
+      if (_app == null) await _releaseMainStage();
+      installer?.close();
+      if (mounted && !_closing) {
+        setState(() {
+          _switchingMode = false;
+          _retryingPet = false;
+        });
+        if (_app == null) {
+          _ensurePolling();
+          await _readStatus();
+        }
+      }
     }
   }
 
-  Future<void> _openSession([SettingsSection? initialSection]) async {
+  Future<void> _prepareMainStage(FunctionPackageInstaller? installer) async {
+    if (widget.controller == null && _mainStageLock == null) {
+      final status = await _fetchHostStatus(_controller.snapshot.port!);
+      final config = status['config_path'];
+      final dir = config is String && File(config).isAbsolute
+          ? File(config).parent.path
+          : null;
+      if (dir == null) throw StateError('宿主未返回主舞台配置目录');
+      final file = File('$dir${Platform.pathSeparator}main-stage.lock');
+      final handle = await file.open(mode: FileMode.append);
+      try {
+        await handle.lock(FileLock.exclusive, 0, 1);
+      } catch (_) {
+        await handle.close();
+        throw StateError('${file.path}：另一窗口正在使用舞台或正在打开桌宠');
+      }
+      _mainStageLock = handle;
+    }
+    if (installer == null) return;
+    for (final pkg in await installer.listInstalled()) {
+      if (pkg.id == 'desk-pet' && pkg.enabled) {
+        await installer.setEnabled(pkg, false);
+        break;
+      }
+    }
+    await installer.waitForDeskPetStopped();
+  }
+
+  Future<void> _releaseMainStage() async {
+    final handle = _mainStageLock;
+    _mainStageLock = null;
+    await handle?.close();
+  }
+
+  final _sessionMessenger = GlobalKey<ScaffoldMessengerState>();
+
+  Future<void> _mountSession(SettingsSection? initialSection) async {
     final current = _controller.snapshot;
     final config = _hostStatus['config_path'];
     final configDirectory =
@@ -420,8 +552,9 @@ class _DesktopStartupState extends State<DesktopStartup> {
     } catch (_) {
       sessions = ChatSessionStore.empty()..markArchiveUnreadable();
     }
-    if (!mounted) return;
+    if (!mounted || _closing) return;
     _poll?.cancel();
+    _poll = null;
     setState(() {
       _app = Live2DShellApp(
         host: Uri.http('127.0.0.1:${current.port}'),
@@ -429,6 +562,8 @@ class _DesktopStartupState extends State<DesktopStartup> {
         archive: archive,
         sessions: sessions,
         initialSection: initialSection,
+        messengerKey: _sessionMessenger,
+        onSwitchToDeskPet: _retryPet,
       );
     });
   }

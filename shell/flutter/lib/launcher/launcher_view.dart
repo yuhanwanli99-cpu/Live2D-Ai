@@ -93,8 +93,17 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
   String? _workshopNotice;
   String? _workshopError;
   bool _workshopBusy = false;
+  final _scaffold = GlobalKey<ScaffoldState>();
+  final _navigationFocus = FocusNode();
+
+  @override
+  void dispose() {
+    _navigationFocus.dispose();
+    super.dispose();
+  }
 
   void _switchPage(_PclPage page) {
+    _scaffold.currentState?.closeDrawer();
     setState(() => _page = page);
     if (page == _PclPage.install || page == _PclPage.mods) {
       _refreshBundled();
@@ -156,6 +165,8 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
                 '${package.name} 已${enabled ? '设为启动时启用' : '设为启动时停用'}';
           });
         }
+      } catch (error) {
+        if (mounted) setState(() => _workshopError = '保存功能包开关失败：$error');
       } finally {
         if (mounted) setState(() => _workshopBusy = false);
       }
@@ -220,14 +231,14 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
         }
       });
 
-  Future<void> _installAllBundled() =>
-      _runWorkshop((FunctionPackageInstaller installer) async {
-        final FunctionPackageInstallResult result = await installer
-            .installAll();
-        if (mounted) {
-          setState(() => _workshopNotice = result.message);
-        }
-      });
+  Future<void> _installAllBundled() => _runWorkshop((
+    FunctionPackageInstaller installer,
+  ) async {
+    final FunctionPackageInstallResult result = await installer.installAll();
+    if (mounted) {
+      setState(() => _workshopNotice = result.message);
+    }
+  });
 
   String _manifestLabel(String dir) {
     final FunctionPackageInstaller? installer = widget.createInstaller();
@@ -280,16 +291,80 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
         ? palette.danger
         : colors.contentMuted;
 
-    final Widget sidebar = _PclSidebar(
+    final Widget actions = Padding(
+      padding: const EdgeInsets.all(Space.s3),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          if (!widget.starting && !widget.recovering) ...<Widget>[
+            _LaunchModeSelector(
+              palette: palette,
+              colors: colors,
+              text: text,
+              mode: widget.launchMode,
+              onChanged: widget.onLaunchModeChanged,
+            ),
+            const SizedBox(height: Space.s2),
+          ],
+          if (ready) ...<Widget>[
+            FilledButton(
+              onPressed: widget.onOpenSession,
+              child: const Text('开始对话'),
+            ),
+            const SizedBox(height: Space.s2),
+            OutlinedButton(
+              onPressed: () => _switchPage(_PclPage.mods),
+              child: const Text('管理功能包'),
+            ),
+          ] else if (!widget.starting &&
+              !widget.recovering &&
+              widget.snapshot.phase == LauncherPhase.idle) ...<Widget>[
+            FilledButton(
+              onPressed: widget.launchMode == LauncherLaunchMode.mainWindow
+                  ? widget.onStartAndOpenSession
+                  : widget.onStart,
+              child: Text(
+                widget.launchMode == LauncherLaunchMode.mainWindow
+                    ? '启动并开始对话'
+                    : '启动纯桌宠模式',
+              ),
+            ),
+            const SizedBox(height: Space.s2),
+            OutlinedButton(
+              onPressed: widget.onStart,
+              child: const Text('仅启动宿主'),
+            ),
+          ] else if (!widget.starting) ...<Widget>[
+            FilledButton(onPressed: widget.onStart, child: const Text('重试')),
+          ],
+          const SizedBox(height: Space.s2),
+          Row(
+            children: <Widget>[
+              if (ready || widget.recovering)
+                Expanded(
+                  child: TextButton(
+                    onPressed: widget.onStopHost,
+                    child: const Text('停止宿主'),
+                  ),
+                ),
+              Expanded(
+                child: TextButton(
+                  onPressed: widget.onShowLogs,
+                  child: const Text('打开日志目录'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+
+    Widget sidebar({Widget? footer}) => _PclSidebar(
       palette: palette,
       colors: colors,
       text: text,
       page: _page,
-      phase: widget.snapshot.phase,
-      ready: ready,
       starting: widget.starting,
-      recovering: widget.recovering,
-      launchMode: widget.launchMode,
       statusColor: statusColor,
       hostTitle: widget.starting
           ? '正在连接本地宿主…'
@@ -301,15 +376,10 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
           ? '$readyCount/${enabled.length}'
           : '${enabled.length}/${widget.packages.length}',
       onSelectPage: _switchPage,
-      onLaunchModeChanged: widget.onLaunchModeChanged,
-      onStartAndOpenSession: widget.onStartAndOpenSession,
-      onStartHostOnly: widget.onStart,
-      onOpenSession: widget.onOpenSession,
-      onStopHost: widget.onStopHost,
-      onShowLogs: widget.onShowLogs,
+      actions: footer,
     );
 
-    final Widget content = _PclContentStage(
+    Widget content({Widget? topActions}) => _PclContentStage(
       palette: palette,
       colors: colors,
       text: text,
@@ -353,64 +423,84 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
         if (dir != null) unawaited(_installDirectory(dir, enable: enable));
       },
       onInstallAll: () => unawaited(_installAllBundled()),
+      topActions: topActions,
       onRefreshWorkshop: () => _runWorkshop((_) async {}),
     );
 
-    return Scaffold(
-      body: DecoratedBox(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: <Color>[palette.surface, palette.stage],
-          ),
-        ),
-        child: Stack(
-          children: <Widget>[
-            Positioned.fill(
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: RadialGradient(
-                      center: const Alignment(0.75, -0.75),
-                      radius: 1.15,
-                      colors: <Color>[
-                        palette.accent.withValues(alpha: 0.13),
-                        palette.stage.withValues(alpha: 0.0),
-                      ],
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final wide =
+            Breakpoints.sizeClassOf(constraints.maxWidth) != SizeClass.compact;
+        return Scaffold(
+          key: _scaffold,
+          drawer: wide
+              ? null
+              : Drawer(
+                  child: SafeArea(child: FocusTraversalGroup(child: sidebar())),
+                ),
+          onDrawerChanged: (open) {
+            if (!open && !wide && mounted) _navigationFocus.requestFocus();
+          },
+          body: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: <Color>[palette.surface, palette.stage],
+              ),
+            ),
+            child: Stack(
+              children: <Widget>[
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: RadialGradient(
+                          center: const Alignment(0.75, -0.75),
+                          radius: 1.15,
+                          colors: <Color>[
+                            palette.accent.withValues(alpha: 0.13),
+                            palette.stage.withValues(alpha: 0.0),
+                          ],
+                        ),
+                      ),
                     ),
                   ),
                 ),
-              ),
+                SafeArea(
+                  child: wide
+                      ? Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: <Widget>[
+                            SizedBox(
+                              width: 280,
+                              child: sidebar(footer: actions),
+                            ),
+                            Expanded(child: content()),
+                          ],
+                        )
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              child: IconButton(
+                                focusNode: _navigationFocus,
+                                tooltip: '打开启动器导航',
+                                icon: const Icon(Icons.menu),
+                                onPressed: () =>
+                                    _scaffold.currentState?.openDrawer(),
+                              ),
+                            ),
+                            Expanded(child: content(topActions: actions)),
+                          ],
+                        ),
+                ),
+              ],
             ),
-            SafeArea(
-              child: LayoutBuilder(
-                builder: (BuildContext context, BoxConstraints constraints) {
-                  final bool wide =
-                      Breakpoints.sizeClassOf(constraints.maxWidth) !=
-                      SizeClass.compact;
-                  if (wide) {
-                    return Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        SizedBox(width: 280, child: sidebar),
-                        Expanded(child: content),
-                      ],
-                    );
-                  }
-                  return Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      SizedBox(width: 244, child: sidebar),
-                      Expanded(child: content),
-                    ],
-                  );
-                },
-              ),
-            ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 }
@@ -421,44 +511,26 @@ class _PclSidebar extends StatelessWidget {
     required this.colors,
     required this.text,
     required this.page,
-    required this.phase,
-    required this.ready,
     required this.starting,
-    required this.recovering,
-    required this.launchMode,
     required this.statusColor,
     required this.hostTitle,
     required this.hostSubtitle,
     required this.modBadge,
     required this.onSelectPage,
-    required this.onLaunchModeChanged,
-    required this.onStartAndOpenSession,
-    required this.onStartHostOnly,
-    required this.onOpenSession,
-    required this.onStopHost,
-    required this.onShowLogs,
+    this.actions,
   });
 
   final AppPalette palette;
   final AppColors colors;
   final TextTheme text;
   final _PclPage page;
-  final LauncherPhase phase;
-  final bool ready;
   final bool starting;
-  final bool recovering;
-  final LauncherLaunchMode launchMode;
   final Color statusColor;
   final String hostTitle;
   final String hostSubtitle;
   final String modBadge;
   final ValueChanged<_PclPage> onSelectPage;
-  final ValueChanged<LauncherLaunchMode> onLaunchModeChanged;
-  final VoidCallback onStartAndOpenSession;
-  final VoidCallback onStartHostOnly;
-  final VoidCallback onOpenSession;
-  final VoidCallback onStopHost;
-  final VoidCallback onShowLogs;
+  final Widget? actions;
 
   @override
   Widget build(BuildContext context) {
@@ -588,77 +660,7 @@ class _PclSidebar extends StatelessWidget {
               ],
             ),
           ),
-          const Divider(height: 1),
-          Padding(
-            padding: const EdgeInsets.all(Space.s3),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                if (!ready && !starting && !recovering) ...<Widget>[
-                  _LaunchModeSelector(
-                    palette: palette,
-                    colors: colors,
-                    text: text,
-                    mode: launchMode,
-                    onChanged: onLaunchModeChanged,
-                  ),
-                  const SizedBox(height: Space.s2),
-                ],
-                if (ready) ...<Widget>[
-                  FilledButton(
-                    onPressed: onOpenSession,
-                    child: const Text('开始对话'),
-                  ),
-                  const SizedBox(height: Space.s2),
-                  OutlinedButton(
-                    onPressed: () => onSelectPage(_PclPage.mods),
-                    child: const Text('管理功能包'),
-                  ),
-                ] else if (!starting &&
-                    !recovering &&
-                    phase == LauncherPhase.idle) ...<Widget>[
-                  FilledButton(
-                    onPressed: launchMode == LauncherLaunchMode.mainWindow
-                        ? onStartAndOpenSession
-                        : onStartHostOnly,
-                    child: Text(
-                      launchMode == LauncherLaunchMode.mainWindow
-                          ? '启动并开始对话'
-                          : '启动纯桌宠模式',
-                    ),
-                  ),
-                  const SizedBox(height: Space.s2),
-                  OutlinedButton(
-                    onPressed: onStartHostOnly,
-                    child: const Text('仅启动宿主'),
-                  ),
-                ] else if (!starting) ...<Widget>[
-                  FilledButton(
-                    onPressed: onStartHostOnly,
-                    child: const Text('重试'),
-                  ),
-                ],
-                const SizedBox(height: Space.s2),
-                Row(
-                  children: <Widget>[
-                    if (ready || recovering)
-                      Expanded(
-                        child: TextButton(
-                          onPressed: onStopHost,
-                          child: const Text('停止宿主'),
-                        ),
-                      ),
-                    Expanded(
-                      child: TextButton(
-                        onPressed: onShowLogs,
-                        child: const Text('打开日志目录'),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
+          if (actions != null) ...[const Divider(height: 1), actions!],
         ],
       ),
     );
@@ -881,6 +883,7 @@ class _PclContentStage extends StatelessWidget {
     required this.onInstallSelected,
     required this.onInstallAll,
     required this.onRefreshWorkshop,
+    this.topActions,
   });
 
   final AppPalette palette;
@@ -925,6 +928,7 @@ class _PclContentStage extends StatelessWidget {
   final ValueChanged<bool> onInstallSelected;
   final VoidCallback onInstallAll;
   final VoidCallback onRefreshWorkshop;
+  final Widget? topActions;
 
   @override
   Widget build(BuildContext context) {
@@ -974,6 +978,17 @@ class _PclContentStage extends StatelessWidget {
           const SizedBox(height: Space.s3),
         ],
         if (page == _PclPage.launch) ...<Widget>[
+          if (topActions != null) topActions!,
+          if ((workshopError ?? workshopNotice) case final String message?) ...[
+            _AlertBanner(
+              palette: palette,
+              colors: colors,
+              text: text,
+              message: message,
+              isError: workshopError != null,
+            ),
+            const SizedBox(height: Space.s3),
+          ],
           _ModeHintBanner(
             palette: palette,
             colors: colors,
@@ -992,7 +1007,7 @@ class _PclContentStage extends StatelessWidget {
               onSelectModel: onSelectModel,
             ),
           ],
-          if (ready && pet != null && !petReady) ...<Widget>[
+          if (ready && pet != null) ...<Widget>[
             const SizedBox(height: Space.s3),
             Wrap(
               spacing: Space.s2,
@@ -1000,7 +1015,13 @@ class _PclContentStage extends StatelessWidget {
               children: <Widget>[
                 OutlinedButton(
                   onPressed: retryingPet ? null : onRetryPet,
-                  child: Text(!pet!.enabled ? '打开桌宠' : '重试桌宠'),
+                  child: Text(
+                    petReady
+                        ? '显示桌宠'
+                        : !pet!.enabled
+                        ? '打开桌宠'
+                        : '重试桌宠',
+                  ),
                 ),
                 if (stageModelForPet != null)
                   OutlinedButton(
@@ -1169,11 +1190,8 @@ class _AppIconBadge extends StatelessWidget {
         width: size,
         height: size,
         fit: BoxFit.cover,
-        errorBuilder: (BuildContext _, Object _, StackTrace? _) => Icon(
-          Icons.auto_awesome,
-          color: palette.accent,
-          size: size * 0.48,
-        ),
+        errorBuilder: (BuildContext _, Object _, StackTrace? _) =>
+            Icon(Icons.auto_awesome, color: palette.accent, size: size * 0.48),
       ),
     );
   }
@@ -1661,6 +1679,47 @@ class _ModRowTile extends StatelessWidget {
         ? palette.success
         : palette.warning;
 
+    final actions = Wrap(
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        if (onUninstall != null)
+          TextButton(
+            onPressed: busy ? null : onUninstall,
+            child: const Text('卸载'),
+          ),
+        Switch(
+          value: package.enabled,
+          onChanged:
+              !busy && (package.selectable || (hostReady && package.enabled))
+              ? onToggle
+              : null,
+        ),
+      ],
+    );
+    final info = Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(_iconForMod(package.id), color: statusColor, size: 18),
+        const SizedBox(width: Space.s3),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                package.name.isEmpty ? package.id : package.name,
+                style: text.labelLarge,
+              ),
+              Text(
+                subtitle,
+                style: text.bodySmall?.copyWith(
+                  color: issue != null ? palette.danger : colors.contentMuted,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
     return Padding(
       padding: const EdgeInsets.only(top: Space.s2),
       child: Container(
@@ -1675,41 +1734,22 @@ class _ModRowTile extends StatelessWidget {
             color: issue != null ? palette.dangerBorder : palette.line,
           ),
         ),
-        child: Row(
-          children: <Widget>[
-            Icon(_iconForMod(package.id), color: statusColor, size: 18),
-            const SizedBox(width: Space.s3),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text(
-                    package.name.isEmpty ? package.id : package.name,
-                    style: text.labelLarge,
-                  ),
-                  Text(
-                    subtitle,
-                    style: text.bodySmall?.copyWith(
-                      color: issue != null
-                          ? palette.danger
-                          : colors.contentMuted,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            if (onUninstall != null)
-              TextButton(
-                onPressed: busy ? null : onUninstall,
-                child: const Text('卸载'),
-              ),
-            Switch(
-              value: package.enabled,
-              onChanged: !busy && (package.selectable || package.enabled)
-                  ? onToggle
-                  : null,
-            ),
-          ],
+        child: LayoutBuilder(
+          builder: (context, constraints) =>
+              Breakpoints.sizeClassOf(constraints.maxWidth) == SizeClass.compact
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    info,
+                    Align(alignment: Alignment.centerRight, child: actions),
+                  ],
+                )
+              : Row(
+                  children: [
+                    Expanded(child: info),
+                    actions,
+                  ],
+                ),
         ),
       ),
     );

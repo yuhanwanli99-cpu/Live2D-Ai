@@ -136,8 +136,6 @@ part 'app/shell_app_root.dart';
 part 'app/shell_lifecycle_wiring.dart';
 part 'app/shell_draft_wiring.dart';
 
-
-
 /// 应用根：Material 3 主题 + **本地显示偏好的持有者**。
 ///
 /// # 为什么偏好住在根、而不是住在 `ShellRoot`
@@ -460,11 +458,6 @@ class _ShellRootState extends State<ShellRoot> {
   /// 取不到就是 `false`：dev 分区多显示一项的风险，远小于「开发模式下少东西」。
   bool _devMode = false;
 
-  /// 已切到桌宠：整棵外壳（含 `/render` iframe）离树，避免两只皮套同时跑。
-  bool _deskPetEnabled = false;
-  Timer? _modStatusTimer;
-  bool _readingModStatus = false;
-
   /// 标记外壳需要重建（等价于 `setState(() {})`）。
   ///
   /// **为什么要有这一层**：`setState` 是 `State` 的 `@protected` 成员，只有
@@ -779,7 +772,7 @@ class _ShellRootState extends State<ShellRoot> {
           stageCorner: StageCornerControls(
             onZoom: (String dir) => unawaited(_zoom(dir)),
             scaleFromAck: _stageScaleFromAck,
-            onSwitchToDeskPet: _deskPetEnabled ? _switchToDeskPet : null,
+            onSwitchToDeskPet: widget.onSwitchToDeskPet,
           ),
           // ── P6：无障碍 ──
           modelName: _modelName,

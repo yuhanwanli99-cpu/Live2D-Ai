@@ -7,19 +7,17 @@
 use super::*;
 
 impl ModRegistry {
-    /// 读一份用于写回的根文档：**磁盘当前内容**（读不到 / 坏 JSON 时退回
-    /// 构造时那份原始文档），并保证 `mods` 是对象。
+    /// 以当前磁盘内容为基底。只有确认文件不存在时采用初始清单。
     ///
     /// F-0013-01 / F-0644-01：以磁盘为基底、只覆写本进程拥有的 id——用户按
     /// 文档手写的「当前不存在的 Mod id」与其它顶层键必须在写回后原样保留。
-    fn manifest_root_for_write(&self) -> serde_json::Value {
-        let mut root = self
-            .manifest_path
-            .as_deref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .filter(serde_json::Value::is_object)
-            .unwrap_or_else(|| self.raw_manifest.clone());
+    fn manifest_root_for_write(&self) -> Result<serde_json::Value, ModError> {
+        let on_disk = match self.manifest_path.as_deref() {
+            Some(path) => crate::local_mods::read_manifest(path)
+                .map_err(|error| persist_failed(&format!("读取失败：{error}")))?,
+            None => None,
+        };
+        let mut root = on_disk.unwrap_or_else(|| self.raw_manifest.clone());
         if !root.is_object() {
             root = serde_json::Value::Object(serde_json::Map::new());
         }
@@ -33,7 +31,7 @@ impl ModRegistry {
                 serde_json::Value::Object(serde_json::Map::new()),
             );
         }
-        root
+        Ok(root)
     }
 
     /// 原子写回一份根文档（tmp + fdatasync + rename，与 `live2d-ai.toml` 同一条
@@ -42,13 +40,6 @@ impl ModRegistry {
         let Some(path) = self.manifest_path.as_deref() else {
             return Ok(());
         };
-        let text = match serde_json::to_string_pretty(root) {
-            Ok(text) => text,
-            Err(err) => {
-                tracing::error!(target: "mod", "mods.json 序列化失败: {err}");
-                return Err(persist_failed(&format!("序列化失败：{err}")));
-            }
-        };
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
             && let Err(err) = std::fs::create_dir_all(parent)
@@ -56,20 +47,8 @@ impl ModRegistry {
             tracing::error!(target: "mod", path = %path.display(), "mods.json 目录创建失败: {err}");
             return Err(persist_failed(&format!("目录创建失败：{err}")));
         }
-        match live2d_ai_runtime::settings::patch::plan_atomic_write(path, &text) {
-            Ok(tmp) => {
-                if let Err(err) = std::fs::rename(&tmp, path) {
-                    let _ = std::fs::remove_file(&tmp);
-                    tracing::error!(target: "mod", path = %path.display(), "mods.json rename 失败: {err}");
-                    return Err(persist_failed(&format!("rename 失败：{err}")));
-                }
-            }
-            Err(err) => {
-                tracing::error!(target: "mod", path = %path.display(), "mods.json 写盘失败: {err}");
-                return Err(persist_failed(&format!("写盘失败：{err}")));
-            }
-        }
-        Ok(())
+        crate::local_mods::replace_manifest(path, root)
+            .map_err(|error| persist_failed(&format!("写盘失败：{error}")))
     }
 
     /// 原子写回 `mods.json`（rc.4 M1）。
@@ -110,7 +89,7 @@ impl ModRegistry {
         if self.manifest_path.is_none() {
             return Ok(());
         }
-        let mut root = self.manifest_root_for_write();
+        let mut root = self.manifest_root_for_write()?;
         let mods = root
             .get_mut("mods")
             .and_then(serde_json::Value::as_object_mut)
@@ -156,7 +135,7 @@ impl ModRegistry {
         if self.manifest_path.is_none() {
             return Ok(());
         }
-        let mut root = self.manifest_root_for_write();
+        let mut root = self.manifest_root_for_write()?;
         let mods = root["mods"].as_object_mut().expect("刚刚保证是对象");
         let Some(slot) = mods.get_mut(id).and_then(serde_json::Value::as_object_mut) else {
             return Ok(());
@@ -189,7 +168,7 @@ impl ModRegistry {
         if ids.is_empty() || self.manifest_path.is_none() {
             return Ok(0);
         }
-        let mut root = self.manifest_root_for_write();
+        let mut root = self.manifest_root_for_write()?;
         let mods = root
             .get_mut("mods")
             .and_then(serde_json::Value::as_object_mut)
@@ -250,7 +229,7 @@ impl ModRegistry {
         if self.manifest_path.is_none() {
             return Ok(());
         }
-        let mut root = self.manifest_root_for_write();
+        let mut root = self.manifest_root_for_write()?;
         let mods = root
             .get_mut("mods")
             .and_then(serde_json::Value::as_object_mut)

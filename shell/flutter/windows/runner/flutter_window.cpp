@@ -1,6 +1,7 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <string_view>
 
 #include <flutter/standard_method_codec.h>
 
@@ -32,13 +33,13 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "live2d_ai/window",
       &flutter::StandardMethodCodec::GetInstance());
   window_channel_->SetMethodCallHandler([](const auto& call, auto result) {
-    if (call.method_name() != "activateProcessWindow" || !call.arguments()) {
+    if (call.method_name() != "revealDeskPet" || !call.arguments()) {
       result->NotImplemented();
       return;
     }
     const auto* pid = std::get_if<int32_t>(call.arguments());
     if (!pid || *pid <= 0) {
-      result->Success(flutter::EncodableValue(false));
+      result->Error("bad_pid", "Missing desk pet process ID");
       return;
     }
     struct WindowSearch { DWORD pid; HWND found; } search{static_cast<DWORD>(*pid), nullptr};
@@ -46,13 +47,23 @@ bool FlutterWindow::OnCreate() {
       auto& search = *reinterpret_cast<WindowSearch*>(data);
       DWORD owner = 0;
       GetWindowThreadProcessId(hwnd, &owner);
-      if (owner != search.pid || !IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER)) return TRUE;
+      if (owner != search.pid) return TRUE;
+      wchar_t name[64]{};
+      if (!GetClassNameW(hwnd, name, _countof(name)) ||
+          std::wstring_view(name) != L"live2d-ai-desk-pet") return TRUE;
       search.found = hwnd;
       return FALSE;
     }, reinterpret_cast<LPARAM>(&search));
-    if (search.found && IsIconic(search.found)) ShowWindow(search.found, SW_RESTORE);
-    result->Success(flutter::EncodableValue(
-        search.found && SetForegroundWindow(search.found) != FALSE));
+    DWORD_PTR reply = 0;
+    const bool visible = search.found &&
+        SendMessageTimeoutW(search.found, WM_APP + 43, 0, 0,
+                            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 750, &reply) &&
+        reply == 1 && IsWindowVisible(search.found) && !IsIconic(search.found);
+    const bool focused = visible && SetForegroundWindow(search.found) != FALSE;
+    result->Success(flutter::EncodableValue(flutter::EncodableMap{
+        {flutter::EncodableValue("visible"), flutter::EncodableValue(visible)},
+        {flutter::EncodableValue("focused"), flutter::EncodableValue(focused)},
+    }));
   });
   stage_texture_ = std::make_unique<StageTexture>(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());

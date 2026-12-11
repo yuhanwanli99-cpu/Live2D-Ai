@@ -64,6 +64,28 @@ import '../ui/theme.dart';
 import 'live2d_transport.dart';
 import 'stage_render_diagnostics.dart';
 
+final Set<Future<void>> _pendingStageOperations = {};
+
+void _trackStageOperation(Future<void> operation) {
+  _pendingStageOperations.add(operation);
+  unawaited(
+    operation.then<void>(
+      (_) => _pendingStageOperations.remove(operation),
+      onError: (Object error, StackTrace stack) {
+        _pendingStageOperations.remove(operation);
+        debugPrint('释放主舞台资源失败：$error');
+      },
+    ),
+  );
+}
+
+/// 调用方先卸载舞台，再等待帧流及原生纹理停止。
+Future<void> waitForDesktopStageStopped() async {
+  while (_pendingStageOperations.isNotEmpty) {
+    await Future.wait(_pendingStageOperations.toList());
+  }
+}
+
 /// 桌面端现在**支持**渲染面（只不过协议从 iframe postMessage 换成二进制帧）。
 const bool live2dHostSupported = true;
 
@@ -575,10 +597,12 @@ class DesktopTextTransport implements Live2DTransport {
   }
 
   Future<int?> readTargetFps() async {
-    final response = await _client.get(base.resolve('/api/v1/render/state'))
+    final response = await _client
+        .get(base.resolve('/api/v1/render/state'))
         .timeout(const Duration(seconds: 2));
     if (response.statusCode != 200) return null;
-    return (jsonDecode(response.body) as Map<String, dynamic>)['target_fps'] as int?;
+    return (jsonDecode(response.body) as Map<String, dynamic>)['target_fps']
+        as int?;
   }
 
   Future<void> _send(String raw) async {
@@ -769,7 +793,9 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
       uri: Uri.parse('ws://127.0.0.1:$port$desktopFramePath'),
       measurePresentedFps: _native || !widget.showFrameDiagnostics,
       onTransport: widget.onTransport,
-      onSurface: _native ? (name) => unawaited(_openTexture(name)) : null,
+      onSurface: _native
+          ? (name) => _trackStageOperation(_openTexture(name))
+          : null,
       onNativeTransportEvent: _native ? _onNativeTransport : null,
     );
   }
@@ -861,7 +887,10 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
   }
 
   void _scheduleResize() {
-    if (_logicalSize.isEmpty || _sendingViewport || _resizeTimer?.isActive == true) return;
+    if (_logicalSize.isEmpty ||
+        _sendingViewport ||
+        _resizeTimer?.isActive == true)
+      return;
     _resizeTimer = Timer(const Duration(milliseconds: 16), () async {
       final transport = _link?.transport;
       if (!mounted || transport == null || transport.isClosed) return;
@@ -929,8 +958,10 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
       unawaited(_owned?.dispose());
       _disposeTexture();
       _attach();
-    } else if (_native && (oldWidget.scale != widget.scale ||
-        oldWidget.offset != widget.offset || oldWidget.targetFps != widget.targetFps)) {
+    } else if (_native &&
+        (oldWidget.scale != widget.scale ||
+            oldWidget.offset != widget.offset ||
+            oldWidget.targetFps != widget.targetFps)) {
       _scheduleResize();
     }
   }
@@ -938,7 +969,7 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
   @override
   void dispose() {
     _link?.state.removeListener(_onStateChanged);
-    unawaited(_owned?.dispose());
+    if (_owned case final owned?) _trackStageOperation(owned.dispose());
     _owned = null;
     _link = null;
     _disposeTexture();
@@ -953,7 +984,7 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
     final id = _textureId;
     _textureId = null;
     if (id != null) {
-      unawaited(_texture.invokeMethod<void>('close', id));
+      _trackStageOperation(_texture.invokeMethod<void>('close', id));
       stageRenderDiagnostics.value = null;
     }
   }
@@ -967,10 +998,9 @@ class _DesktopFrameSurfaceState extends State<DesktopFrameSurface> {
           _updateViewport(constraints.biggest, dpr);
           final id = _textureId;
           if (id == null || _hideTexture) return const SizedBox.expand();
-          return SizedBox.expand(child: Texture(
-            textureId: id,
-            filterQuality: FilterQuality.low,
-          ));
+          return SizedBox.expand(
+            child: Texture(textureId: id, filterQuality: FilterQuality.low),
+          );
         },
       );
     }

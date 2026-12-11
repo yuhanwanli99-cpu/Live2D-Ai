@@ -7,12 +7,16 @@ class Live2DShellApp extends StatefulWidget {
     required this.archive,
     required this.sessions,
     this.initialSection,
+    this.onSwitchToDeskPet,
+    this.messengerKey,
     super.key,
   });
 
   final Uri host;
   final String configDirectory;
   final SettingsSection? initialSection;
+  final Future<void> Function()? onSwitchToDeskPet;
+  final GlobalKey<ScaffoldMessengerState>? messengerKey;
   final SessionHistoryFile archive;
   final ChatSessionStore sessions;
 
@@ -94,17 +98,18 @@ class _Live2DShellAppState extends State<Live2DShellApp> {
   Future<BackgroundHydration> _hydrateSafely(
     BackgroundStore store,
     DisplayPrefs prefs,
-  ) => hydrateBackgrounds(
-    prefs,
-    store,
-    // 剪枝的保留集要读**此刻**的偏好：窗口里刚导入的那一项的字节
-    // 绝不能被当成孤儿真删掉（F-0013-1 的另一半）。
-    liveKeptIds: () => _imageIdsIn(_prefs),
-  ).timeout(
-    _hydrateTimeout,
-    // 超时 = 这次水合**什么都没算出来**：不动背景域，更不覆盖任何字段。
-    onTimeout: () => const BackgroundHydration(),
-  );
+  ) =>
+      hydrateBackgrounds(
+        prefs,
+        store,
+        // 剪枝的保留集要读**此刻**的偏好：窗口里刚导入的那一项的字节
+        // 绝不能被当成孤儿真删掉（F-0013-1 的另一半）。
+        liveKeptIds: () => _imageIdsIn(_prefs),
+      ).timeout(
+        _hydrateTimeout,
+        // 超时 = 这次水合**什么都没算出来**：不动背景域，更不覆盖任何字段。
+        onTimeout: () => const BackgroundHydration(),
+      );
 
   /// 偏好里所有**图片**项的 id（水合剪枝的保留集用它）。
   Set<String> _imageIdsIn(DisplayPrefs prefs) => <String>{
@@ -125,6 +130,7 @@ class _Live2DShellAppState extends State<Live2DShellApp> {
 
   @override
   Widget build(BuildContext context) => MaterialApp(
+    scaffoldMessengerKey: widget.messengerKey,
     title: 'Live2D Ai',
     debugShowCheckedModeBanner: false,
     // 外观：配色（AppThemeId）+ 界面透明。描边与圆角是固定值。
@@ -143,6 +149,7 @@ class _Live2DShellAppState extends State<Live2DShellApp> {
       store: _store,
       backgroundHydrating: _backgroundHydrating,
       onPrefsChanged: _update,
+      onSwitchToDeskPet: widget.onSwitchToDeskPet,
     ),
   );
 }
@@ -159,6 +166,7 @@ class ShellRoot extends StatefulWidget {
     required this.backgroundHydrating,
     required this.onPrefsChanged,
     this.initialSection,
+    this.onSwitchToDeskPet,
     super.key,
   });
 
@@ -166,6 +174,7 @@ class ShellRoot extends StatefulWidget {
   final Uri host;
   final String configDirectory;
   final SettingsSection? initialSection;
+  final Future<void> Function()? onSwitchToDeskPet;
   final SessionHistoryFile archive;
   final ChatSessionStore sessions;
   final DisplayPrefs prefs;

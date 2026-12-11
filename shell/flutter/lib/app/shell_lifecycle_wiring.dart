@@ -6,8 +6,11 @@ extension _ShellLifecycleWiring on _ShellRootState {
     // 值不进任何字段——回调里解析成一次性下发清单，立即应用后即丢。
     _hostClient = LocalHostClient(widget.host);
     final base = widget.host.origin;
-    _api = ApiClient(base: base, client: _hostClient,
-        onSessionBaseline: _onSessionBaselineDelivered);
+    _api = ApiClient(
+      base: base,
+      client: _hostClient,
+      onSessionBaseline: _onSessionBaselineDelivered,
+    );
     _modelsApi = ModelsApi(base: base, client: _hostClient);
     _envApi = EnvApi(base: base, client: _hostClient);
     _modsApi = ModsApi(base: base, client: _hostClient);
@@ -32,8 +35,10 @@ extension _ShellLifecycleWiring on _ShellRootState {
     // builder 只在「有东西重建」时跑，而拖动滑条恰好**只改草稿**；
     // 监听器与「保存 / 放弃 / 重新加载」共用同一条路（那三条都会 notify）。
     _settings.addListener(_onActionScalesModelContextChanged);
-    _ws = WsClient(url: widget.host.replace(scheme: 'ws', path: '/ws/state').toString(),
-        origin: base);
+    _ws = WsClient(
+      url: widget.host.replace(scheme: 'ws', path: '/ws/state').toString(),
+      origin: base,
+    );
     _audio = AudioPlayer(widget.host, _hostClient)..start();
     // 静音与音量是纯本机输出设置（不经渲染面）：**默认出声**。
     _audio.muted = widget.prefs.muted;
@@ -74,7 +79,9 @@ extension _ShellLifecycleWiring on _ShellRootState {
 
     _stageClockSubscription = _audio.stageClock.listen((sample) {
       DirectorObserverFeed.instance.pushStageClock(
-        seg: sample.seg, posMs: sample.posMs, playing: sample.playing,
+        seg: sample.seg,
+        posMs: sample.posMs,
+        playing: sample.playing,
       );
     });
 
@@ -104,10 +111,6 @@ extension _ShellLifecycleWiring on _ShellRootState {
 
     _ws.connect();
     unawaited(_loadAppStatus());
-    unawaited(_refreshInstalledMods());
-    _modStatusTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      unawaited(_refreshInstalledMods());
-    });
     // 启动就取一次 voice-input 的启停：主界面「听」按钮旁要能**先**给红字
     // （而不是等用户说完才由 403 回来说）。
   }
@@ -156,13 +159,13 @@ extension _ShellLifecycleWiring on _ShellRootState {
     syncSlideshow(
       widget.prefs,
       restoreSelection:
-          oldWidget.prefs.startupBackgroundId != widget.prefs.startupBackgroundId,
+          oldWidget.prefs.startupBackgroundId !=
+          widget.prefs.startupBackgroundId,
     );
   }
 
   void _disposeShell() {
     _disposeDraftProbe();
-    _modStatusTimer?.cancel();
     unawaited(_statusSubscription?.cancel());
     unawaited(_eventSubscription?.cancel());
     unawaited(_stageClockSubscription?.cancel());
@@ -187,26 +190,5 @@ extension _ShellLifecycleWiring on _ShellRootState {
     _audio.dispose();
     _api.dispose();
     _input.dispose();
-  }
-}
-
-extension _ShellDeskPetSwitch on _ShellRootState {
-  Future<void> _switchToDeskPet() async {
-    bool focused = false;
-    try {
-      final pid = await _modsApi.runningWindowProcess('desk-pet');
-      if (pid != null) {
-        focused = await const MethodChannel('live2d_ai/window')
-                .invokeMethod<bool>('activateProcessWindow', pid) ??
-            false;
-      }
-    } catch (_) {
-      // 下面统一显示能采取的下一步。
-    }
-    if (!focused && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('桌宠窗口还没打开，请在扩展设置检查桌宠运行状态。'),
-      ));
-    }
   }
 }

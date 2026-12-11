@@ -312,6 +312,9 @@ fn validate(
             Some(value) if !value.is_empty() => value.to_string(),
             _ => return Err("schema 2 需要非空字符串 `protocol`".to_string()),
         };
+        if !live2d_ai_mod_protocol::supports(&protocol) {
+            return Err(live2d_ai_mod_protocol::incompatible_message(&protocol));
+        }
         let depends = match doc.top.get("depends") {
             None => Vec::new(),
             Some(toml_lite::Value::Str(raw)) => parse_depends(raw)?,

@@ -17,6 +17,7 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
 /// 发布包里的功能包目录名（与启动器 exe 同级）。
@@ -234,32 +235,92 @@ class FunctionPackageInstaller {
   /// 调用失败由界面显示，避免将连接错误误报为空列表。
   Future<List<InstalledFunctionPackage>> listInstalled() => _discover();
 
-  Future<Map<String, ({bool ready, String? issue})>> runtimeStatus() async {
+  Future<List<Map>> _runtimeRows() async {
     final response = await client
         .get(Uri.http('127.0.0.1:$port', '/api/v1/mods/runtime'))
         .timeout(const Duration(seconds: 3));
     if (response.statusCode != 200) throw _apiErrorFrom(response);
     final data = jsonDecode(utf8.decode(response.bodyBytes));
-    final rows = data['mods'] as List;
+    return (data['mods'] as List).whereType<Map>().toList();
+  }
+
+  Future<Map<String, ({bool ready, String? issue})>> runtimeStatus() async {
+    final rows = await _runtimeRows();
     return {
-      for (final row in rows.whereType<Map>())
+      for (final row in rows)
         if (row['id'] is String)
           row['id'] as String: (
-            ready: row['function_ready'] == true && row['handshake'] == 'ready' &&
+            ready:
+                row['function_ready'] == true &&
+                row['handshake'] == 'ready' &&
                 row['closed'] != true,
             issue: row['last_error'] as String?,
           ),
     };
   }
 
+  Future<void> waitForDeskPetStopped() async {
+    final elapsed = Stopwatch()..start();
+    do {
+      if (!(await _runtimeRows()).any(
+        (row) =>
+            row['id'] == 'desk-pet' &&
+            row['pid'] is int &&
+            (row['pid'] as int) > 0 &&
+            row['closed'] != true,
+      ))
+        return;
+      await Future<void>.delayed(const Duration(microseconds: 100000));
+    } while (elapsed.elapsed < const Duration(seconds: 5));
+    throw StateError('桌宠仍在运行，请停止桌宠后再打开主窗口');
+  }
+
+  Future<void> waitForStageStopped() async {
+    final elapsed = Stopwatch()..start();
+    do {
+      final reply = await client
+          .get(Uri.http('127.0.0.1:$port', '/api/v1/render/state'))
+          .timeout(const Duration(seconds: 2));
+      if (reply.statusCode != 200) throw _apiErrorFrom(reply);
+      final state = jsonDecode(utf8.decode(reply.bodyBytes));
+      if (state is Map && state['subscribers'] == 0) return;
+      await Future<void>.delayed(const Duration(microseconds: 100000));
+    } while (elapsed.elapsed < const Duration(seconds: 4));
+    throw StateError('主舞台仍有画面连接，请关闭其他主窗口后重试');
+  }
+
+  /// 窗口显示与 Windows 授权聚焦分别回报。
+  Future<bool> revealDeskPet() async {
+    final elapsed = Stopwatch()..start();
+    do {
+      for (final row in await _runtimeRows()) {
+        if (row['id'] != 'desk-pet' || row['closed'] == true) continue;
+        if (row['last_error'] case final String error when error.isNotEmpty) {
+          throw StateError(error);
+        }
+        if (row['function_ready'] != true || row['handshake'] != 'ready')
+          continue;
+        final reply = await const MethodChannel('live2d_ai/window')
+            .invokeMapMethod<String, bool>('revealDeskPet', row['pid']);
+        if (reply?['visible'] == true) return reply?['focused'] == true;
+      }
+      await Future<void>.delayed(const Duration(microseconds: 100000));
+    } while (elapsed.elapsed < const Duration(seconds: 5));
+    throw StateError('桌宠角色窗尚未显示，请检查模型或重试');
+  }
+
   Future<void> retry(String id, {String? model}) async {
     if (model != null) {
       final origin = 'http://127.0.0.1:$port';
-      final response = await client.post(
-        Uri.parse('$origin/api/v1/mods/${Uri.encodeComponent(id)}/config'),
-        headers: {'Origin': origin, 'Content-Type': 'application/json'},
-        body: jsonEncode({'config': {'skin': model}}),
-      ).timeout(_selectionTimeout);
+      final response = await client
+          .post(
+            Uri.parse('$origin/api/v1/mods/${Uri.encodeComponent(id)}/config'),
+            headers: {'Origin': origin, 'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'config': {'skin': model},
+            }),
+          )
+          .timeout(_selectionTimeout);
       if (response.statusCode != 200) throw _apiErrorFrom(response);
       final result = jsonDecode(utf8.decode(response.bodyBytes));
       if (result['enabled'] == true) {
