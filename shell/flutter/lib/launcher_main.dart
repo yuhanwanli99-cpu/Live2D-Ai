@@ -18,8 +18,9 @@ import 'launcher/controller.dart';
 import 'launcher/function_packages.dart';
 import 'launcher/function_packages_dialog.dart';
 import 'launcher/launcher_io.dart';
+import 'launcher/launcher_view.dart';
 import 'api/diagnostics_api.dart';
-import 'design/tokens.dart';
+import 'design/theme_id.dart';
 import 'settings/settings_sections.dart';
 import 'chat/chat_session.dart';
 import 'launcher/phase.dart';
@@ -30,10 +31,7 @@ import 'ui/theme.dart';
 /// 句柄活着，语义树才不会被收回。让读屏和 Windows 自动化能看到界面控件。
 SemanticsHandle? _semanticsKeepAlive;
 
-final ThemeData _startupTheme = ThemeData(
-  fontFamily: kAppFontFamily,
-  fontFamilyFallback: kAppFontFamilyFallback,
-);
+final ThemeData _startupTheme = buildAppTheme(AppThemeId.blue);
 
 void main(List<String> args) {
   final WidgetsBinding binding = WidgetsFlutterBinding.ensureInitialized();
@@ -389,153 +387,34 @@ class _DesktopStartupState extends State<DesktopStartup> {
   Widget build(BuildContext context) =>
       _app ??
       MaterialApp(
-        title: 'Live2D Ai',
+        title: 'Live2D-Ai',
         debugShowCheckedModeBanner: false,
         theme: _startupTheme,
         home: Builder(
-          builder: (context) {
-            final current = _controller.snapshot;
-            final ready = current.phase == LauncherPhase.ready;
-            final enabled = _packages.where((package) => package.enabled);
-            final count = enabled
-                .where((package) => _runtime[package.id]?.ready == true)
-                .length;
-            final pet = _packages
-                .where((package) => package.id == 'desk-pet')
-                .firstOrNull;
-            final model = _hostStatus['active_model_url'] as String? ?? '';
-            final modelSegments = Uri.tryParse(model)?.pathSegments;
-            return Scaffold(
-              appBar: AppBar(title: const Text('Live2D Ai')),
-              body: Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 660),
-                  child: ListView(
-                    shrinkWrap: true,
-                    padding: const EdgeInsets.all(Space.s6),
-                    children: [
-                      if (_starting) const LinearProgressIndicator(),
-                      ListTile(
-                        leading: Icon(
-                          ready ? Icons.check_circle_outline : Icons.computer,
-                        ),
-                        title: Text(
-                          _starting ? '正在连接本地宿主…' : '宿主${current.phaseLabel}',
-                        ),
-                        subtitle: Text(
-                          current.port == null
-                              ? current.message
-                              : '127.0.0.1:${current.port}',
-                        ),
-                      ),
-                      if (_error case final error?)
-                        Card(
-                          child: Padding(
-                            padding: const EdgeInsets.all(Space.s4),
-                            child: SelectableText(error),
-                          ),
-                        ),
-                      if (ready) ...[
-                        ListTile(
-                          leading: const Icon(Icons.face_retouching_natural),
-                          title: const Text('舞台模型'),
-                          subtitle: Text(
-                            (_hostStatus['active_model_url'] as String? ?? '')
-                                    .isEmpty
-                                ? '尚未加载模型'
-                                : '${_hostStatus['active_model_id']}',
-                          ),
-                          trailing: TextButton(
-                            onPressed: () =>
-                                _openSession(SettingsSection.models),
-                            child: const Text('选择模型'),
-                          ),
-                        ),
-                        ListTile(
-                          title: Text('功能包 $count / ${enabled.length} 已就绪'),
-                        ),
-                        for (final package in _packages)
-                          ListTile(
-                            dense: true,
-                            title: Text(package.name),
-                            subtitle: Text(
-                              _runtime[package.id]?.issue ??
-                                  package.reason ??
-                                  (!package.enabled
-                                      ? '已停用'
-                                      : _runtime[package.id]?.ready == true
-                                      ? '已就绪'
-                                      : '正在等待功能就绪'),
-                            ),
-                          ),
-                      ],
-                      if (_modError case final error?) SelectableText(error),
-                      if (_petError case final error?)
-                        ListTile(
-                          title: SelectableText(error),
-                          trailing: IconButton(
-                            tooltip: '关闭桌宠错误提示',
-                            icon: const Icon(Icons.close),
-                            onPressed: () => setState(() => _petError = null),
-                          ),
-                        ),
-                      if (_logError case final error?) SelectableText(error),
-                      const SizedBox(height: 16),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          if (ready) ...[
-                            FilledButton(
-                              onPressed: _openSession,
-                              child: const Text('开始对话'),
-                            ),
-                            OutlinedButton(
-                              onPressed: () => _managePackages(context),
-                              child: const Text('管理功能包'),
-                            ),
-                            if (pet != null &&
-                                _runtime['desk-pet']?.ready != true)
-                              OutlinedButton(
-                                onPressed: _retryingPet ? null : _retryPet,
-                                child: Text(!pet.enabled ? '打开桌宠' : '重试桌宠'),
-                              ),
-                            if (pet != null &&
-                                _runtime['desk-pet']?.issue != null &&
-                                modelSegments != null &&
-                                modelSegments.length > 1 &&
-                                modelSegments.first == 'models')
-                              OutlinedButton(
-                                onPressed: _retryingPet
-                                    ? null
-                                    : () => _retryPet(
-                                        model: modelSegments.skip(1).join('/'),
-                                      ),
-                                child: const Text('桌宠使用舞台模型'),
-                              ),
-                          ],
-                          if (!_starting && !ready)
-                            FilledButton(
-                              onPressed: _start,
-                              child: const Text('重试'),
-                            ),
-                          if (ready || _recovering)
-                            TextButton(
-                              onPressed: _stopHost,
-                              child: const Text('停止宿主'),
-                            ),
-                          TextButton(
-                            onPressed: _showLogs,
-                            child: const Text('打开日志目录'),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            );
-          },
+          builder: (BuildContext context) => LauncherHomeView(
+            snapshot: _controller.snapshot,
+            starting: _starting,
+            recovering: _recovering,
+            retryingPet: _retryingPet,
+            hostStatus: _hostStatus,
+            packages: _packages,
+            runtime: _runtime,
+            error: _error,
+            modError: _modError,
+            petError: _petError,
+            logError: _logError,
+            onStart: () => unawaited(_start()),
+            onOpenSession: () => unawaited(_openSession()),
+            onSelectModel: () =>
+                unawaited(_openSession(SettingsSection.models)),
+            onManagePackages: () => unawaited(_managePackages(context)),
+            onRetryPet: () => unawaited(_retryPet()),
+            onUseStageModelForPet: (String model) =>
+                unawaited(_retryPet(model: model)),
+            onStopHost: () => unawaited(_stopHost()),
+            onShowLogs: () => unawaited(_showLogs()),
+            onDismissPetError: () => setState(() => _petError = null),
+          ),
         ),
       );
 }
