@@ -1,4 +1,4 @@
-/// Windows 原生独立 Mod 启动器界面（启动台 + Mod 工坊，严格使用设计令牌）。
+/// 类 PCL2 风格独立 Mod 启动器（左侧导航与启动卡 + 右侧内容区，严格使用设计令牌）。
 library;
 
 import 'dart:async';
@@ -12,7 +12,16 @@ import '../ui/theme.dart';
 import 'function_packages.dart';
 import 'phase.dart';
 
-enum _LauncherTab { launchpad, mods }
+/// 启动模式：单形象运行，避免主窗口舞台与桌宠同时渲染占两份显存/内存。
+enum LauncherLaunchMode {
+  /// 主窗口舞台 + 对话（启动时自动停用 desk-pet，只占一份渲染资源）。
+  mainWindow,
+
+  /// 透明桌面桌宠模式（启动时自动启用 desk-pet，不打开重复的主舞台窗口）。
+  deskPetOnly,
+}
+
+enum _PclPage { launch, mods, install, info }
 
 class LauncherHomeView extends StatefulWidget {
   const LauncherHomeView({
@@ -20,6 +29,7 @@ class LauncherHomeView extends StatefulWidget {
     required this.starting,
     required this.recovering,
     required this.retryingPet,
+    required this.launchMode,
     required this.hostStatus,
     required this.packages,
     required this.runtime,
@@ -27,6 +37,7 @@ class LauncherHomeView extends StatefulWidget {
     required this.modError,
     required this.petError,
     required this.logError,
+    required this.onLaunchModeChanged,
     required this.onStart,
     required this.onStartAndOpenSession,
     required this.onToggleOfflinePackage,
@@ -47,6 +58,7 @@ class LauncherHomeView extends StatefulWidget {
   final bool starting;
   final bool recovering;
   final bool retryingPet;
+  final LauncherLaunchMode launchMode;
   final Map<String, Object?> hostStatus;
   final List<InstalledFunctionPackage> packages;
   final Map<String, ({bool ready, String? issue})> runtime;
@@ -54,6 +66,7 @@ class LauncherHomeView extends StatefulWidget {
   final String? modError;
   final String? petError;
   final String? logError;
+  final ValueChanged<LauncherLaunchMode> onLaunchModeChanged;
   final VoidCallback onStart;
   final VoidCallback onStartAndOpenSession;
   final Future<void> Function(InstalledFunctionPackage package, bool enabled)
@@ -74,16 +87,18 @@ class LauncherHomeView extends StatefulWidget {
 }
 
 class _LauncherHomeViewState extends State<LauncherHomeView> {
-  _LauncherTab _tab = _LauncherTab.launchpad;
+  _PclPage _page = _PclPage.launch;
   List<String> _bundledDirs = const <String>[];
   String? _selectedDir;
   String? _workshopNotice;
   String? _workshopError;
   bool _workshopBusy = false;
 
-  void _openWorkshop() {
-    setState(() => _tab = _LauncherTab.mods);
-    _refreshBundled();
+  void _switchPage(_PclPage page) {
+    setState(() => _page = page);
+    if (page == _PclPage.install || page == _PclPage.mods) {
+      _refreshBundled();
+    }
   }
 
   void _refreshBundled() {
@@ -91,9 +106,7 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
     if (installer == null) return;
     try {
       final List<String> dirs = installer.candidateDirs();
-      if (mounted) {
-        setState(() => _bundledDirs = dirs);
-      }
+      if (mounted) setState(() => _bundledDirs = dirs);
     } finally {
       installer.close();
     }
@@ -233,10 +246,6 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
     final TextTheme text = Theme.of(context).textTheme;
 
     final bool ready = widget.snapshot.phase == LauncherPhase.ready;
-    final bool hasOfflineMods = !ready && widget.packages.isNotEmpty;
-    if (!ready && !hasOfflineMods && _tab == _LauncherTab.mods) {
-      _tab = _LauncherTab.launchpad;
-    }
     final Iterable<InstalledFunctionPackage> enabled = widget.packages.where(
       (InstalledFunctionPackage p) => p.enabled,
     );
@@ -271,12 +280,88 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
         ? palette.danger
         : colors.contentMuted;
 
+    final Widget sidebar = _PclSidebar(
+      palette: palette,
+      colors: colors,
+      text: text,
+      page: _page,
+      phase: widget.snapshot.phase,
+      ready: ready,
+      starting: widget.starting,
+      recovering: widget.recovering,
+      launchMode: widget.launchMode,
+      statusColor: statusColor,
+      hostTitle: widget.starting
+          ? '正在连接本地宿主…'
+          : '宿主${widget.snapshot.phaseLabel}',
+      hostSubtitle: widget.snapshot.port == null
+          ? widget.snapshot.message
+          : '127.0.0.1:${widget.snapshot.port}',
+      modBadge: ready
+          ? '$readyCount/${enabled.length}'
+          : '${enabled.length}/${widget.packages.length}',
+      onSelectPage: _switchPage,
+      onLaunchModeChanged: widget.onLaunchModeChanged,
+      onStartAndOpenSession: widget.onStartAndOpenSession,
+      onStartHostOnly: widget.onStart,
+      onOpenSession: widget.onOpenSession,
+      onStopHost: widget.onStopHost,
+      onShowLogs: widget.onShowLogs,
+    );
+
+    final Widget content = _PclContentStage(
+      palette: palette,
+      colors: colors,
+      text: text,
+      page: _page,
+      ready: ready,
+      starting: widget.starting,
+      retryingPet: widget.retryingPet,
+      launchMode: widget.launchMode,
+      hasModel: modelUrl.isNotEmpty,
+      modelLabel: modelLabel,
+      packages: widget.packages,
+      runtime: widget.runtime,
+      readyCount: readyCount,
+      enabledCount: enabled.length,
+      pet: pet,
+      petReady: widget.runtime['desk-pet']?.ready == true,
+      stageModelForPet: stageModelForPet,
+      error: widget.error,
+      modError: widget.modError,
+      petError: widget.petError,
+      logError: widget.logError,
+      bundledDirs: _bundledDirs,
+      selectedDir: _selectedDir,
+      workshopNotice: _workshopNotice,
+      workshopError: _workshopError,
+      workshopBusy: _workshopBusy,
+      snapshot: widget.snapshot,
+      hostStatus: widget.hostStatus,
+      manifestLabel: _manifestLabel,
+      onOpenModsPage: () => _switchPage(_PclPage.mods),
+      onSelectModel: widget.onSelectModel,
+      onTogglePackage: (pkg, val) => unawaited(_togglePackage(pkg, val)),
+      onUninstallPackage: (pkg) => unawaited(_uninstallPackage(pkg)),
+      onRetryPet: widget.onRetryPet,
+      onUseStageModelForPet: widget.onUseStageModelForPet,
+      onDismissPetError: widget.onDismissPetError,
+      onSelectBundled: (String? dir) => setState(() => _selectedDir = dir),
+      onPickDir: () => unawaited(_pickModDirectory()),
+      onInstallSelected: (bool enable) {
+        final String? dir = _selectedDir;
+        if (dir != null) unawaited(_installDirectory(dir, enable: enable));
+      },
+      onInstallAll: () => unawaited(_installAllBundled()),
+      onRefreshWorkshop: () => _runWorkshop((_) async {}),
+    );
+
     return Scaffold(
       body: DecoratedBox(
         decoration: BoxDecoration(
           gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
             colors: <Color>[palette.surface, palette.stage],
           ),
         ),
@@ -287,10 +372,10 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
                 child: DecoratedBox(
                   decoration: BoxDecoration(
                     gradient: RadialGradient(
-                      center: const Alignment(-0.8, -0.9),
-                      radius: 1.2,
+                      center: const Alignment(0.75, -0.75),
+                      radius: 1.15,
                       colors: <Color>[
-                        palette.accent.withValues(alpha: 0.14),
+                        palette.accent.withValues(alpha: 0.13),
                         palette.stage.withValues(alpha: 0.0),
                       ],
                     ),
@@ -299,253 +384,28 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
               ),
             ),
             SafeArea(
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 820),
-                  child: Column(
+              child: LayoutBuilder(
+                builder: (BuildContext context, BoxConstraints constraints) {
+                  final bool wide =
+                      Breakpoints.sizeClassOf(constraints.maxWidth) !=
+                      SizeClass.compact;
+                  if (wide) {
+                    return Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        SizedBox(width: 280, child: sidebar),
+                        Expanded(child: content),
+                      ],
+                    );
+                  }
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(
-                          Space.s6,
-                          Space.s5,
-                          Space.s6,
-                          Space.s3,
-                        ),
-                        child: _TopNavBar(
-                          palette: palette,
-                          colors: colors,
-                          text: text,
-                          tab: _tab,
-                          showNavTabs: ready || hasOfflineMods,
-                          ready: ready,
-                          starting: widget.starting,
-                          statusColor: statusColor,
-                          hostTitle: widget.starting
-                              ? '正在连接本地宿主…'
-                              : '宿主${widget.snapshot.phaseLabel}',
-                          hostSubtitle: widget.snapshot.port == null
-                              ? widget.snapshot.message
-                              : '127.0.0.1:${widget.snapshot.port}',
-                          modBadge: ready
-                              ? '$readyCount/${enabled.length}'
-                              : '${enabled.length}/${widget.packages.length}',
-                          onSelectLaunchpad: () =>
-                              setState(() => _tab = _LauncherTab.launchpad),
-                          onSelectMods: _openWorkshop,
-                        ),
-                      ),
-                      Expanded(
-                        child: ListView(
-                          padding: const EdgeInsets.fromLTRB(
-                            Space.s6,
-                            Space.s2,
-                            Space.s6,
-                            Space.s6,
-                          ),
-                          children: <Widget>[
-                            if (_tab == _LauncherTab.launchpad) ...<Widget>[
-                              _LaunchpadHero(
-                                palette: palette,
-                                colors: colors,
-                                text: text,
-                                phase: widget.snapshot.phase,
-                                recovering: widget.recovering,
-                                ready: ready,
-                                starting: widget.starting,
-                                onOpenSession: widget.onOpenSession,
-                                onOpenWorkshop: _openWorkshop,
-                                onStartHostOnly: widget.onStart,
-                                onStartAndOpenSession:
-                                    widget.onStartAndOpenSession,
-                              ),
-                              if (widget.error case final String msg?) ...<Widget>[
-                                const SizedBox(height: Space.s4),
-                                _AlertBanner(
-                                  palette: palette,
-                                  colors: colors,
-                                  text: text,
-                                  message: msg,
-                                  isError: true,
-                                ),
-                              ],
-                              if (widget.modError case final String msg?) ...<Widget>[
-                                const SizedBox(height: Space.s3),
-                                _AlertBanner(
-                                  palette: palette,
-                                  colors: colors,
-                                  text: text,
-                                  message: msg,
-                                  isError: true,
-                                ),
-                              ],
-                              if (widget.petError case final String msg?) ...<Widget>[
-                                const SizedBox(height: Space.s3),
-                                _AlertBanner(
-                                  palette: palette,
-                                  colors: colors,
-                                  text: text,
-                                  message: msg,
-                                  isError: true,
-                                  onDismiss: widget.onDismissPetError,
-                                  dismissTooltip: '关闭桌宠错误提示',
-                                ),
-                              ],
-                              if (widget.logError case final String msg?) ...<Widget>[
-                                const SizedBox(height: Space.s3),
-                                _AlertBanner(
-                                  palette: palette,
-                                  colors: colors,
-                                  text: text,
-                                  message: msg,
-                                  isError: true,
-                                ),
-                              ],
-                              if (ready) ...<Widget>[
-                                const SizedBox(height: Space.s4),
-                                LayoutBuilder(
-                                  builder:
-                                      (
-                                        BuildContext context,
-                                        BoxConstraints constraints,
-                                      ) {
-                                        final Widget modelCard =
-                                            _StageModelCard(
-                                              palette: palette,
-                                              colors: colors,
-                                              text: text,
-                                              hasModel: modelUrl.isNotEmpty,
-                                              modelLabel: modelLabel,
-                                              onSelectModel:
-                                                  widget.onSelectModel,
-                                            );
-                                        final Widget modsCard =
-                                            _PackagesOverviewCard(
-                                              palette: palette,
-                                              colors: colors,
-                                              text: text,
-                                              ready: true,
-                                              packages: widget.packages,
-                                              runtime: widget.runtime,
-                                              readyCount: readyCount,
-                                              enabledCount: enabled.length,
-                                              busy: _workshopBusy,
-                                              onToggle: (pkg, val) => unawaited(
-                                                _togglePackage(pkg, val),
-                                              ),
-                                              onOpenWorkshop: _openWorkshop,
-                                            );
-                                        if (Breakpoints.sizeClassOf(
-                                              constraints.maxWidth,
-                                            ) !=
-                                            SizeClass.compact) {
-                                          return Row(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: <Widget>[
-                                              Expanded(
-                                                flex: 5,
-                                                child: modelCard,
-                                              ),
-                                              const SizedBox(width: Space.s4),
-                                              Expanded(
-                                                flex: 7,
-                                                child: modsCard,
-                                              ),
-                                            ],
-                                          );
-                                        }
-                                        return Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.stretch,
-                                          children: <Widget>[
-                                            modelCard,
-                                            const SizedBox(height: Space.s4),
-                                            modsCard,
-                                          ],
-                                        );
-                                      },
-                                ),
-                              ] else if (hasOfflineMods) ...<Widget>[
-                                const SizedBox(height: Space.s4),
-                                _PackagesOverviewCard(
-                                  palette: palette,
-                                  colors: colors,
-                                  text: text,
-                                  ready: false,
-                                  packages: widget.packages,
-                                  runtime: widget.runtime,
-                                  readyCount: readyCount,
-                                  enabledCount: enabled.length,
-                                  busy: _workshopBusy,
-                                  onToggle: (pkg, val) =>
-                                      unawaited(_togglePackage(pkg, val)),
-                                  onOpenWorkshop: _openWorkshop,
-                                ),
-                              ],
-                            ] else ...<Widget>[
-                              _ModWorkshopView(
-                                palette: palette,
-                                colors: colors,
-                                text: text,
-                                ready: ready,
-                                packages: widget.packages,
-                                runtime: widget.runtime,
-                                bundledDirs: _bundledDirs,
-                                selectedDir: _selectedDir,
-                                notice: _workshopNotice,
-                                error: _workshopError,
-                                busy: _workshopBusy,
-                                readyCount: readyCount,
-                                enabledCount: enabled.length,
-                                manifestLabel: _manifestLabel,
-                                onToggle: (pkg, val) =>
-                                    unawaited(_togglePackage(pkg, val)),
-                                onUninstall: (pkg) =>
-                                    unawaited(_uninstallPackage(pkg)),
-                                onSelectBundled: (String? dir) =>
-                                    setState(() => _selectedDir = dir),
-                                onPickDir: () => unawaited(_pickModDirectory()),
-                                onInstallSelected: (bool enable) {
-                                  final String? dir = _selectedDir;
-                                  if (dir != null) {
-                                    unawaited(
-                                      _installDirectory(dir, enable: enable),
-                                    );
-                                  }
-                                },
-                                onInstallAll: () =>
-                                    unawaited(_installAllBundled()),
-                                onRefresh: () => _runWorkshop((_) async {}),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(
-                          Space.s6,
-                          Space.s2,
-                          Space.s6,
-                          Space.s4,
-                        ),
-                        child: _FooterActionsBar(
-                          palette: palette,
-                          colors: colors,
-                          ready: ready,
-                          recovering: widget.recovering,
-                          retryingPet: widget.retryingPet,
-                          pet: pet,
-                          petReady: widget.runtime['desk-pet']?.ready == true,
-                          stageModelForPet: stageModelForPet,
-                          onRetryPet: widget.onRetryPet,
-                          onUseStageModelForPet: widget.onUseStageModelForPet,
-                          onStopHost: widget.onStopHost,
-                          onShowLogs: widget.onShowLogs,
-                        ),
-                      ),
+                      SizedBox(width: 244, child: sidebar),
+                      Expanded(child: content),
                     ],
-                  ),
-                ),
+                  );
+                },
               ),
             ),
           ],
@@ -555,159 +415,247 @@ class _LauncherHomeViewState extends State<LauncherHomeView> {
   }
 }
 
-class _TopNavBar extends StatelessWidget {
-  const _TopNavBar({
+class _PclSidebar extends StatelessWidget {
+  const _PclSidebar({
     required this.palette,
     required this.colors,
     required this.text,
-    required this.tab,
-    required this.showNavTabs,
+    required this.page,
+    required this.phase,
     required this.ready,
     required this.starting,
+    required this.recovering,
+    required this.launchMode,
     required this.statusColor,
     required this.hostTitle,
     required this.hostSubtitle,
     required this.modBadge,
-    required this.onSelectLaunchpad,
-    required this.onSelectMods,
+    required this.onSelectPage,
+    required this.onLaunchModeChanged,
+    required this.onStartAndOpenSession,
+    required this.onStartHostOnly,
+    required this.onOpenSession,
+    required this.onStopHost,
+    required this.onShowLogs,
   });
 
   final AppPalette palette;
   final AppColors colors;
   final TextTheme text;
-  final _LauncherTab tab;
-  final bool showNavTabs;
+  final _PclPage page;
+  final LauncherPhase phase;
   final bool ready;
   final bool starting;
+  final bool recovering;
+  final LauncherLaunchMode launchMode;
   final Color statusColor;
   final String hostTitle;
   final String hostSubtitle;
   final String modBadge;
-  final VoidCallback onSelectLaunchpad;
-  final VoidCallback onSelectMods;
+  final ValueChanged<_PclPage> onSelectPage;
+  final ValueChanged<LauncherLaunchMode> onLaunchModeChanged;
+  final VoidCallback onStartAndOpenSession;
+  final VoidCallback onStartHostOnly;
+  final VoidCallback onOpenSession;
+  final VoidCallback onStopHost;
+  final VoidCallback onShowLogs;
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(
-        horizontal: Space.s4,
-        vertical: Space.s3,
-      ),
       decoration: BoxDecoration(
         color: palette.raised,
-        borderRadius: BorderRadius.circular(colors.radius(AppRadius.lg)),
-        border: Border.all(color: palette.line),
+        border: Border(right: BorderSide(color: palette.line)),
       ),
-      child: Wrap(
-        spacing: Space.s3,
-        runSpacing: Space.s2,
-        alignment: WrapAlignment.spaceBetween,
-        crossAxisAlignment: WrapCrossAlignment.center,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              _AppIconBadge(palette: palette, colors: colors, size: 36),
-              const SizedBox(width: Space.s3),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Row(
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+              Space.s4,
+              Space.s5,
+              Space.s4,
+              Space.s3,
+            ),
+            child: Column(
+              children: <Widget>[
+                _AppIconBadge(palette: palette, colors: colors, size: 64),
+                const SizedBox(height: Space.s3),
+                Text('Live2D-Ai', style: text.titleLarge),
+                const SizedBox(height: Space.s1),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: Space.s2,
+                    vertical: Space.s1,
+                  ),
+                  decoration: BoxDecoration(
+                    color: statusColor.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(
+                      colors.radius(AppRadius.pill),
+                    ),
+                    border: Border.all(
+                      color: statusColor.withValues(alpha: 0.4),
+                    ),
+                  ),
+                  child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
-                      Text('Live2D-Ai', style: text.titleMedium),
-                      const SizedBox(width: Space.s2),
                       Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: Space.s2,
-                          vertical: Space.s1,
-                        ),
+                        width: Space.s2,
+                        height: Space.s2,
                         decoration: BoxDecoration(
-                          color: palette.surfaceAlt,
-                          borderRadius: BorderRadius.circular(
-                            colors.radius(AppRadius.pill),
-                          ),
-                          border: Border.all(color: palette.line),
+                          color: statusColor,
+                          shape: BoxShape.circle,
                         ),
+                      ),
+                      const SizedBox(width: Space.s2),
+                      Flexible(
                         child: Text(
-                          '0.8.0-rc.8',
-                          style: text.labelSmall?.merge(kAppCodeFont),
+                          hostTitle,
+                          style: text.labelSmall,
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
                     ],
                   ),
-                  Text(
-                    hostSubtitle,
-                    style: text.labelSmall
-                        ?.copyWith(color: colors.contentMuted)
-                        .merge(kAppCodeFont),
-                  ),
-                ],
-              ),
-            ],
+                ),
+                const SizedBox(height: Space.s1),
+                Text(
+                  hostSubtitle,
+                  style: text.labelSmall
+                      ?.copyWith(color: colors.contentMuted)
+                      .merge(kAppCodeFont),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
+            ),
           ),
-          if (showNavTabs)
-            Container(
-              padding: const EdgeInsets.all(Space.s1),
-              decoration: BoxDecoration(
-                color: palette.surface,
-                borderRadius: BorderRadius.circular(
-                  colors.radius(AppRadius.pill),
-                ),
-                border: Border.all(color: palette.line),
+          if (starting)
+            LinearProgressIndicator(
+              minHeight: 3,
+              backgroundColor: palette.surfaceAlt,
+              valueColor: AlwaysStoppedAnimation<Color>(palette.accent),
+            ),
+          const Divider(height: 1),
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.symmetric(
+                horizontal: Space.s3,
+                vertical: Space.s3,
               ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  _NavTabButton(
+              children: <Widget>[
+                _SidebarNavItem(
+                  palette: palette,
+                  colors: colors,
+                  text: text,
+                  icon: Icons.rocket_launch_outlined,
+                  label: '启动台',
+                  selected: page == _PclPage.launch,
+                  onTap: () => onSelectPage(_PclPage.launch),
+                ),
+                const SizedBox(height: Space.s1),
+                _SidebarNavItem(
+                  palette: palette,
+                  colors: colors,
+                  text: text,
+                  icon: Icons.extension_outlined,
+                  label: 'Mod 管理',
+                  badge: modBadge,
+                  selected: page == _PclPage.mods,
+                  onTap: () => onSelectPage(_PclPage.mods),
+                ),
+                const SizedBox(height: Space.s1),
+                _SidebarNavItem(
+                  palette: palette,
+                  colors: colors,
+                  text: text,
+                  icon: Icons.download_for_offline_outlined,
+                  label: '扩展安装',
+                  selected: page == _PclPage.install,
+                  onTap: () => onSelectPage(_PclPage.install),
+                ),
+                const SizedBox(height: Space.s1),
+                _SidebarNavItem(
+                  palette: palette,
+                  colors: colors,
+                  text: text,
+                  icon: Icons.info_outline,
+                  label: '运行与日志',
+                  selected: page == _PclPage.info,
+                  onTap: () => onSelectPage(_PclPage.info),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Padding(
+            padding: const EdgeInsets.all(Space.s3),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                if (!ready && !starting && !recovering) ...<Widget>[
+                  _LaunchModeSelector(
                     palette: palette,
                     colors: colors,
                     text: text,
-                    icon: Icons.rocket_launch_outlined,
-                    label: '启动台',
-                    selected: tab == _LauncherTab.launchpad,
-                    onTap: onSelectLaunchpad,
+                    mode: launchMode,
+                    onChanged: onLaunchModeChanged,
                   ),
-                  const SizedBox(width: Space.s1),
-                  _NavTabButton(
-                    palette: palette,
-                    colors: colors,
-                    text: text,
-                    icon: Icons.extension_outlined,
-                    label: 'Mod 工坊',
-                    badge: modBadge,
-                    selected: tab == _LauncherTab.mods,
-                    onTap: onSelectMods,
+                  const SizedBox(height: Space.s2),
+                ],
+                if (ready) ...<Widget>[
+                  FilledButton(
+                    onPressed: onOpenSession,
+                    child: const Text('开始对话'),
+                  ),
+                  const SizedBox(height: Space.s2),
+                  OutlinedButton(
+                    onPressed: () => onSelectPage(_PclPage.mods),
+                    child: const Text('管理功能包'),
+                  ),
+                ] else if (!starting &&
+                    !recovering &&
+                    phase == LauncherPhase.idle) ...<Widget>[
+                  FilledButton(
+                    onPressed: launchMode == LauncherLaunchMode.mainWindow
+                        ? onStartAndOpenSession
+                        : onStartHostOnly,
+                    child: Text(
+                      launchMode == LauncherLaunchMode.mainWindow
+                          ? '启动并开始对话'
+                          : '启动纯桌宠模式',
+                    ),
+                  ),
+                  const SizedBox(height: Space.s2),
+                  OutlinedButton(
+                    onPressed: onStartHostOnly,
+                    child: const Text('仅启动宿主'),
+                  ),
+                ] else if (!starting) ...<Widget>[
+                  FilledButton(
+                    onPressed: onStartHostOnly,
+                    child: const Text('重试'),
                   ),
                 ],
-              ),
-            ),
-          Container(
-            padding: const EdgeInsets.symmetric(
-              horizontal: Space.s3,
-              vertical: Space.s1,
-            ),
-            decoration: BoxDecoration(
-              color: statusColor.withValues(alpha: 0.14),
-              borderRadius: BorderRadius.circular(
-                colors.radius(AppRadius.pill),
-              ),
-              border: Border.all(color: statusColor.withValues(alpha: 0.42)),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Container(
-                  width: Space.s2,
-                  height: Space.s2,
-                  decoration: BoxDecoration(
-                    color: statusColor,
-                    shape: BoxShape.circle,
-                  ),
+                const SizedBox(height: Space.s2),
+                Row(
+                  children: <Widget>[
+                    if (ready || recovering)
+                      Expanded(
+                        child: TextButton(
+                          onPressed: onStopHost,
+                          child: const Text('停止宿主'),
+                        ),
+                      ),
+                    Expanded(
+                      child: TextButton(
+                        onPressed: onShowLogs,
+                        child: const Text('打开日志目录'),
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(width: Space.s2),
-                Text(hostTitle, style: text.labelMedium),
               ],
             ),
           ),
@@ -717,8 +665,105 @@ class _TopNavBar extends StatelessWidget {
   }
 }
 
-class _NavTabButton extends StatelessWidget {
-  const _NavTabButton({
+class _LaunchModeSelector extends StatelessWidget {
+  const _LaunchModeSelector({
+    required this.palette,
+    required this.colors,
+    required this.text,
+    required this.mode,
+    required this.onChanged,
+  });
+
+  final AppPalette palette;
+  final AppColors colors;
+  final TextTheme text;
+  final LauncherLaunchMode mode;
+  final ValueChanged<LauncherLaunchMode> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(Space.s1),
+      decoration: BoxDecoration(
+        color: palette.surface,
+        borderRadius: BorderRadius.circular(colors.radius(AppRadius.md)),
+        border: Border.all(color: palette.line),
+      ),
+      child: Row(
+        children: <Widget>[
+          Expanded(
+            child: _ModeChip(
+              palette: palette,
+              colors: colors,
+              text: text,
+              label: '主窗口',
+              selected: mode == LauncherLaunchMode.mainWindow,
+              onTap: () => onChanged(LauncherLaunchMode.mainWindow),
+            ),
+          ),
+          const SizedBox(width: Space.s1),
+          Expanded(
+            child: _ModeChip(
+              palette: palette,
+              colors: colors,
+              text: text,
+              label: '纯桌宠',
+              selected: mode == LauncherLaunchMode.deskPetOnly,
+              onTap: () => onChanged(LauncherLaunchMode.deskPetOnly),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ModeChip extends StatelessWidget {
+  const _ModeChip({
+    required this.palette,
+    required this.colors,
+    required this.text,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final AppPalette palette;
+  final AppColors colors;
+  final TextTheme text;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final BorderRadius radius = BorderRadius.circular(
+      colors.radius(AppRadius.sm),
+    );
+    return Material(
+      color: selected ? palette.accent : Colors.transparent,
+      borderRadius: radius,
+      child: InkWell(
+        borderRadius: radius,
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: Space.s2),
+          child: Center(
+            child: Text(
+              label,
+              style: text.labelMedium?.copyWith(
+                color: selected ? palette.onAccent : colors.contentMuted,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SidebarNavItem extends StatelessWidget {
+  const _SidebarNavItem({
     required this.palette,
     required this.colors,
     required this.text,
@@ -741,47 +786,50 @@ class _NavTabButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final BorderRadius radius = BorderRadius.circular(
-      colors.radius(AppRadius.pill),
+      colors.radius(AppRadius.md),
     );
     return Material(
-      color: selected ? palette.accent : Colors.transparent,
+      color: selected ? palette.surfaceAlt : Colors.transparent,
       borderRadius: radius,
       child: InkWell(
         borderRadius: radius,
         onTap: onTap,
-        child: Padding(
+        child: Container(
           padding: const EdgeInsets.symmetric(
             horizontal: Space.s3,
-            vertical: Space.s2,
+            vertical: Space.s3,
+          ),
+          decoration: BoxDecoration(
+            borderRadius: radius,
+            border: Border.all(
+              color: selected
+                  ? palette.accent.withValues(alpha: 0.45)
+                  : Colors.transparent,
+            ),
           ),
           child: Row(
-            mainAxisSize: MainAxisSize.min,
             children: <Widget>[
               Icon(
                 icon,
-                size: 16,
-                color: selected ? palette.onAccent : colors.contentMuted,
+                size: 18,
+                color: selected ? palette.accent : colors.contentMuted,
               ),
-              const SizedBox(width: Space.s2),
-              Text(
-                label,
-                style: text.labelMedium?.copyWith(
-                  color: selected ? palette.onAccent : palette.ink,
+              const SizedBox(width: Space.s3),
+              Expanded(
+                child: Text(
+                  label,
+                  style: text.labelLarge?.copyWith(
+                    color: selected ? palette.ink : colors.contentMuted,
+                  ),
                 ),
               ),
-              if (badge != null) ...<Widget>[
-                const SizedBox(width: Space.s2),
+              if (badge != null)
                 Text(
                   badge!,
                   style: text.labelSmall
-                      ?.copyWith(
-                        color: selected
-                            ? palette.onAccent.withValues(alpha: 0.85)
-                            : colors.contentMuted,
-                      )
+                      ?.copyWith(color: colors.contentMuted)
                       .merge(kAppCodeFont),
                 ),
-              ],
             ],
           ),
         ),
@@ -790,120 +838,304 @@ class _NavTabButton extends StatelessWidget {
   }
 }
 
-class _LaunchpadHero extends StatelessWidget {
-  const _LaunchpadHero({
+class _PclContentStage extends StatelessWidget {
+  const _PclContentStage({
     required this.palette,
     required this.colors,
     required this.text,
-    required this.phase,
-    required this.recovering,
+    required this.page,
     required this.ready,
     required this.starting,
-    required this.onOpenSession,
-    required this.onOpenWorkshop,
-    required this.onStartHostOnly,
-    required this.onStartAndOpenSession,
+    required this.retryingPet,
+    required this.launchMode,
+    required this.hasModel,
+    required this.modelLabel,
+    required this.packages,
+    required this.runtime,
+    required this.readyCount,
+    required this.enabledCount,
+    required this.pet,
+    required this.petReady,
+    required this.stageModelForPet,
+    required this.error,
+    required this.modError,
+    required this.petError,
+    required this.logError,
+    required this.bundledDirs,
+    required this.selectedDir,
+    required this.workshopNotice,
+    required this.workshopError,
+    required this.workshopBusy,
+    required this.snapshot,
+    required this.hostStatus,
+    required this.manifestLabel,
+    required this.onOpenModsPage,
+    required this.onSelectModel,
+    required this.onTogglePackage,
+    required this.onUninstallPackage,
+    required this.onRetryPet,
+    required this.onUseStageModelForPet,
+    required this.onDismissPetError,
+    required this.onSelectBundled,
+    required this.onPickDir,
+    required this.onInstallSelected,
+    required this.onInstallAll,
+    required this.onRefreshWorkshop,
   });
 
   final AppPalette palette;
   final AppColors colors;
   final TextTheme text;
-  final LauncherPhase phase;
-  final bool recovering;
+  final _PclPage page;
   final bool ready;
   final bool starting;
-  final VoidCallback onOpenSession;
-  final VoidCallback onOpenWorkshop;
-  final VoidCallback onStartHostOnly;
-  final VoidCallback onStartAndOpenSession;
+  final bool retryingPet;
+  final LauncherLaunchMode launchMode;
+  final bool hasModel;
+  final String modelLabel;
+  final List<InstalledFunctionPackage> packages;
+  final Map<String, ({bool ready, String? issue})> runtime;
+  final int readyCount;
+  final int enabledCount;
+  final InstalledFunctionPackage? pet;
+  final bool petReady;
+  final String? stageModelForPet;
+  final String? error;
+  final String? modError;
+  final String? petError;
+  final String? logError;
+  final List<String> bundledDirs;
+  final String? selectedDir;
+  final String? workshopNotice;
+  final String? workshopError;
+  final bool workshopBusy;
+  final LauncherSnapshot snapshot;
+  final Map<String, Object?> hostStatus;
+  final String Function(String dir) manifestLabel;
+  final VoidCallback onOpenModsPage;
+  final VoidCallback onSelectModel;
+  final void Function(InstalledFunctionPackage pkg, bool enabled)
+  onTogglePackage;
+  final void Function(InstalledFunctionPackage pkg) onUninstallPackage;
+  final VoidCallback onRetryPet;
+  final ValueChanged<String> onUseStageModelForPet;
+  final VoidCallback onDismissPetError;
+  final ValueChanged<String?> onSelectBundled;
+  final VoidCallback onPickDir;
+  final ValueChanged<bool> onInstallSelected;
+  final VoidCallback onInstallAll;
+  final VoidCallback onRefreshWorkshop;
 
   @override
   Widget build(BuildContext context) {
-    final BorderRadius cardRadius = BorderRadius.circular(
-      colors.radius(AppRadius.lg),
+    return ListView(
+      padding: const EdgeInsets.all(Space.s5),
+      children: <Widget>[
+        if (error case final String msg?) ...<Widget>[
+          _AlertBanner(
+            palette: palette,
+            colors: colors,
+            text: text,
+            message: msg,
+            isError: true,
+          ),
+          const SizedBox(height: Space.s3),
+        ],
+        if (modError case final String msg?) ...<Widget>[
+          _AlertBanner(
+            palette: palette,
+            colors: colors,
+            text: text,
+            message: msg,
+            isError: true,
+          ),
+          const SizedBox(height: Space.s3),
+        ],
+        if (petError case final String msg?) ...<Widget>[
+          _AlertBanner(
+            palette: palette,
+            colors: colors,
+            text: text,
+            message: msg,
+            isError: true,
+            onDismiss: onDismissPetError,
+            dismissTooltip: '关闭桌宠错误提示',
+          ),
+          const SizedBox(height: Space.s3),
+        ],
+        if (logError case final String msg?) ...<Widget>[
+          _AlertBanner(
+            palette: palette,
+            colors: colors,
+            text: text,
+            message: msg,
+            isError: true,
+          ),
+          const SizedBox(height: Space.s3),
+        ],
+        if (page == _PclPage.launch) ...<Widget>[
+          _ModeHintBanner(
+            palette: palette,
+            colors: colors,
+            text: text,
+            launchMode: launchMode,
+            ready: ready,
+          ),
+          if (ready) ...<Widget>[
+            const SizedBox(height: Space.s4),
+            _StageModelCard(
+              palette: palette,
+              colors: colors,
+              text: text,
+              hasModel: hasModel,
+              modelLabel: modelLabel,
+              onSelectModel: onSelectModel,
+            ),
+          ],
+          if (ready && pet != null && !petReady) ...<Widget>[
+            const SizedBox(height: Space.s3),
+            Wrap(
+              spacing: Space.s2,
+              runSpacing: Space.s2,
+              children: <Widget>[
+                OutlinedButton(
+                  onPressed: retryingPet ? null : onRetryPet,
+                  child: Text(!pet!.enabled ? '打开桌宠' : '重试桌宠'),
+                ),
+                if (stageModelForPet != null)
+                  OutlinedButton(
+                    onPressed: retryingPet
+                        ? null
+                        : () => onUseStageModelForPet(stageModelForPet!),
+                    child: const Text('桌宠使用舞台模型'),
+                  ),
+              ],
+            ),
+          ],
+          if (ready || packages.isNotEmpty) ...<Widget>[
+            const SizedBox(height: Space.s4),
+            _PackagesCard(
+              palette: palette,
+              colors: colors,
+              text: text,
+              ready: ready,
+              packages: packages,
+              runtime: runtime,
+              readyCount: readyCount,
+              enabledCount: enabledCount,
+              busy: workshopBusy,
+              onToggle: onTogglePackage,
+              onOpenModsPage: onOpenModsPage,
+            ),
+          ],
+        ] else if (page == _PclPage.mods) ...<Widget>[
+          _ModsManagePage(
+            palette: palette,
+            colors: colors,
+            text: text,
+            ready: ready,
+            packages: packages,
+            runtime: runtime,
+            readyCount: readyCount,
+            enabledCount: enabledCount,
+            busy: workshopBusy,
+            notice: workshopNotice,
+            error: workshopError,
+            onToggle: onTogglePackage,
+            onUninstall: onUninstallPackage,
+            onRefresh: onRefreshWorkshop,
+          ),
+        ] else if (page == _PclPage.install) ...<Widget>[
+          _InstallModsPage(
+            palette: palette,
+            colors: colors,
+            text: text,
+            ready: ready,
+            bundledDirs: bundledDirs,
+            selectedDir: selectedDir,
+            busy: workshopBusy,
+            notice: workshopNotice,
+            error: workshopError,
+            manifestLabel: manifestLabel,
+            onSelectBundled: onSelectBundled,
+            onPickDir: onPickDir,
+            onInstallSelected: onInstallSelected,
+            onInstallAll: onInstallAll,
+          ),
+        ] else ...<Widget>[
+          _RuntimeInfoPage(
+            palette: palette,
+            colors: colors,
+            text: text,
+            snapshot: snapshot,
+            hostStatus: hostStatus,
+          ),
+        ],
+      ],
     );
+  }
+}
+
+class _ModeHintBanner extends StatelessWidget {
+  const _ModeHintBanner({
+    required this.palette,
+    required this.colors,
+    required this.text,
+    required this.launchMode,
+    required this.ready,
+  });
+
+  final AppPalette palette;
+  final AppColors colors;
+  final TextTheme text;
+  final LauncherLaunchMode launchMode;
+  final bool ready;
+
+  @override
+  Widget build(BuildContext context) {
+    final bool isPet = launchMode == LauncherLaunchMode.deskPetOnly;
     return Container(
+      padding: const EdgeInsets.all(Space.s4),
       decoration: BoxDecoration(
         color: palette.raised,
-        borderRadius: cardRadius,
+        borderRadius: BorderRadius.circular(colors.radius(AppRadius.lg)),
         border: Border.all(color: palette.line),
         boxShadow: appRaisedShadow(palette),
       ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
+      child: Row(
         children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.all(Space.s5),
-            child: Wrap(
-              spacing: Space.s4,
-              runSpacing: Space.s4,
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
+          Container(
+            width: 44,
+            height: 44,
+            decoration: BoxDecoration(
+              color: palette.accent.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(colors.radius(AppRadius.md)),
+              border: Border.all(color: palette.accent.withValues(alpha: 0.35)),
+            ),
+            child: Icon(
+              isPet ? Icons.pets_outlined : Icons.desktop_windows_outlined,
+              color: palette.accent,
+            ),
+          ),
+          const SizedBox(width: Space.s4),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    _AppIconBadge(palette: palette, colors: colors, size: 72),
-                    const SizedBox(width: Space.s4),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 360),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Text('独立 Mod 桌面启动台', style: text.titleLarge),
-                          const SizedBox(height: Space.s1),
-                          Text(
-                            '本体最小闭环驱动舞台与对话，桌宠、记忆、角色卡等协议 2 Mod 按需热装热切。',
-                            style: text.bodySmall?.copyWith(
-                              color: colors.contentMuted,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
+                Text(
+                  isPet ? '纯桌宠模式 · 单形象低占用' : '主窗口模式 · 单形象低占用',
+                  style: text.titleMedium,
                 ),
-                Wrap(
-                  spacing: Space.s2,
-                  runSpacing: Space.s2,
-                  children: <Widget>[
-                    if (ready) ...<Widget>[
-                      FilledButton(
-                        onPressed: onOpenSession,
-                        child: const Text('开始对话'),
-                      ),
-                      OutlinedButton(
-                        onPressed: onOpenWorkshop,
-                        child: const Text('管理功能包'),
-                      ),
-                    ] else if (!starting &&
-                        !recovering &&
-                        phase == LauncherPhase.idle) ...<Widget>[
-                      FilledButton(
-                        onPressed: onStartAndOpenSession,
-                        child: const Text('启动并开始对话'),
-                      ),
-                      OutlinedButton(
-                        onPressed: onStartHostOnly,
-                        child: const Text('仅启动宿主'),
-                      ),
-                    ] else if (!starting)
-                      FilledButton(
-                        onPressed: onStartHostOnly,
-                        child: const Text('重试'),
-                      ),
-                  ],
+                const SizedBox(height: Space.s1),
+                Text(
+                  isPet
+                      ? '只启动透明桌面桌宠，不打开重复的主舞台窗口，避免双模型占用两份显存。'
+                      : '只渲染主对话窗口内的舞台模型，启动时自动关闭桌宠，避免桌面与窗口同时出现两个形象。',
+                  style: text.bodySmall?.copyWith(color: colors.contentMuted),
                 ),
               ],
             ),
           ),
-          if (starting)
-            LinearProgressIndicator(
-              minHeight: 3,
-              backgroundColor: palette.surfaceAlt,
-              valueColor: AlwaysStoppedAnimation<Color>(palette.accent),
-            ),
         ],
       ),
     );
@@ -929,7 +1161,7 @@ class _AppIconBadge extends StatelessWidget {
       decoration: BoxDecoration(
         color: palette.surfaceAlt,
         borderRadius: BorderRadius.circular(colors.radius(AppRadius.lg)),
-        border: Border.all(color: palette.accent.withValues(alpha: 0.35)),
+        border: Border.all(color: palette.accent.withValues(alpha: 0.38)),
       ),
       clipBehavior: Clip.antiAlias,
       child: Image.asset(
@@ -967,67 +1199,43 @@ class _StageModelCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.all(Space.s4),
+      padding: const EdgeInsets.symmetric(
+        horizontal: Space.s4,
+        vertical: Space.s3,
+      ),
       decoration: BoxDecoration(
         color: palette.surface,
         borderRadius: BorderRadius.circular(colors.radius(AppRadius.lg)),
         border: Border.all(color: palette.line),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      child: Row(
         children: <Widget>[
-          Row(
-            children: <Widget>[
-              Container(
-                width: 40,
-                height: 40,
-                decoration: BoxDecoration(
-                  color: palette.surfaceAlt,
-                  borderRadius: BorderRadius.circular(
-                    colors.radius(AppRadius.md),
-                  ),
-                  border: Border.all(color: palette.line),
-                ),
-                child: Icon(
-                  Icons.face_retouching_natural,
-                  color: hasModel ? palette.accent : colors.contentMuted,
-                  size: 20,
-                ),
-              ),
-              const SizedBox(width: Space.s3),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text('舞台模型', style: text.titleSmall),
-                    const SizedBox(height: Space.s1),
-                    Text(
-                      modelLabel,
-                      style: text.bodySmall?.copyWith(
-                        color: colors.contentMuted,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
+          Icon(
+            Icons.face_retouching_natural,
+            color: hasModel ? palette.accent : colors.contentMuted,
           ),
-          const SizedBox(height: Space.s3),
-          Align(
-            alignment: Alignment.centerRight,
-            child: TextButton(
-              onPressed: onSelectModel,
-              child: const Text('选择模型'),
+          const SizedBox(width: Space.s3),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text('舞台模型', style: text.titleSmall),
+                Text(
+                  modelLabel,
+                  style: text.bodySmall?.copyWith(color: colors.contentMuted),
+                ),
+              ],
             ),
           ),
+          TextButton(onPressed: onSelectModel, child: const Text('选择模型')),
         ],
       ),
     );
   }
 }
 
-class _PackagesOverviewCard extends StatelessWidget {
-  const _PackagesOverviewCard({
+class _PackagesCard extends StatelessWidget {
+  const _PackagesCard({
     required this.palette,
     required this.colors,
     required this.text,
@@ -1038,7 +1246,7 @@ class _PackagesOverviewCard extends StatelessWidget {
     required this.enabledCount,
     required this.busy,
     required this.onToggle,
-    required this.onOpenWorkshop,
+    required this.onOpenModsPage,
   });
 
   final AppPalette palette;
@@ -1051,7 +1259,7 @@ class _PackagesOverviewCard extends StatelessWidget {
   final int enabledCount;
   final bool busy;
   final void Function(InstalledFunctionPackage pkg, bool enabled) onToggle;
-  final VoidCallback onOpenWorkshop;
+  final VoidCallback onOpenModsPage;
 
   @override
   Widget build(BuildContext context) {
@@ -1078,23 +1286,131 @@ class _PackagesOverviewCard extends StatelessWidget {
                 ),
               ),
               TextButton(
-                onPressed: onOpenWorkshop,
-                child: const Text('进入工坊'),
+                onPressed: onOpenModsPage,
+                child: const Text('全部 Mod'),
               ),
             ],
           ),
+          for (final InstalledFunctionPackage pkg in packages)
+            _ModRowTile(
+              palette: palette,
+              colors: colors,
+              text: text,
+              hostReady: ready,
+              package: pkg,
+              status: runtime[pkg.id],
+              busy: busy,
+              onToggle: (bool enabled) => onToggle(pkg, enabled),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ModsManagePage extends StatelessWidget {
+  const _ModsManagePage({
+    required this.palette,
+    required this.colors,
+    required this.text,
+    required this.ready,
+    required this.packages,
+    required this.runtime,
+    required this.readyCount,
+    required this.enabledCount,
+    required this.busy,
+    required this.notice,
+    required this.error,
+    required this.onToggle,
+    required this.onUninstall,
+    required this.onRefresh,
+  });
+
+  final AppPalette palette;
+  final AppColors colors;
+  final TextTheme text;
+  final bool ready;
+  final List<InstalledFunctionPackage> packages;
+  final Map<String, ({bool ready, String? issue})> runtime;
+  final int readyCount;
+  final int enabledCount;
+  final bool busy;
+  final String? notice;
+  final String? error;
+  final void Function(InstalledFunctionPackage pkg, bool enabled) onToggle;
+  final void Function(InstalledFunctionPackage pkg) onUninstall;
+  final VoidCallback onRefresh;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(Space.s4),
+      decoration: BoxDecoration(
+        color: palette.raised,
+        borderRadius: BorderRadius.circular(colors.radius(AppRadius.lg)),
+        border: Border.all(color: palette.line),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(Icons.extension_outlined, color: palette.accent),
+              const SizedBox(width: Space.s2),
+              Expanded(
+                child: Text(
+                  ready
+                      ? '功能包 $readyCount / $enabledCount 已就绪'
+                      : '已安装 Mod（已选 $enabledCount / ${packages.length}）',
+                  style: text.titleMedium,
+                ),
+              ),
+              if (ready)
+                TextButton(
+                  onPressed: busy ? null : onRefresh,
+                  child: const Text('刷新'),
+                ),
+            ],
+          ),
+          if (busy) ...<Widget>[
+            const SizedBox(height: Space.s2),
+            LinearProgressIndicator(
+              minHeight: 3,
+              backgroundColor: palette.surfaceAlt,
+              valueColor: AlwaysStoppedAnimation<Color>(palette.accent),
+            ),
+          ],
+          if (notice != null) ...<Widget>[
+            const SizedBox(height: Space.s3),
+            _AlertBanner(
+              palette: palette,
+              colors: colors,
+              text: text,
+              message: notice!,
+              isError: false,
+            ),
+          ],
+          if (error != null) ...<Widget>[
+            const SizedBox(height: Space.s3),
+            _AlertBanner(
+              palette: palette,
+              colors: colors,
+              text: text,
+              message: error!,
+              isError: true,
+            ),
+          ],
           if (packages.isEmpty)
             Padding(
-              padding: const EdgeInsets.only(top: Space.s2),
+              padding: const EdgeInsets.only(top: Space.s3),
               child: Text(
-                '尚未安装功能包，可进入「Mod 工坊」一键安装随附 6 个协议 2 功能包。',
+                '尚未安装功能包，可切换到左侧「扩展安装」一键安装随附功能包。',
                 style: text.bodySmall?.copyWith(color: colors.contentMuted),
               ),
             )
-          else ...<Widget>[
-            const SizedBox(height: Space.s2),
+          else
             for (final InstalledFunctionPackage pkg in packages)
-              _InlinePackageRow(
+              _ModRowTile(
                 palette: palette,
                 colors: colors,
                 text: text,
@@ -1103,7 +1419,133 @@ class _PackagesOverviewCard extends StatelessWidget {
                 status: runtime[pkg.id],
                 busy: busy,
                 onToggle: (bool enabled) => onToggle(pkg, enabled),
+                onUninstall: pkg.canUninstall ? () => onUninstall(pkg) : null,
               ),
+        ],
+      ),
+    );
+  }
+}
+
+class _InstallModsPage extends StatelessWidget {
+  const _InstallModsPage({
+    required this.palette,
+    required this.colors,
+    required this.text,
+    required this.ready,
+    required this.bundledDirs,
+    required this.selectedDir,
+    required this.busy,
+    required this.notice,
+    required this.error,
+    required this.manifestLabel,
+    required this.onSelectBundled,
+    required this.onPickDir,
+    required this.onInstallSelected,
+    required this.onInstallAll,
+  });
+
+  final AppPalette palette;
+  final AppColors colors;
+  final TextTheme text;
+  final bool ready;
+  final List<String> bundledDirs;
+  final String? selectedDir;
+  final bool busy;
+  final String? notice;
+  final String? error;
+  final String Function(String dir) manifestLabel;
+  final ValueChanged<String?> onSelectBundled;
+  final VoidCallback onPickDir;
+  final ValueChanged<bool> onInstallSelected;
+  final VoidCallback onInstallAll;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(Space.s4),
+      decoration: BoxDecoration(
+        color: palette.raised,
+        borderRadius: BorderRadius.circular(colors.radius(AppRadius.lg)),
+        border: Border.all(color: palette.line),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Text('扩展安装与本地导入', style: text.titleMedium),
+          const SizedBox(height: Space.s1),
+          Text(
+            ready
+                ? '选择含 mod.toml 的已解压目录或随附功能包。安装并启用会运行其中的进程，请确认来源可信。'
+                : '安装新功能包需要先在左侧点「仅启动宿主」拉起宿主服务。已有 Mod 可直接在「Mod 管理」离线勾选。',
+            style: text.bodySmall?.copyWith(color: colors.contentMuted),
+          ),
+          if (notice != null) ...<Widget>[
+            const SizedBox(height: Space.s3),
+            _AlertBanner(
+              palette: palette,
+              colors: colors,
+              text: text,
+              message: notice!,
+              isError: false,
+            ),
+          ],
+          if (error != null) ...<Widget>[
+            const SizedBox(height: Space.s3),
+            _AlertBanner(
+              palette: palette,
+              colors: colors,
+              text: text,
+              message: error!,
+              isError: true,
+            ),
+          ],
+          if (ready) ...<Widget>[
+            const SizedBox(height: Space.s3),
+            if (bundledDirs.isNotEmpty) ...<Widget>[
+              DropdownButton<String>(
+                isExpanded: true,
+                hint: const Text('选择一个随附功能包'),
+                value: bundledDirs.contains(selectedDir) ? selectedDir : null,
+                items: <DropdownMenuItem<String>>[
+                  for (final String dir in bundledDirs)
+                    DropdownMenuItem<String>(
+                      value: dir,
+                      child: Text(manifestLabel(dir)),
+                    ),
+                ],
+                onChanged: busy ? null : onSelectBundled,
+              ),
+              const SizedBox(height: Space.s2),
+            ],
+            if (selectedDir != null) ...<Widget>[
+              SelectableText(selectedDir!, style: kAppCodeFont),
+              const SizedBox(height: Space.s2),
+            ],
+            Wrap(
+              spacing: Space.s2,
+              runSpacing: Space.s2,
+              children: <Widget>[
+                OutlinedButton(
+                  onPressed: busy ? null : onPickDir,
+                  child: const Text('选择功能包目录'),
+                ),
+                if (selectedDir != null)
+                  OutlinedButton(
+                    onPressed: busy ? null : () => onInstallSelected(false),
+                    child: const Text('仅安装'),
+                  ),
+                if (selectedDir != null)
+                  FilledButton(
+                    onPressed: busy ? null : () => onInstallSelected(true),
+                    child: const Text('安装并启用'),
+                  ),
+                TextButton(
+                  onPressed: busy ? null : onInstallAll,
+                  child: const Text('安装随附功能包'),
+                ),
+              ],
+            ),
           ],
         ],
       ),
@@ -1111,8 +1553,70 @@ class _PackagesOverviewCard extends StatelessWidget {
   }
 }
 
-class _InlinePackageRow extends StatelessWidget {
-  const _InlinePackageRow({
+class _RuntimeInfoPage extends StatelessWidget {
+  const _RuntimeInfoPage({
+    required this.palette,
+    required this.colors,
+    required this.text,
+    required this.snapshot,
+    required this.hostStatus,
+  });
+
+  final AppPalette palette;
+  final AppColors colors;
+  final TextTheme text;
+  final LauncherSnapshot snapshot;
+  final Map<String, Object?> hostStatus;
+
+  @override
+  Widget build(BuildContext context) {
+    final List<(String, String)> rows = <(String, String)>[
+      ('软件版本', 'Live2D-Ai 0.8.0-rc.8'),
+      ('宿主状态', snapshot.phaseLabel),
+      ('监听端口', snapshot.port == null ? '未启动' : '127.0.0.1:${snapshot.port}'),
+      ('宿主 PID', snapshot.pid == null ? '—' : '${snapshot.pid}'),
+      ('配置路径', '${hostStatus['config_path'] ?? '启动后读取'}'),
+      ('日志目录', '${hostStatus['log_dir'] ?? '可点击左侧「打开日志目录」查看'}'),
+    ];
+    return Container(
+      padding: const EdgeInsets.all(Space.s4),
+      decoration: BoxDecoration(
+        color: palette.raised,
+        borderRadius: BorderRadius.circular(colors.radius(AppRadius.lg)),
+        border: Border.all(color: palette.line),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Text('运行状态与环境信息', style: text.titleMedium),
+          const SizedBox(height: Space.s3),
+          for (final (String k, String v) in rows)
+            Padding(
+              padding: const EdgeInsets.only(bottom: Space.s2),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  SizedBox(
+                    width: 88,
+                    child: Text(
+                      k,
+                      style: text.labelMedium?.copyWith(
+                        color: colors.contentMuted,
+                      ),
+                    ),
+                  ),
+                  Expanded(child: SelectableText(v, style: kAppCodeFont)),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ModRowTile extends StatelessWidget {
+  const _ModRowTile({
     required this.palette,
     required this.colors,
     required this.text,
@@ -1121,6 +1625,7 @@ class _InlinePackageRow extends StatelessWidget {
     required this.status,
     required this.busy,
     required this.onToggle,
+    this.onUninstall,
   });
 
   final AppPalette palette;
@@ -1131,6 +1636,7 @@ class _InlinePackageRow extends StatelessWidget {
   final ({bool ready, String? issue})? status;
   final bool busy;
   final ValueChanged<bool> onToggle;
+  final VoidCallback? onUninstall;
 
   @override
   Widget build(BuildContext context) {
@@ -1141,11 +1647,11 @@ class _InlinePackageRow extends StatelessWidget {
         (!package.enabled
             ? '已停用'
             : !hostReady
-            ? '启动时将自动加载'
+            ? '启动时将加载'
             : isReady
             ? '已就绪'
             : '正在等待功能就绪');
-    final Color dotColor = issue != null
+    final Color statusColor = issue != null
         ? palette.danger
         : !package.enabled
         ? colors.contentMuted
@@ -1171,13 +1677,16 @@ class _InlinePackageRow extends StatelessWidget {
         ),
         child: Row(
           children: <Widget>[
-            Icon(_iconForMod(package.id), color: dotColor, size: 18),
-            const SizedBox(width: Space.s2),
+            Icon(_iconForMod(package.id), color: statusColor, size: 18),
+            const SizedBox(width: Space.s3),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  Text(package.name, style: text.labelLarge),
+                  Text(
+                    package.name.isEmpty ? package.id : package.name,
+                    style: text.labelLarge,
+                  ),
                   Text(
                     subtitle,
                     style: text.bodySmall?.copyWith(
@@ -1189,6 +1698,11 @@ class _InlinePackageRow extends StatelessWidget {
                 ],
               ),
             ),
+            if (onUninstall != null)
+              TextButton(
+                onPressed: busy ? null : onUninstall,
+                child: const Text('卸载'),
+              ),
             Switch(
               value: package.enabled,
               onChanged: !busy && (package.selectable || package.enabled)
@@ -1197,333 +1711,6 @@ class _InlinePackageRow extends StatelessWidget {
             ),
           ],
         ),
-      ),
-    );
-  }
-}
-
-class _ModWorkshopView extends StatelessWidget {
-  const _ModWorkshopView({
-    required this.palette,
-    required this.colors,
-    required this.text,
-    required this.ready,
-    required this.packages,
-    required this.runtime,
-    required this.bundledDirs,
-    required this.selectedDir,
-    required this.notice,
-    required this.error,
-    required this.busy,
-    required this.readyCount,
-    required this.enabledCount,
-    required this.manifestLabel,
-    required this.onToggle,
-    required this.onUninstall,
-    required this.onSelectBundled,
-    required this.onPickDir,
-    required this.onInstallSelected,
-    required this.onInstallAll,
-    required this.onRefresh,
-  });
-
-  final AppPalette palette;
-  final AppColors colors;
-  final TextTheme text;
-  final bool ready;
-  final List<InstalledFunctionPackage> packages;
-  final Map<String, ({bool ready, String? issue})> runtime;
-  final List<String> bundledDirs;
-  final String? selectedDir;
-  final String? notice;
-  final String? error;
-  final bool busy;
-  final int readyCount;
-  final int enabledCount;
-  final String Function(String dir) manifestLabel;
-  final void Function(InstalledFunctionPackage pkg, bool enabled) onToggle;
-  final void Function(InstalledFunctionPackage pkg) onUninstall;
-  final ValueChanged<String?> onSelectBundled;
-  final VoidCallback onPickDir;
-  final ValueChanged<bool> onInstallSelected;
-  final VoidCallback onInstallAll;
-  final VoidCallback onRefresh;
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        Container(
-          padding: const EdgeInsets.all(Space.s4),
-          decoration: BoxDecoration(
-            color: palette.raised,
-            borderRadius: BorderRadius.circular(colors.radius(AppRadius.lg)),
-            border: Border.all(color: palette.line),
-            boxShadow: appRaisedShadow(palette),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Row(
-                children: <Widget>[
-                  Icon(
-                    Icons.extension_outlined,
-                    color: palette.accent,
-                    size: 20,
-                  ),
-                  const SizedBox(width: Space.s2),
-                  Expanded(
-                    child: Text(
-                      ready
-                          ? '功能包 $readyCount / $enabledCount 已就绪'
-                          : '启动前勾选功能包（已选 $enabledCount / ${packages.length}）',
-                      style: text.titleMedium,
-                    ),
-                  ),
-                  TextButton(
-                    onPressed: busy ? null : onRefresh,
-                    child: const Text('刷新'),
-                  ),
-                ],
-              ),
-              if (busy) ...<Widget>[
-                const SizedBox(height: Space.s2),
-                LinearProgressIndicator(
-                  minHeight: 3,
-                  backgroundColor: palette.surfaceAlt,
-                  valueColor: AlwaysStoppedAnimation<Color>(palette.accent),
-                ),
-              ],
-              if (notice != null) ...<Widget>[
-                const SizedBox(height: Space.s3),
-                _AlertBanner(
-                  palette: palette,
-                  colors: colors,
-                  text: text,
-                  message: notice!,
-                  isError: false,
-                ),
-              ],
-              if (error != null) ...<Widget>[
-                const SizedBox(height: Space.s3),
-                _AlertBanner(
-                  palette: palette,
-                  colors: colors,
-                  text: text,
-                  message: error!,
-                  isError: true,
-                ),
-              ],
-              const SizedBox(height: Space.s3),
-              if (packages.isEmpty)
-                Text(
-                  '尚未安装功能包',
-                  style: text.bodyMedium?.copyWith(color: colors.contentMuted),
-                )
-              else
-                for (final InstalledFunctionPackage pkg in packages)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: Space.s2),
-                    child: _WorkshopModTile(
-                      palette: palette,
-                      colors: colors,
-                      text: text,
-                      hostReady: ready,
-                      package: pkg,
-                      status: runtime[pkg.id],
-                      busy: busy,
-                      onToggle: (bool enabled) => onToggle(pkg, enabled),
-                      onUninstall: () => onUninstall(pkg),
-                    ),
-                  ),
-            ],
-          ),
-        ),
-        const SizedBox(height: Space.s4),
-        if (ready)
-          Container(
-          padding: const EdgeInsets.all(Space.s4),
-          decoration: BoxDecoration(
-            color: palette.surface,
-            borderRadius: BorderRadius.circular(colors.radius(AppRadius.lg)),
-            border: Border.all(color: palette.line),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Text('安装或导入独立 Mod', style: text.titleSmall),
-              const SizedBox(height: Space.s1),
-              Text(
-                '选择含 mod.toml 的已解压目录或随附功能包。安装并启用会运行其中的进程，请确认来源可信。',
-                style: text.bodySmall?.copyWith(color: colors.contentMuted),
-              ),
-              const SizedBox(height: Space.s3),
-              if (bundledDirs.isNotEmpty) ...<Widget>[
-                DropdownButton<String>(
-                  isExpanded: true,
-                  hint: const Text('选择一个随附功能包'),
-                  value: bundledDirs.contains(selectedDir) ? selectedDir : null,
-                  items: <DropdownMenuItem<String>>[
-                    for (final String dir in bundledDirs)
-                      DropdownMenuItem<String>(
-                        value: dir,
-                        child: Text(manifestLabel(dir)),
-                      ),
-                  ],
-                  onChanged: busy ? null : onSelectBundled,
-                ),
-                const SizedBox(height: Space.s2),
-              ],
-              if (selectedDir != null) ...<Widget>[
-                SelectableText(selectedDir!, style: kAppCodeFont),
-                const SizedBox(height: Space.s2),
-              ],
-              Wrap(
-                spacing: Space.s2,
-                runSpacing: Space.s2,
-                children: <Widget>[
-                  OutlinedButton(
-                    onPressed: busy ? null : onPickDir,
-                    child: const Text('选择功能包目录'),
-                  ),
-                  if (selectedDir != null)
-                    OutlinedButton(
-                      onPressed: busy ? null : () => onInstallSelected(false),
-                      child: const Text('仅安装'),
-                    ),
-                  if (selectedDir != null)
-                    FilledButton(
-                      onPressed: busy ? null : () => onInstallSelected(true),
-                      child: const Text('安装并启用'),
-                    ),
-                  TextButton(
-                    onPressed: busy ? null : onInstallAll,
-                    child: const Text('安装随附功能包'),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _WorkshopModTile extends StatelessWidget {
-  const _WorkshopModTile({
-    required this.palette,
-    required this.colors,
-    required this.text,
-    required this.hostReady,
-    required this.package,
-    required this.status,
-    required this.busy,
-    required this.onToggle,
-    required this.onUninstall,
-  });
-
-  final AppPalette palette;
-  final AppColors colors;
-  final TextTheme text;
-  final bool hostReady;
-  final InstalledFunctionPackage package;
-  final ({bool ready, String? issue})? status;
-  final bool busy;
-  final ValueChanged<bool> onToggle;
-  final VoidCallback onUninstall;
-
-  @override
-  Widget build(BuildContext context) {
-    final String? issue = status?.issue ?? package.reason;
-    final bool isReady = package.enabled && status?.ready == true;
-    final String statusText =
-        issue ??
-        (!package.enabled
-            ? '已停用'
-            : !hostReady
-            ? '启动时将自动加载'
-            : isReady
-            ? '已就绪'
-            : '正在等待功能就绪');
-    final Color statusColor = issue != null
-        ? palette.danger
-        : !package.enabled
-        ? colors.contentMuted
-        : !hostReady
-        ? palette.accent
-        : isReady
-        ? palette.success
-        : palette.warning;
-
-    return Container(
-      padding: const EdgeInsets.all(Space.s3),
-      decoration: BoxDecoration(
-        color: palette.surfaceAlt,
-        borderRadius: BorderRadius.circular(colors.radius(AppRadius.md)),
-        border: Border.all(
-          color: issue != null ? palette.dangerBorder : palette.line,
-        ),
-      ),
-      child: Row(
-        children: <Widget>[
-          Container(
-            width: 40,
-            height: 40,
-            decoration: BoxDecoration(
-              color: palette.surface,
-              borderRadius: BorderRadius.circular(colors.radius(AppRadius.md)),
-              border: Border.all(color: palette.line),
-            ),
-            child: Icon(_iconForMod(package.id), color: statusColor, size: 20),
-          ),
-          const SizedBox(width: Space.s3),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Wrap(
-                  spacing: Space.s2,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: <Widget>[
-                    Text(
-                      package.name.isEmpty ? package.id : package.name,
-                      style: text.titleSmall,
-                    ),
-                    Text(
-                      <String>[
-                        package.id,
-                        if (package.version.isNotEmpty) 'v${package.version}',
-                      ].join(' · '),
-                      style: text.labelSmall
-                          ?.copyWith(color: colors.contentMuted)
-                          .merge(kAppCodeFont),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: Space.s1),
-                Text(
-                  statusText,
-                  style: text.bodySmall?.copyWith(
-                    color: issue != null ? palette.danger : colors.contentMuted,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          if (package.canUninstall)
-            TextButton(
-              onPressed: busy ? null : onUninstall,
-              child: const Text('卸载'),
-            ),
-          Switch(
-            value: package.enabled,
-            onChanged: !busy && (package.selectable || package.enabled)
-                ? onToggle
-                : null,
-          ),
-        ],
       ),
     );
   }
@@ -1588,74 +1775,6 @@ class _AlertBanner extends StatelessWidget {
               icon: Icon(Icons.close, color: accent, size: 18),
               onPressed: onDismiss,
             ),
-        ],
-      ),
-    );
-  }
-}
-
-class _FooterActionsBar extends StatelessWidget {
-  const _FooterActionsBar({
-    required this.palette,
-    required this.colors,
-    required this.ready,
-    required this.recovering,
-    required this.retryingPet,
-    required this.pet,
-    required this.petReady,
-    required this.stageModelForPet,
-    required this.onRetryPet,
-    required this.onUseStageModelForPet,
-    required this.onStopHost,
-    required this.onShowLogs,
-  });
-
-  final AppPalette palette;
-  final AppColors colors;
-  final bool ready;
-  final bool recovering;
-  final bool retryingPet;
-  final InstalledFunctionPackage? pet;
-  final bool petReady;
-  final String? stageModelForPet;
-  final VoidCallback onRetryPet;
-  final ValueChanged<String> onUseStageModelForPet;
-  final VoidCallback onStopHost;
-  final VoidCallback onShowLogs;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(
-        horizontal: Space.s4,
-        vertical: Space.s3,
-      ),
-      decoration: BoxDecoration(
-        color: palette.surface,
-        borderRadius: BorderRadius.circular(colors.radius(AppRadius.lg)),
-        border: Border.all(color: palette.line),
-      ),
-      child: Wrap(
-        spacing: Space.s2,
-        runSpacing: Space.s2,
-        alignment: WrapAlignment.spaceBetween,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: <Widget>[
-          if (ready && pet != null && !petReady)
-            OutlinedButton(
-              onPressed: retryingPet ? null : onRetryPet,
-              child: Text(!pet!.enabled ? '打开桌宠' : '重试桌宠'),
-            ),
-          if (ready && stageModelForPet != null)
-            OutlinedButton(
-              onPressed: retryingPet
-                  ? null
-                  : () => onUseStageModelForPet(stageModelForPet!),
-              child: const Text('桌宠使用舞台模型'),
-            ),
-          if (ready || recovering)
-            TextButton(onPressed: onStopHost, child: const Text('停止宿主')),
-          TextButton(onPressed: onShowLogs, child: const Text('打开日志目录')),
         ],
       ),
     );

@@ -112,9 +112,10 @@ class DesktopStartup extends StatefulWidget {
 class _DesktopStartupState extends State<DesktopStartup> {
   late final LauncherController _controller =
       widget.controller ?? buildDesktopController(requestedPort: widget.port);
-  bool _starting = true;
+  bool _starting = false;
   bool _reading = false;
   bool _retryingPet = false;
+  LauncherLaunchMode _launchMode = LauncherLaunchMode.mainWindow;
   String? _error;
   String? _modError;
   String? _petError;
@@ -241,6 +242,22 @@ class _DesktopStartupState extends State<DesktopStartup> {
     super.dispose();
   }
 
+  Future<void> _setLaunchMode(LauncherLaunchMode mode) async {
+    setState(() => _launchMode = mode);
+    if (_controller.snapshot.phase != LauncherPhase.ready) {
+      final LocalModsStore? store = _resolveLocalModsStore();
+      if (store != null) {
+        try {
+          await store.setEnabled(
+            'desk-pet',
+            mode == LauncherLaunchMode.deskPetOnly,
+          );
+          await _loadOfflineMods();
+        } catch (_) {}
+      }
+    }
+  }
+
   Future<void> _start({bool openSessionWhenReady = false}) async {
     setState(() {
       _starting = true;
@@ -250,6 +267,17 @@ class _DesktopStartupState extends State<DesktopStartup> {
       _recovering = false;
     });
     try {
+      if (!widget.autoStart) {
+        final LocalModsStore? store = _resolveLocalModsStore();
+        if (store != null) {
+          try {
+            await store.setEnabled(
+              'desk-pet',
+              _launchMode == LauncherLaunchMode.deskPetOnly,
+            );
+          } catch (_) {}
+        }
+      }
       await _controller.start();
       if (!mounted || _closing) return;
       final current = _controller.snapshot;
@@ -464,6 +492,7 @@ class _DesktopStartupState extends State<DesktopStartup> {
             starting: _starting,
             recovering: _recovering,
             retryingPet: _retryingPet,
+            launchMode: _launchMode,
             hostStatus: _hostStatus,
             packages: _packages,
             runtime: _runtime,
@@ -471,6 +500,8 @@ class _DesktopStartupState extends State<DesktopStartup> {
             modError: _modError,
             petError: _petError,
             logError: _logError,
+            onLaunchModeChanged: (LauncherLaunchMode mode) =>
+                unawaited(_setLaunchMode(mode)),
             onStart: () => unawaited(_start()),
             onStartAndOpenSession: () =>
                 unawaited(_start(openSessionWhenReady: true)),
