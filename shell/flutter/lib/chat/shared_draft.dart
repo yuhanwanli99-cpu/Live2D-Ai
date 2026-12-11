@@ -8,7 +8,7 @@ import '../api/api_client.dart';
 enum SharedDraftResult {
   ready(null),
   tooLarge('草稿超过 32 KiB，请缩短文本后再切换。'),
-  conflict('桌宠端的草稿已改变。请先复制留存当前文本，或在主窗口发送后再切换。'),
+  conflict('桌宠端的草稿已改变。请核对另一端的草稿后再重试切换。'),
   unavailable('当前宿主不支持草稿交接。请在主窗口发送或复制保存草稿，或升级宿主。'),
   failed('无法确认草稿已保存。请检查宿主连接后重试，或先复制保存草稿。'),
   edited('草稿在保存期间有改动，请再次点击切换。'),
@@ -140,15 +140,14 @@ class SharedDraft {
     _switching = true;
     _timer?.cancel();
     try {
-      if (_text.isNotEmpty || _generation != 0) {
+      // 即使当前为空，删除也是一笔必须确认的本地编辑。
+      if (_generation != 0) {
         final result = await _syncSharedDraft(handoff: true);
         if (_disposed) return SharedDraftResult.ready;
         if (_composing) return SharedDraftResult.composing;
-        if (_text.isNotEmpty) {
-          if (result != SharedDraftResult.ready) return result;
-          if (_generation != _confirmedGeneration)
-            return SharedDraftResult.edited;
-        }
+        if (result != SharedDraftResult.ready) return result;
+        if (_generation != _confirmedGeneration)
+          return SharedDraftResult.edited;
       }
       await switchMode();
       return SharedDraftResult.ready;

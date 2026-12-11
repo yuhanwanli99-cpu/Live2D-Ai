@@ -79,6 +79,14 @@ class _Window {
     expect(input.value, original);
     expect(petDrafts, isEmpty);
   }
+
+  Future<void> saveThenClear() async {
+    edit('已经保存的中文草稿');
+    expect(await switchMode(), SharedDraftResult.ready);
+    expect(host.text, input.text);
+    petDrafts.clear();
+    input.clear();
+  }
 }
 
 void main() {
@@ -116,8 +124,8 @@ void main() {
     expect(window.host.writes, ['仍在主窗口的草稿']);
     expect(window.host.text, '桌宠的新草稿');
     window.input.clear();
-    expect(await window.switchMode(), SharedDraftResult.ready);
-    expect(window.petDrafts, ['桌宠的新草稿']);
+    await window.blocked(SharedDraftResult.conflict);
+    expect(window.host.text, '桌宠的新草稿');
   });
 
   test('旧版本返回相同内容时，桌宠仍能收到完整草稿', () async {
@@ -241,14 +249,70 @@ void main() {
     expect(window.host.text, isEmpty);
   });
 
-  test('旧宿主无草稿能力，有草稿时拦截，无草稿时仍可切换', () async {
-    final window = _Window();
-    window.host.status = 404;
+  test('旧宿主无草稿能力，从未编辑时仍可切换', () async {
+    final window = _Window(_Host()..status = 404);
     expect(await window.switchMode(), SharedDraftResult.ready);
+    expect(window.host.writes, isEmpty);
     window.petDrafts.clear();
     window.edit('旧宿主上的原文');
     await window.blocked(SharedDraftResult.unavailable);
     window.input.clear();
+    await window.blocked(SharedDraftResult.unavailable);
+  });
+
+  test('读回的中文草稿未经编辑，交接时没有写入，文本和版本保持不变', () async {
+    final host = _Host()
+      ..text = '宿主保存的中文草稿'
+      ..revision = 6;
+    final window = _Window(host);
+    await Future<void>.delayed(Duration.zero);
+    expect(window.input.text, host.text);
+    expect(await window.switchMode(), SharedDraftResult.ready);
+    expect(window.petDrafts, ['宿主保存的中文草稿']);
+    expect(host.revision, 6);
+    expect(host.writes, isEmpty);
+  });
+
+  test('删除被拒绝时保留空输入框，重试确认删除后才切换', () async {
+    final window = _Window();
+    await window.saveThenClear();
+    window.host.status = 400;
+    await window.blocked(SharedDraftResult.failed);
+    expect(window.host.text, '已经保存的中文草稿');
+    window.host.status = null;
+    expect(await window.switchMode(), SharedDraftResult.ready);
+    expect(window.petDrafts, ['']);
+  });
+
+  testWidgets('删除超时保留空输入框，重试确认删除后才切换', (tester) async {
+    final window = _Window();
+    await window.saveThenClear();
+    final write = window.host.delayWrite = Completer<void>();
+    final first = window.switchMode();
+    await tester.pump(const Duration(seconds: 2));
+    expect(await first, SharedDraftResult.failed);
+    expect(window.input.text, isEmpty);
+    expect(window.host.text, '已经保存的中文草稿');
+    expect(window.petDrafts, isEmpty);
+    window.host.delayWrite = null;
+    expect(await window.switchMode(), SharedDraftResult.ready);
+    expect(window.petDrafts, ['']);
+    write.complete();
+    await tester.pump();
+  });
+
+  test('删除遇到版本冲突时保留空输入框，另一端清空后重试才可切换', () async {
+    final window = _Window();
+    await window.saveThenClear();
+    window.host.revision++;
+    window.host.text = '桌宠另存的中文草稿';
+    await window.blocked(SharedDraftResult.conflict);
+    final attempted = window.host.writes.length;
+    await window.blocked(SharedDraftResult.conflict);
+    expect(window.host.writes.length, attempted);
+    expect(window.host.text, '桌宠另存的中文草稿');
+    window.host.revision++;
+    window.host.text = '';
     expect(await window.switchMode(), SharedDraftResult.ready);
     expect(window.petDrafts, ['']);
   });
