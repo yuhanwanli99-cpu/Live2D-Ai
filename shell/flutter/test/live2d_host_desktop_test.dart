@@ -132,6 +132,12 @@ Future<void> waitFor(
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  HttpOverrides? originalHttp;
+  setUp(() {
+    originalHttp = HttpOverrides.current;
+    HttpOverrides.global = _LoopbackHttpOverrides();
+  });
+  tearDown(() => HttpOverrides.global = originalHttp);
 
   group('帧解析', () {
     test('规范 20 字节头：像素起点 = 20，seq/尺寸原样', () {
@@ -193,6 +199,20 @@ void main() {
   });
 
   group('帧通道（真 WebSocket 假服务）', () {
+    test('卸载舞台关闭 TCP，由宿主确认帧连接已断开', () async {
+      final server = await FakeFrameServer.start();
+      final link = DesktopFrameLink(uri: server.uri, autoReconnect: false);
+      addTearDown(server.dispose);
+      addTearDown(link.dispose);
+      await link.connect();
+      expect(link.state.value.connection, DesktopRenderConnection.connected);
+      final peer = await server.firstSocket;
+
+      await link.dispose();
+      await waitFor(() => peer.closeCode != null, reason: '宿主收到 TCP 关闭');
+      expect(peer.closeCode, WebSocketStatus.abnormalClosure);
+    });
+
     test('3 帧：序号递增、尺寸变化、图像按帧解码', () async {
       final FakeFrameServer server = await FakeFrameServer.start();
       final DesktopFrameLink link = DesktopFrameLink(

@@ -237,6 +237,7 @@ class DesktopFrameLink {
       ValueNotifier<DesktopRenderState>(const DesktopRenderState());
 
   WebSocket? _socket;
+  Socket? _frameConnection;
   Timer? _retry;
   bool _disposed = false;
   bool _connecting = false;
@@ -267,6 +268,8 @@ class DesktopFrameLink {
         image: before.image,
       ),
     );
+    HttpClient? handshake;
+    var completed = false;
     try {
       // 原生客户端与浏览器不同，默认不带 Origin；宿主 /ws/render 与
       // /ws/runtime 一样要求同源 loopback Origin，这里显式补上。
@@ -274,12 +277,29 @@ class DesktopFrameLink {
       final Map<String, dynamic> headers = <String, dynamic>{
         'Origin': 'http://127.0.0.1:$hostPort',
       };
+      final client = handshake = HttpClient();
+      client.findProxy = (_) => 'DIRECT';
+      client.connectionFactory = (url, _, _) async {
+        final task = await Socket.startConnect(url.host, url.port);
+        return ConnectionTask.fromSocket(
+          task.socket.then((socket) {
+            if (_disposed || completed) {
+              socket.destroy();
+              throw StateError('帧通道连接已取消');
+            }
+            _frameConnection = socket;
+            return socket;
+          }),
+          task.cancel,
+        );
+      };
       final WebSocket socket = await WebSocket.connect(
         uri.toString(),
         headers: headers,
+        customClient: client,
       ).timeout(connectTimeout);
       if (_disposed) {
-        unawaited(socket.close());
+        _closeFrameConnection();
         return;
       }
       _socket = socket;
@@ -313,6 +333,9 @@ class DesktopFrameLink {
     } catch (error) {
       _onClosed('帧通道连接失败：$error');
     } finally {
+      completed = true;
+      // Upgrade 后的 socket 已脱离 HTTP 客户端，帧流单独持有。
+      handshake?.close(force: true);
       _connecting = false;
     }
   }
@@ -509,7 +532,7 @@ class DesktopFrameLink {
   }
 
   void _onClosed(String? error) {
-    _socket = null;
+    _closeFrameConnection();
     // 断线：transport 实例保留，但 events 结束（与 iframe 断开同语义）。
     _transport?.endEvents();
     if (_disposed) return;
@@ -554,8 +577,7 @@ class DesktopFrameLink {
     _resetFrameGeneration();
     _retry?.cancel();
     _retry = null;
-    final WebSocket? socket = _socket;
-    _socket = null;
+    _closeFrameConnection();
     final ui.Image? image = state.value.image;
     final DesktopTextTransport? transport = _transport;
     _transport = null;
@@ -565,7 +587,15 @@ class DesktopFrameLink {
     );
     state.dispose();
     image?.dispose();
-    await socket?.close();
+  }
+
+  void _closeFrameConnection() {
+    final connection = _frameConnection;
+    _frameConnection = null;
+    _socket = null;
+    // 宿主帧流只写不读，无法收到 WebSocket 的 close 帧；
+    // 关闭这条专用 TCP 连接才能让宿主稍后写入失败并撤销订阅。
+    connection?.destroy();
   }
 }
 
