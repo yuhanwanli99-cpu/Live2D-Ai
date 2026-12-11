@@ -30,6 +30,9 @@ extension _ShellDraftWiring on _ShellRootState {
     _input.addListener(_onDraftChanged);
     // `ChatController` 是 ChangeNotifier：切会话 / 新建 / 删除都会 notify。
     _chat.addListener(_onChatSessionMaybeChanged);
+    if (Platform.isWindows && widget.onSwitchToDeskPet != null) {
+      unawaited(_syncSharedDraft(initial: true));
+    }
   }
 
   /// 会话可能变了：把探针的目标会话同步过去，并**取消**待发的那一次。
@@ -49,6 +52,7 @@ extension _ShellDraftWiring on _ShellRootState {
   void _disposeDraftProbe() {
     _input.removeListener(_onDraftChanged);
     _chat.removeListener(_onChatSessionMaybeChanged);
+    _sharedDraftTimer?.cancel();
     _draftProbe?.dispose();
     _draftProbe = null;
   }
@@ -61,5 +65,55 @@ extension _ShellDraftWiring on _ShellRootState {
     if (probe == null) return;
     probe.sessionId = _chat.sessions.activeId;
     probe.onChanged(_input.text);
+    if (_sharedDraftRevision == null || _adoptingSharedDraft) return;
+    if (_input.value.composing.isValid && !_input.value.composing.isCollapsed) {
+      _sharedDraftTimer?.cancel();
+      return;
+    }
+    _sharedDraftEdited = true;
+    _sharedDraftTimer?.cancel();
+    _sharedDraftTimer = Timer(probe.debounce, () {
+      unawaited(_syncSharedDraft());
+    });
+  }
+
+  Future<void> _syncSharedDraft({bool initial = false}) async {
+    if (!mounted) return;
+    await _sharedDraftRequest;
+    if (!mounted) return;
+    if (!initial && (!_sharedDraftEdited || _sharedDraftRevision == null))
+      return;
+    final sent = _input.text;
+    final revision = _sharedDraftRevision;
+    final changed = _sharedDraftEdited;
+    _sharedDraftEdited = false;
+    final request = () async {
+      try {
+        final draft = await _api.sharedDraft(
+          text: changed ? sent : null,
+          revision: revision,
+        );
+        if (!mounted || draft == null) return;
+        _sharedDraftRevision = draft.revision;
+        if (initial &&
+            _input.text == sent &&
+            sent.isEmpty &&
+            draft.text.isNotEmpty) {
+          _adoptingSharedDraft = true;
+          _input.text = draft.text;
+          _adoptingSharedDraft = false;
+        }
+      } catch (_) {
+        if (mounted && changed) _sharedDraftEdited = true;
+      }
+    }();
+    _sharedDraftRequest = request;
+    await request;
+    if (identical(_sharedDraftRequest, request)) _sharedDraftRequest = null;
+  }
+
+  Future<void> _switchWithSharedDraft() async {
+    await _syncSharedDraft();
+    if (mounted) await widget.onSwitchToDeskPet?.call();
   }
 }

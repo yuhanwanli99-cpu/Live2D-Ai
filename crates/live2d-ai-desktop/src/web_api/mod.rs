@@ -78,6 +78,7 @@ pub(crate) mod desktop_preset;
 pub mod dispatch;
 /// HTTP 请求循环（自本文件拆出，2026-11-29；见模块头注）。
 mod request_loop;
+mod shared_draft;
 pub use request_loop::run_request_loop;
 pub mod dto;
 /// 密钥真源端点（rc.2 2026-09-12）：`GET /api/v1/env` +

@@ -85,6 +85,29 @@ class ApiClient {
 
   Uri _uri(String path) => Uri.parse('$base$path');
 
+  Future<({String text, int revision})?> sharedDraft({
+    String? text,
+    int? revision,
+  }) async {
+    final response = await _client
+        .post(
+          _uri('/api/v1/chat/shared-draft'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode(
+            text == null
+                ? <String, Object?>{}
+                : {'text': text, 'revision': revision},
+          ),
+        )
+        .timeout(const Duration(seconds: 2));
+    if (response.statusCode != 200) return null;
+    final data = jsonDecode(utf8.decode(response.bodyBytes));
+    if (data case {'text': final String text, 'revision': final int revision}) {
+      return (text: text, revision: revision);
+    }
+    return null;
+  }
+
   /// 发送一条文本消息。200 返回受理结果；400/429/503 抛 [ApiException]。
   ///
   /// [sessionId] 是 **L1 会话绑定**的入口：带上它之后，本轮 LLM 请求的
@@ -115,9 +138,7 @@ class ApiClient {
     final response = await _guard(
       () => _client.post(
         _uri('/api/v1/chat'),
-        headers: const <String, String>{
-          'Content-Type': 'application/json',
-        },
+        headers: const <String, String>{'Content-Type': 'application/json'},
         body: jsonEncode(payload),
       ),
     );
@@ -156,9 +177,7 @@ class ApiClient {
       }
       final response = await _client.post(
         _uri('/api/v1/chat/draft'),
-        headers: const <String, String>{
-          'Content-Type': 'application/json',
-        },
+        headers: const <String, String>{'Content-Type': 'application/json'},
         body: jsonEncode(payload),
       );
       if (response.statusCode != 200) return null;
@@ -184,7 +203,8 @@ class ApiClient {
         _uri('/api/v1/chat/session'),
         headers: const <String, String>{'Content-Type': 'application/json'},
         body: jsonEncode(<String, Object?>{
-          if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
+          if (sessionId != null && sessionId.isNotEmpty)
+            'session_id': sessionId,
         }),
       );
     } catch (_) {
@@ -243,9 +263,7 @@ class ApiClient {
   ///
   /// **密钥永不下发**：只回 `has_api_key` 布尔（治理红线，见 AGENTS.md）。
   Future<SettingsView> fetchSettings() async {
-    final response = await _guard(
-      () => _client.get(_uri('/api/v1/settings')),
-    );
+    final response = await _guard(() => _client.get(_uri('/api/v1/settings')));
     if (response.statusCode != 200) throw _errorFrom(response);
     return SettingsView.fromJson(_decodeObject(response.body));
   }

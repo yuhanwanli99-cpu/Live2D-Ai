@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::Duration;
 
-use live2d_ai_mod_protocol::{FrontendEventInfo, FrontendSnapshotInfo};
+use live2d_ai_mod_protocol::{FrontendEventInfo, FrontendSnapshotInfo, ReplyProgressInfo};
 use live2d_ai_mod_system::{
     FrontendEvent, FrontendEventHub, FrontendEventItem, FrontendEventKind, FrontendSnapshot,
 };
@@ -51,6 +51,7 @@ pub(crate) fn event_info(event: &FrontendEvent) -> FrontendEventInfo {
         FrontendEventKind::UserLine { text } | FrontendEventKind::Sentence { text } => {
             Some(text.clone())
         }
+        FrontendEventKind::ReplyProgress { text, .. } => Some(text.clone()),
         FrontendEventKind::VoiceStarted
         | FrontendEventKind::VoiceEnded
         | FrontendEventKind::NewEpoch => None,
@@ -62,6 +63,16 @@ pub(crate) fn event_info(event: &FrontendEvent) -> FrontendEventInfo {
         turn: event.turn,
         kind: event.kind.as_str().to_string(),
         text,
+        reply: match &event.kind {
+            FrontendEventKind::ReplyProgress {
+                revision, ended, ..
+            } => Some(ReplyProgressInfo {
+                message_id: event.turn.unwrap_or_default(),
+                revision: *revision,
+                ended: *ended,
+            }),
+            _ => None,
+        },
     }
 }
 

@@ -58,6 +58,12 @@ pub enum FrontendEventKind {
     UserLine { text: String },
     /// 一句助手正文已切出、即将交给 TTS（与送 TTS 的那一句逐字相同）。
     Sentence { text: String },
+    /// 新客户端可在句子合成之前展示当前轮的正文。
+    ReplyProgress {
+        text: String,
+        revision: u64,
+        ended: bool,
+    },
     /// 本轮开始发声（首个非空 PCM 入环）。
     VoiceStarted,
     /// 声卡侧静默收尾（排空 / 被清 / 被 stop / 故障兜底）。
@@ -72,6 +78,7 @@ impl FrontendEventKind {
         match self {
             FrontendEventKind::UserLine { .. } => "user_line",
             FrontendEventKind::Sentence { .. } => "sentence",
+            FrontendEventKind::ReplyProgress { .. } => "reply_progress",
             FrontendEventKind::VoiceStarted => "voice_started",
             FrontendEventKind::VoiceEnded => "voice_ended",
             FrontendEventKind::NewEpoch => "new_epoch",
@@ -315,7 +322,9 @@ impl FrontendEventHub {
                 FrontendEventKind::VoiceEnded | FrontendEventKind::NewEpoch => {
                     inner.snapshot.voice_active = false;
                 }
-                FrontendEventKind::UserLine { .. } | FrontendEventKind::Sentence { .. } => {}
+                FrontendEventKind::UserLine { .. }
+                | FrontendEventKind::Sentence { .. }
+                | FrontendEventKind::ReplyProgress { .. } => {}
             }
         }
         // 惰性回收已关闭的订阅者，避免「没人消费的窗」一直占队列。

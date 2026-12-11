@@ -161,6 +161,11 @@ class _ShellRootState extends State<ShellRoot> {
 
   /// 草稿防抖探针：输入停顿后换热卡（生命周期见 `shell_draft_wiring.dart`）。
   DraftProbe? _draftProbe;
+  int? _sharedDraftRevision;
+  Timer? _sharedDraftTimer;
+  Future<void>? _sharedDraftRequest;
+  bool _adoptingSharedDraft = false;
+  bool _sharedDraftEdited = false;
 
   late final ApiClient _api;
   late final WsClient _ws;
@@ -772,7 +777,9 @@ class _ShellRootState extends State<ShellRoot> {
           stageCorner: StageCornerControls(
             onZoom: (String dir) => unawaited(_zoom(dir)),
             scaleFromAck: _stageScaleFromAck,
-            onSwitchToDeskPet: widget.onSwitchToDeskPet,
+            onSwitchToDeskPet: widget.onSwitchToDeskPet == null
+                ? null
+                : _switchWithSharedDraft,
           ),
           // ── P6：无障碍 ──
           modelName: _modelName,

@@ -94,6 +94,9 @@ pub(crate) fn dispatch_call(
         method::CONFIG_GET => config_get(caps, mod_id),
         method::CONFIG_PATCH => config_patch(caps, mod_id, &request.params),
         method::APP_OPEN_SESSION => app_open_session(caps),
+        method::SESSION_DRAFT if mod_id == "desk-pet" => {
+            crate::web_api::shared_draft::call(&request.params)
+        }
         method::SESSION_SAY => session_say(caps, &request.params),
         method::SESSION_PROMPT => session_prompt(caps, mod_id, &request.params),
         method::TEXT_GENERATE => text_generate(caps, &request.params),

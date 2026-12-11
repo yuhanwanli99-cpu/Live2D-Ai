@@ -7,7 +7,7 @@
 
 use live2d_ai_mod_system::{FrontendEventKind, ModEventTopic};
 
-use crate::app_event::{AppEvent, ConversationUiEvent};
+use crate::app_event::{AppEvent, ConversationUiEvent, RootFact};
 
 /// 把 `AppEvent::Conversation` 投影为对应的 Mod 事件（纯函数，便于单测）。
 ///
@@ -83,6 +83,8 @@ pub(crate) struct FrontendIdentity {
     pub session: Option<String>,
     /// 已完成绑定的轮数（`UserLine` 到达时 +1，成为新 `turn`）。
     pub turns_seen: u64,
+    reply: String,
+    reply_revision: u64,
 }
 
 pub(crate) fn project_conversation_to_frontend(ev: &AppEvent) -> Option<FrontendFact> {
@@ -143,22 +145,102 @@ pub(crate) fn publish_frontend_event(
     ev: &AppEvent,
     identity: &std::sync::Mutex<FrontendIdentity>,
 ) {
+    let mut id = identity.lock().unwrap_or_else(|e| e.into_inner());
+    match ev {
+        AppEvent::Conversation(ConversationUiEvent::ReplyDelta { epoch, text, .. }) => {
+            if id.turn.is_some() && !text.is_empty() {
+                const LIMIT: usize = 64 * 1024;
+                let available = LIMIT.saturating_sub(id.reply.len());
+                let bytes = text.floor_char_boundary(available.min(text.len()));
+                if bytes > 0 {
+                    id.reply.push_str(&text[..bytes]);
+                    publish_reply(hub, &mut id, *epoch, false);
+                }
+            }
+            return;
+        }
+        AppEvent::RootAudit(RootFact::GenerationFinished { epoch, .. })
+        | AppEvent::Conversation(ConversationUiEvent::NewEpoch { epoch }) => {
+            if !id.reply.is_empty() {
+                publish_reply(hub, &mut id, *epoch, true);
+                id.reply.clear();
+            }
+        }
+        _ => {}
+    }
     let Some(mut fact) = project_conversation_to_frontend(ev) else {
         return;
     };
-    let mut id = identity.lock().unwrap_or_else(|e| e.into_inner());
     if matches!(fact.kind, FrontendEventKind::UserLine { .. }) {
         // D4：轮次在这里自增（不再从主链事件读）。`turns_seen` 跨轮保留，
         // 所以切会话后仍单调，不会与旧轮的 turn 撞号。
         id.turns_seen = id.turns_seen.saturating_add(1);
         fact.turn = Some(id.turns_seen);
         id.turn = fact.turn;
+        id.reply.clear();
+        id.reply_revision = 0;
         id.session = fact.session.clone();
     } else {
         fact.session = id.session.clone();
         fact.turn = id.turn;
     }
     hub.publish(fact.kind, fact.epoch, fact.session, fact.turn);
+}
+
+fn publish_reply(
+    hub: &live2d_ai_mod_system::FrontendEventHub,
+    id: &mut FrontendIdentity,
+    epoch: u64,
+    ended: bool,
+) {
+    id.reply_revision += 1;
+    hub.publish(
+        FrontendEventKind::ReplyProgress {
+            text: id.reply.clone(),
+            revision: id.reply_revision,
+            ended,
+        },
+        epoch,
+        id.session.clone(),
+        id.turn,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn reply_progress_is_versioned_and_keeps_sentence_events_compatible() {
+    let hub = std::sync::Arc::new(live2d_ai_mod_system::FrontendEventHub::default());
+    let receiver = hub.subscribe(8);
+    let state = std::sync::Mutex::default();
+    let send = |event| publish_frontend_event(&hub, &event, &state);
+    send(AppEvent::Conversation(ConversationUiEvent::UserLine {
+        epoch: 1,
+        session: None,
+        text: "你好".into(),
+    }));
+    for text in ["你", "好"] {
+        send(AppEvent::Conversation(ConversationUiEvent::ReplyDelta {
+            epoch: 1,
+            ts_ms: 0,
+            text: text.into(),
+        }));
+    }
+    send(AppEvent::RootAudit(RootFact::GenerationFinished {
+        epoch: 1,
+        completed: true,
+    }));
+    let kinds = std::iter::from_fn(|| receiver.try_recv())
+        .filter_map(|item| match item {
+            live2d_ai_mod_system::FrontendEventItem::Event(event) => Some(event.kind),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(&kinds[1], FrontendEventKind::ReplyProgress { text, revision:1, ended:false } if text == "你")
+    );
+    assert!(
+        matches!(&kinds[3], FrontendEventKind::ReplyProgress { text, revision:3, ended:true } if text == "你好")
+    );
 }
 
 /// `project_conversation_to_mod` 投影语义（AppEvent::Conversation → ModEventTopic）。

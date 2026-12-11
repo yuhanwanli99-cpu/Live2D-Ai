@@ -535,6 +535,17 @@ fn handle_request(mut request: tiny_http::Request, ctx: &ServerContext) {
     // 2026-11-16（热槽记忆 M3）：草稿端点——客户端停顿后发，换热卡。
     // 前置于 dispatch：它像 chat/session 一样自带 Origin/CT 校验，且路径
     // 以 /api/v1/chat/ 开头（不走 `/api/v1/*` 的 501 兜底）。
+    if let Some(resp) = crate::web_api::shared_draft::handle(
+        &method,
+        &path,
+        &body_str,
+        origin.as_deref(),
+        content_type.as_deref(),
+        &ctx.security,
+    ) {
+        respond_and_log(request, &method, &path, "chat.shared-draft", resp);
+        return;
+    }
     if let Some(resp) = crate::web_api::chat_draft::handle_chat_draft(
         ctx.try_get_supervisor().as_deref().map(|h| h.hot_slot()),
         &ctx.hotmem_material(),

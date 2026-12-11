@@ -337,8 +337,8 @@ fn pre_dispatch_responses_go_through_respond_and_log() {
     let calls = code.matches("respond_and_log(").count();
     let direct = code.matches("request.respond(").count();
     assert!(
-        calls == 16,
-        "respond_and_log 的调用形状变了：期望 16（1 定义 + 15 调用；含 C9 render.state、S6 协议 2 两条、C1 body/busy/spawn 三条）；新增一条前置路由就把它一起改大 —— 直接 request.respond 会让响应绕过 dispatch 的分级日志（F-0001-01）。当前={calls}"
+        calls == 17,
+        "respond_and_log 的调用形状变了：期望 17（1 定义 + 16 调用；含共享草稿，含 C9 render.state、S6 协议 2 两条、C1 body/busy/spawn 三条）；新增一条前置路由就把它一起改大 —— 直接 request.respond 会让响应绕过 dispatch 的分级日志（F-0001-01）。当前={calls}"
     );
     assert!(
         direct == 4,

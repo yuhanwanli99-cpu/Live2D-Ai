@@ -352,7 +352,7 @@ extension _ShellAdminWiring on _ShellRootState {
 
   Future<void> _toggleMod(String id, bool enabled) async {
     if (id == 'desk-pet' && enabled && widget.onSwitchToDeskPet != null) {
-      await widget.onSwitchToDeskPet!();
+      await _switchWithSharedDraft();
       return;
     }
     _busyId = id;
