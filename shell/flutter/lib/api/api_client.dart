@@ -100,12 +100,16 @@ class ApiClient {
           ),
         )
         .timeout(const Duration(seconds: 2));
-    if (response.statusCode != 200) return null;
+    if (const {404, 405, 501}.contains(response.statusCode)) return null;
+    if (response.statusCode != 200) {
+      throw ApiException('shared_draft', '草稿请求失败', status: response.statusCode);
+    }
     final data = jsonDecode(utf8.decode(response.bodyBytes));
-    if (data case {'text': final String text, 'revision': final int revision}) {
+    if (data case {'text': final String text, 'revision': final int revision}
+        when revision >= 0) {
       return (text: text, revision: revision);
     }
-    return null;
+    throw const FormatException('草稿响应格式无效');
   }
 
   /// 发送一条文本消息。200 返回受理结果；400/429/503 抛 [ApiException]。

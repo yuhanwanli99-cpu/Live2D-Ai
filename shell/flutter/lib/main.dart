@@ -81,6 +81,7 @@ import 'audio/stage_clock.dart';
 import 'chat/chat_controller.dart';
 import 'chat/chat_session.dart';
 import 'chat/draft_probe.dart';
+import 'chat/shared_draft.dart';
 import 'chat/turn_liveness.dart';
 import 'data/background_hydration.dart';
 import 'data/background_reorder.dart';
@@ -161,11 +162,7 @@ class _ShellRootState extends State<ShellRoot> {
 
   /// 草稿防抖探针：输入停顿后换热卡（生命周期见 `shell_draft_wiring.dart`）。
   DraftProbe? _draftProbe;
-  int? _sharedDraftRevision;
-  Timer? _sharedDraftTimer;
-  Future<void>? _sharedDraftRequest;
-  bool _adoptingSharedDraft = false;
-  bool _sharedDraftEdited = false;
+  SharedDraft? _sharedDraft;
 
   late final ApiClient _api;
   late final WsClient _ws;

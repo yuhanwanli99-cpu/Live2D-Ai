@@ -26,12 +26,13 @@ extension _ShellDraftWiring on _ShellRootState {
     // 为什么挂 `TextEditingController.addListener` 而不是 `TextField.onChanged`：
     // 后者只覆盖「用户敲键盘」，而这里要跟的是**输入框内容**——粘贴、语音写入、
     // 程序化清空都算。listener 是同一个事实的更完整来源。
-    _draftProbe = DraftProbe(api: _api, sessionId: _chat.sessions.activeId);
+    final probe = DraftProbe(api: _api, sessionId: _chat.sessions.activeId);
+    _draftProbe = probe;
     _input.addListener(_onDraftChanged);
     // `ChatController` 是 ChangeNotifier：切会话 / 新建 / 删除都会 notify。
     _chat.addListener(_onChatSessionMaybeChanged);
-    if (Platform.isWindows && widget.onSwitchToDeskPet != null) {
-      unawaited(_syncSharedDraft(initial: true));
+    if (widget.onSwitchToDeskPet != null) {
+      _sharedDraft = SharedDraft(_input, _api, debounce: probe.debounce);
     }
   }
 
@@ -52,7 +53,7 @@ extension _ShellDraftWiring on _ShellRootState {
   void _disposeDraftProbe() {
     _input.removeListener(_onDraftChanged);
     _chat.removeListener(_onChatSessionMaybeChanged);
-    _sharedDraftTimer?.cancel();
+    _sharedDraft?.dispose();
     _draftProbe?.dispose();
     _draftProbe = null;
   }
@@ -65,55 +66,17 @@ extension _ShellDraftWiring on _ShellRootState {
     if (probe == null) return;
     probe.sessionId = _chat.sessions.activeId;
     probe.onChanged(_input.text);
-    if (_sharedDraftRevision == null || _adoptingSharedDraft) return;
-    if (_input.value.composing.isValid && !_input.value.composing.isCollapsed) {
-      _sharedDraftTimer?.cancel();
-      return;
-    }
-    _sharedDraftEdited = true;
-    _sharedDraftTimer?.cancel();
-    _sharedDraftTimer = Timer(probe.debounce, () {
-      unawaited(_syncSharedDraft());
-    });
-  }
-
-  Future<void> _syncSharedDraft({bool initial = false}) async {
-    if (!mounted) return;
-    await _sharedDraftRequest;
-    if (!mounted) return;
-    if (!initial && (!_sharedDraftEdited || _sharedDraftRevision == null))
-      return;
-    final sent = _input.text;
-    final revision = _sharedDraftRevision;
-    final changed = _sharedDraftEdited;
-    _sharedDraftEdited = false;
-    final request = () async {
-      try {
-        final draft = await _api.sharedDraft(
-          text: changed ? sent : null,
-          revision: revision,
-        );
-        if (!mounted || draft == null) return;
-        _sharedDraftRevision = draft.revision;
-        if (initial &&
-            _input.text == sent &&
-            sent.isEmpty &&
-            draft.text.isNotEmpty) {
-          _adoptingSharedDraft = true;
-          _input.text = draft.text;
-          _adoptingSharedDraft = false;
-        }
-      } catch (_) {
-        if (mounted && changed) _sharedDraftEdited = true;
-      }
-    }();
-    _sharedDraftRequest = request;
-    await request;
-    if (identical(_sharedDraftRequest, request)) _sharedDraftRequest = null;
   }
 
   Future<void> _switchWithSharedDraft() async {
-    await _syncSharedDraft();
-    if (mounted) await widget.onSwitchToDeskPet?.call();
+    final switchMode = widget.onSwitchToDeskPet;
+    final draft = _sharedDraft;
+    if (switchMode == null || draft == null) return;
+    final result = await draft.switchToDeskPet(switchMode);
+    final reason = result.message;
+    if (!mounted || reason == null) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(reason)));
   }
 }
