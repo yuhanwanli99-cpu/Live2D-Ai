@@ -181,3 +181,6 @@ nohup.out
 
 # 2026-10-19（一 Mod 一本地仓库）：MeloTTS 安装产物与 CosyVoice3 权重的忽略规则
 # 由各自 Mod 仓库的 .gitignore 负责（local-tts 实现住 ../live2d-ai-mod-local-tts）。
+
+# Local pytest cache
+.pytest_cache/

@@ -3,7 +3,7 @@
 > **面向 Windows 11 的原生 Live2D + AI 表演应用，采用类似《我的世界》的「本体 + Mod」架构。**
 > 本体开箱即可作为 AI 对话与表演应用，驱动任意通用人形 Live2D 皮套；桌宠、长期记忆、本地语音引擎、外部接入等能力以独立 Mod 仓库扩展，保持主仓和各 Mod 仓都干净、易维护。
 
-[English (README.md)](./README.md)
+[English (README.md)](./README.md) · [最新版本下载 (v0.8.0-rc.8)](https://github.com/yuhanwanli99-cpu/Live2D-Ai/releases/tag/v0.8.0-rc.8) · [彩叶的小站与配套资源](https://yuhanwanli.online/)
 
 ---
 
@@ -45,6 +45,11 @@ Windows 原生桌面界面（Flutter Desktop）◄──► 外置进程型 Mod�
   - 直接将 `.png` / `.jpg` / `.jpeg` / `.webp` 图片拖进舞台或主题页即可立即应用并持久化为背景。
 - **内置语音输入（ASR）**：原生 Windows 麦克风录音（Win32 `waveIn`，16 位单声道 PCM WAV），对接 DeepSeek `/v1/tools/asr`，识别文字自动回填输入框。
 - **清晰反馈与热生效**：正文优先显示、API 密钥修改后热加载生效；鉴权失败（401）、超时、网络或 TTS 故障均直接在聊天区给出清晰提示并支持就地重试。
+- **零黑框弹窗与进程树回收（`0.8.0-rc.8`）**：
+  - 正式入口直指 `live2d-ai-launcher.exe`，宿主与全部 6 个协议 2 功能包统一无控制台窗口拉起（`CREATE_NO_WINDOW`），移除冷启动轮询中的 `tasklist` / `PowerShell` / `netstat` 调用。
+  - 按「安装目录 + 端口」加跨进程实例锁，防止并发双击冲突并支持等待锁期间毫秒级响应关窗。
+  - 强制绑定 Windows Job Object 回收进程树，宿主异常退出也不遗留子/孙进程。
+  - 诊断日志改用定长环形缓冲，错误页直接展示失败模块、退出码、末尾日志与「打开日志目录」；缺模型时收敛为单次可操作提示，不再重复拉起桌宠。
 
 ### 通用皮套与干净内核
 - **零专有 Cubism SDK 依赖**：基于开源 [Ayagami](https://github.com/AyagamiDev/ayagami)（MIT / Apache-2.0）+ `wgpu` 渲染。
@@ -55,26 +60,45 @@ Windows 原生桌面界面（Flutter Desktop）◄──► 外置进程型 Mod�
 
 ## Mod 生态（独立仓库）
 
+每个 Mod 均独立维护，通过本机版本化协议（`live2d-ai-mod-protocol` v2）与宿主通信。
+
+### `0.8.0-rc.8` 内置可选协议 2 功能包（6 个，位于 `mods-packages/`）
+
 | Mod | 仓库地址 | 说明 |
 |---|---|---|
-| **桌宠（Desk Pet）** | [live2d-ai-mod-desk-pet](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-desk-pet) | 桌面透明置顶桌宠窗口（点击穿透、气泡、OBS 绿幕） |
-| **长期记忆（Memory）** | [live2d-ai-mod-memory](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-memory) | 本地长期对话记忆扩展 |
-| **CosyVoice3 语音** | [live2d-ai-mod-cosyvoice3](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-cosyvoice3) | 本地 CosyVoice3 语音合成桥接 |
-| **本地 TTS（Melo）** | [live2d-ai-mod-local-tts](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-local-tts) | 本地 MeloTTS 进程启动器 |
-| **本地推理引擎** | [live2d-ai-mod-local-engine](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-local-engine) | 本地模型服务进程启动管理 |
+| **桌宠（Desk Pet）** | [live2d-ai-mod-desk-pet](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-desk-pet) | 桌面透明置顶桌宠窗口（点击穿透、气泡、OBS 采集、默认 30 FPS 限帧与隐藏 0 帧提交） |
+| **长期记忆（Memory）** | [live2d-ai-mod-memory](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-memory) | 本地 JSONL 长期对话记忆与会话摘要注入 |
+| **角色卡（Persona）** | [live2d-ai-mod-persona](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-persona) | 角色卡（`.json` / `.png`）导入与系统提示词管理 |
+| **语音输入（Voice Input）** | [live2d-ai-mod-voice-input](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-voice-input) | 外置语音转写 sidecar 功能包（本体另内置麦克风 ASR） |
 | **外部事件接入** | [live2d-ai-mod-external-input](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-external-input) | 外部弹幕 / Webhook / 第三方消息注入 |
-| **A2A 协议** | [live2d-ai-mod-a2a](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-a2a) | Agent-to-Agent 协议扩展 |
-| **角色卡（旧版）** | [live2d-ai-mod-persona](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-persona) | 历史角色卡 Mod |
-| **语音输入（旧版）** | [live2d-ai-mod-voice-input](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-voice-input) | 历史 ASR sidecar Mod（现已内置于本体） |
+| **A2A 协议** | [live2d-ai-mod-a2a](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-a2a) | Agent-to-Agent 文本协议桥接 |
+
+### 其他独立引擎 / 本地语音 Mod（3 个）
+
+| Mod | 仓库地址 | 说明 |
+|---|---|---|
+| **CosyVoice3 语音** | [live2d-ai-mod-cosyvoice3](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-cosyvoice3) | Windows 原生 CosyVoice3 TTS 边车守护 |
+| **本地 TTS（Melo）** | [live2d-ai-mod-local-tts](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-local-tts) | 本地 MeloTTS 进程启动器（不含模型权重） |
+| **本地推理引擎** | [live2d-ai-mod-local-engine](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-local-engine) | 本地模型服务进程启动管理 |
 
 ---
 
 ## 快速开始（Windows 11 x64）
 
-### 方式一：直接使用便携包
-1. 下载并解压 Windows 便携 ZIP（可用 `SHA256SUMS.txt` 校验完整性）。
-2. 双击 `live2d-ai-launcher.exe`（发行包未签名，SmartScreen 可能提示）。
-3. 把你的 Live2D 模型文件夹直接拖进窗口，在 **设置 → 模型服务 / 密钥** 填好 API 密钥即可开始对话。
+### 方式一：直接下载预编译发行包（`v0.8.0-rc.8`）
+前往 [GitHub Release 发布页](https://github.com/yuhanwanli99-cpu/Live2D-Ai/releases/tag/v0.8.0-rc.8) 下载（程序暂无代码签名，SmartScreen 提示时请核对 `SHA256SUMS.txt` 后放行）：
+
+- **安装版（推荐）**：`Live2D-Ai-0.8.0-rc.8-windows-with-mods-setup.exe` —— 一键安装至用户目录，写入开始菜单启动/卸载入口，升级时保留本地数据。
+- **便携版 ZIP**：`Live2D-Ai-0.8.0-rc.8-windows-with-mods.zip` —— 解压后直接双击 `live2d-ai-launcher.exe`。
+
+打开之后：
+1. 点击「开始对话」拉起或接回本地宿主并进入原生窗口。
+2. 在「设置」中填入 OpenAI 兼容对话 / 语音 API Key，点击自检确认连通。
+3. 发行包**不含** Live2D 皮套与 API Key，把合法取得的 `.model3.json` 模型目录直接拖进窗口或在「设置 → 模型库」导入激活即可。
+
+### 配套资源
+- **两套公开免费皮肤下载与使用说明（白 / 大肥鱼）**：[yuhanwanli.online/archives/4/](https://yuhanwanli.online/archives/4/)
+- **New API 中转站上线与接入指南**：[yuhanwanli.online/archives/3/](https://yuhanwanli.online/archives/3/) · [yuhanwanli.online/newapi](https://yuhanwanli.online/newapi)
 
 ### 方式二：纯 Windows 从源码构建（无需 WSL2）
 

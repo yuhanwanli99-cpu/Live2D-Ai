@@ -3,7 +3,7 @@
 > **A native Windows Live2D + AI performance application built with a Minecraft-style Mod architecture.**
 > Out of the box, the core app drives any standard humanoid Live2D avatar with AI dialogue, voice synthesis, lip-sync, and expressive motion — while keeping advanced features (desktop pet, long-term memory, local TTS, external integrations, etc.) as independent Mods in separate repositories.
 
-[中文文档 (README.zh-CN.md)](./README.zh-CN.md)
+[中文文档 (README.zh-CN.md)](./README.zh-CN.md) · [Latest Release (v0.8.0-rc.8)](https://github.com/yuhanwanli99-cpu/Live2D-Ai/releases/tag/v0.8.0-rc.8) · [Blog & Companion Resources](https://yuhanwanli.online/)
 
 ---
 
@@ -45,6 +45,11 @@ Windows Native App (Flutter Desktop) ◄──► Optional Out-of-Process Mods (
   - Drag `.png` / `.jpg` / `.jpeg` / `.webp` images onto the stage or theme panel to apply and persist custom backgrounds immediately.
 - **Built-in Voice Input (ASR):** Native Windows microphone recording (`waveIn`, 16-bit mono PCM WAV) routed to DeepSeek `/v1/tools/asr`, filling recognized text directly into the input box.
 - **Clear Feedback & Resilience:** Streaming text displays immediately without waiting on TTS; API key changes hot-reload without restarting; auth/network/TTS errors show clear actionable messages directly in chat.
+- **Zero Console Popups & Clean Process Lifecycle (`0.8.0-rc.8`):**
+  - Launches the host and all 6 Protocol v2 Mods completely windowless (`CREATE_NO_WINDOW`), with zero `tasklist` / `PowerShell` / `netstat` polling during startup.
+  - Cross-process `install_dir + port` instance lock prevents duplicate-launch races and supports instant window close while waiting for the lock.
+  - Enforced Windows Job Object ownership guarantees clean teardown of child and grandchild processes on exit or crash.
+  - Bounded diagnostic ring buffer and actionable error page showing failed Mod, exit code, tail logs, and a direct **Open Logs Folder** button; missing-model errors collapse to a single actionable prompt without retry storms.
 
 ### Universal Avatar & Clean Core
 - **No Proprietary Cubism SDK Required:** Built on open-source [Ayagami](https://github.com/AyagamiDev/ayagami) (MIT / Apache-2.0) + `wgpu`.
@@ -55,28 +60,45 @@ Windows Native App (Flutter Desktop) ◄──► Optional Out-of-Process Mods (
 
 ## Mod Ecosystem
 
-Each Mod lives in its own repository and connects to the host over the local Mod protocol:
+Each Mod lives in its own repository and connects to the host over the local Mod protocol (`live2d-ai-mod-protocol` v2).
+
+### Bundled Optional Windows Mod Packages (`0.8.0-rc.8` `mods-packages/`)
 
 | Mod | Repository | Role |
 |---|---|---|
-| **Desk Pet** | [live2d-ai-mod-desk-pet](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-desk-pet) | Transparent always-on-top desktop pet window (click-through, bubble, OBS capture) |
-| **Memory** | [live2d-ai-mod-memory](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-memory) | Local long-term conversation memory |
-| **CosyVoice3 TTS** | [live2d-ai-mod-cosyvoice3](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-cosyvoice3) | Local CosyVoice3 voice synthesis bridge |
-| **Local TTS (Melo)** | [live2d-ai-mod-local-tts](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-local-tts) | Local MeloTTS process launcher |
-| **Local Engine** | [live2d-ai-mod-local-engine](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-local-engine) | Spawn-only local inference engine manager |
-| **External Input** | [live2d-ai-mod-external-input](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-external-input) | External event / danmaku / API message injection |
-| **A2A** | [live2d-ai-mod-a2a](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-a2a) | Agent-to-Agent protocol bridge |
-| **Persona** *(legacy)* | [live2d-ai-mod-persona](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-persona) | Legacy character card Mod |
-| **Voice Input** *(legacy)* | [live2d-ai-mod-voice-input](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-voice-input) | Legacy ASR sidecar Mod (core now has built-in ASR) |
+| **Desk Pet** | [live2d-ai-mod-desk-pet](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-desk-pet) | Transparent always-on-top desktop pet window (click-through, bubble, OBS capture, 30 FPS default cap & 0-frame hidden mode) |
+| **Memory** | [live2d-ai-mod-memory](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-memory) | Local JSONL long-term conversation memory & summary injection |
+| **Persona** | [live2d-ai-mod-persona](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-persona) | Character card (`.json` / `.png`) import and prompt preset management |
+| **Voice Input** | [live2d-ai-mod-voice-input](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-voice-input) | Out-of-process voice transcript sidecar Mod (in addition to core's built-in mic ASR) |
+| **External Input** | [live2d-ai-mod-external-input](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-external-input) | External event / danmaku / webhook message injection |
+| **A2A** | [live2d-ai-mod-a2a](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-a2a) | Agent-to-Agent text protocol bridge |
+
+### Additional Standalone Engine & TTS Mods
+
+| Mod | Repository | Role |
+|---|---|---|
+| **CosyVoice3 TTS** | [live2d-ai-mod-cosyvoice3](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-cosyvoice3) | Windows-native CosyVoice3 TTS sidecar guard |
+| **Local TTS (Melo)** | [live2d-ai-mod-local-tts](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-local-tts) | Local MeloTTS process launcher (no model weights included) |
+| **Local Engine** | [live2d-ai-mod-local-engine](https://github.com/yuhanwanli99-cpu/live2d-ai-mod-local-engine) | Spawn-only local inference engine process manager |
 
 ---
 
 ## Quick Start (Windows 11 x64)
 
-### Option 1: Portable Release Package
-1. Download and unzip the Windows portable release ZIP (verify `SHA256SUMS.txt`).
-2. Double-click `live2d-ai-launcher.exe` (unsigned build — SmartScreen may prompt).
-3. Drag your Live2D model folder into the window, open **Settings → Model Service / Keys** to configure your API key, and start chatting.
+### Option 1: Prebuilt Release (`v0.8.0-rc.8`)
+Download from the [GitHub Release page](https://github.com/yuhanwanli99-cpu/Live2D-Ai/releases/tag/v0.8.0-rc.8) (verify `SHA256SUMS.txt` — builds are unsigned, so SmartScreen may prompt):
+
+- **Installer (Recommended):** `Live2D-Ai-0.8.0-rc.8-windows-with-mods-setup.exe` — installs to your user directory, creates Start Menu launch/uninstall entries, and preserves user data on upgrade.
+- **Portable ZIP:** `Live2D-Ai-0.8.0-rc.8-windows-with-mods.zip` — extract anywhere and double-click `live2d-ai-launcher.exe`.
+
+After launching:
+1. Click **Start Chat** to start or attach to the local host and open the native window.
+2. Open **Settings** to configure your OpenAI-compatible LLM / TTS API key (and run the built-in connectivity self-check).
+3. Release packages do **not** bundle Live2D avatars or API keys. Import any lawfully obtained `.model3.json` model folder by dragging it into the window or selecting it in **Settings → Model Library**.
+
+### Companion Resources
+- **Free Public Skins Guide & Downloads (Bai / DeepSeek-chan):** [yuhanwanli.online/archives/4/](https://yuhanwanli.online/archives/4/)
+- **OpenAI-Compatible Relay Guide (New API):** [yuhanwanli.online/archives/3/](https://yuhanwanli.online/archives/3/) · [yuhanwanli.online/newapi](https://yuhanwanli.online/newapi)
 
 ### Option 2: Build from Source (Pure Windows — No WSL2 Required)
 
