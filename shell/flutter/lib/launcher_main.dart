@@ -16,7 +16,6 @@ import 'package:http/http.dart' as http;
 import 'launcher/config_dir.dart';
 import 'launcher/controller.dart';
 import 'launcher/function_packages.dart';
-import 'launcher/function_packages_dialog.dart';
 import 'launcher/launcher_io.dart';
 import 'launcher/launcher_view.dart';
 import 'api/diagnostics_api.dart';
@@ -276,13 +275,6 @@ class _DesktopStartupState extends State<DesktopStartup> {
     }
   }
 
-  Future<void> _managePackages(BuildContext context) async {
-    final installer = _controller.createFunctionPackageInstaller();
-    if (installer == null) return;
-    await showFunctionPackagesDialog(context, installer);
-    await _readStatus();
-  }
-
   Future<void> _retryPet({String? model}) async {
     final installer = _controller.createFunctionPackageInstaller();
     if (_retryingPet || installer == null) {
@@ -407,7 +399,8 @@ class _DesktopStartupState extends State<DesktopStartup> {
             onOpenSession: () => unawaited(_openSession()),
             onSelectModel: () =>
                 unawaited(_openSession(SettingsSection.models)),
-            onManagePackages: () => unawaited(_managePackages(context)),
+            onRefreshStatus: _readStatus,
+            createInstaller: _controller.createFunctionPackageInstaller,
             onRetryPet: () => unawaited(_retryPet()),
             onUseStageModelForPet: (String model) =>
                 unawaited(_retryPet(model: model)),
